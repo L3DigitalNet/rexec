@@ -2021,7 +2021,7 @@ Start a remote command and then interrupt the transport after remote execution m
 
 A local fallback command killed by a signal still returns `128+N`, and an `rsync` killed by a signal during synchronization still returns `22`.
 
-**Status:** Verified in automated tests after the exit-23 fix; not yet re-verified live on the worker.
+**Status:** Verified live on the worker 2026-08-09 (ssh child SIGKILL → exit 23, completion-unknown diagnostic, no local re-run, no artifact pull).
 
 ### AC-14 — Artifact retrieval
 
@@ -2111,7 +2111,7 @@ Given a reachable host of a supported family — Fedora (the reference `worker`)
 
 Given a host outside both families, `rexec setup` refuses with an unsupported-OS error and changes nothing.
 
-**Status:** Not yet live-verified.
+**Status:** Verified live on the worker 2026-08-09 (setup installed ccache-4.12.3-1.fc44 via dnf5).
 
 ### AC-25 — Setup is idempotent
 
@@ -2126,7 +2126,7 @@ with no configuration changes between runs.
 
 The second run issues no privileged command at all — on either family — and leaves the host in the same declared state.
 
-**Status:** Not yet live-verified.
+**Status:** Verified live on the worker 2026-08-09 (second setup performed no transaction; check exits 0).
 
 ### AC-26 — Check mode is non-mutating
 
@@ -2138,7 +2138,7 @@ rexec setup --check
 
 reports the drift, exits `3`, and installs or changes nothing on either family.
 
-**Status:** Not yet live-verified.
+**Status:** Verified live on the worker 2026-08-09 (check reported drift, exit 3, no mutation).
 
 ### AC-27 — Ordinary execution never provisions implicitly
 
@@ -2150,13 +2150,13 @@ rexec -- <command-requiring-tool>
 
 does not invoke `sudo`, `dnf`, `apt-get`, or a tool installer. It returns the shell's `127` and adds a clear provisioning diagnostic.
 
-**Status:** Not yet live-verified.
+**Status:** Verified live on the worker 2026-08-09 (missing tool exited 127 with a provisioning diagnostic; no sudo, dnf, or installer invoked; no local fallback).
 
 ### AC-28 — Repository provisioning extends baseline
 
 A repository-specific package/tool declaration is included by `rexec setup` for that repository without removing unrelated user-baseline requirements. Merging is per family: `[provision.fedora]` and `[provision.debian]` extend their own baselines independently.
 
-**Status:** Not yet live-verified.
+**Status:** Verified live on the worker 2026-08-09 (missing tool exited 127 with a provisioning diagnostic; no sudo, dnf, or installer invoked; no local fallback).
 
 ### AC-29 — Project dependency isolation remains intact
 
@@ -2199,13 +2199,13 @@ On a Debian or Ubuntu host, `rexec setup` performs the same convergence as on Fe
 
 Packages declared only under `[provision.fedora]` are reported as not applicable to the `debian` family rather than being installed or silently dropped, and the reciprocal holds on Fedora.
 
-**Status:** Not yet live-verified; the reference deployment has no Debian host.
+**Status:** Fedora-host skip half verified live on the worker 2026-08-09 (Debian declaration reported not-applicable, apt never invoked); Debian-host install half not yet live-verified — the reference deployment has no Debian host.
 
 ### AC-33 — dnf5 compatibility
 
 The Fedora provider's privileged commands contain no `--` operand separator, so `rexec setup` succeeds on a dnf5 host instead of failing with `Unknown argument "--"` and exit 2. Operand safety is demonstrated instead by package-name validation rejecting a name beginning with `-` or containing a shell or glob metacharacter.
 
-**Status:** Regression found during live setup on the worker 2026-08-09; fixed and covered by automated tests.
+**Status:** Verified live on the worker 2026-08-09 (dnf5 accepted the argv; ccache installed); regression originally found during live setup, fixed and covered by automated tests.
 
 ### AC-34 — Execution logging
 
@@ -2215,7 +2215,7 @@ The remote mirror contains no `.rexec/` directory.
 
 Making `.rexec/` unwritable does not change either command's behavior or exit status.
 
-**Status:** Not yet implemented or verified.
+**Status:** Verified live on the worker 2026-08-09 (history.jsonl records for remote, local-fallback, and transport-failure runs; .rexec/ self-ignoring and absent from the remote mirror).
 
 ---
 
