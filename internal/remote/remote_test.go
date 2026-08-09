@@ -1,0 +1,599 @@
+package remote
+
+import (
+	"context"
+	"errors"
+	"io"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/L3DigitalNet/remote-execution/internal/config"
+	"github.com/L3DigitalNet/remote-execution/internal/exec"
+)
+
+// fakeRunner records the exec.Cmd values it receives and replays scripted
+// responses, so every classification path can be exercised without an SSH host.
+type fakeRunner struct {
+	calls []exec.Cmd
+
+	// responses are consumed in order; the last one repeats once exhausted.
+	responses []response
+}
+
+type response struct {
+	stdout string
+	stderr string
+	code   int
+	err    error
+}
+
+func (f *fakeRunner) next(c exec.Cmd) response {
+	f.calls = append(f.calls, c)
+	if len(f.responses) == 0 {
+		return response{}
+	}
+	r := f.responses[0]
+	if len(f.responses) > 1 {
+		f.responses = f.responses[1:]
+	}
+	return r
+}
+
+func (f *fakeRunner) Run(_ context.Context, c exec.Cmd) (int, error) {
+	r := f.next(c)
+	if c.Stdout != nil && r.stdout != "" {
+		_, _ = io.WriteString(c.Stdout, r.stdout)
+	}
+	if c.Stderr != nil && r.stderr != "" {
+		_, _ = io.WriteString(c.Stderr, r.stderr)
+	}
+	return r.code, r.err
+}
+
+func (f *fakeRunner) Output(_ context.Context, c exec.Cmd) (string, int, error) {
+	r := f.next(c)
+	if c.Stderr != nil && r.stderr != "" {
+		_, _ = io.WriteString(c.Stderr, r.stderr)
+	}
+	return r.stdout, r.code, r.err
+}
+
+// lastRemoteCommand returns the remote command string of the most recent call.
+func (f *fakeRunner) lastRemoteCommand(t *testing.T) string {
+	t.Helper()
+	if len(f.calls) == 0 {
+		t.Fatal("no runner calls recorded")
+	}
+	argv := f.calls[len(f.calls)-1].Argv
+	return argv[len(argv)-1]
+}
+
+func testClient(r Runner) *Client {
+	return &Client{
+		Host: "worker",
+		SSH: config.SSHConfig{
+			BatchMode:                  true,
+			ConnectTimeoutSeconds:      5,
+			ServerAliveIntervalSeconds: 15,
+			ServerAliveCountMax:        3,
+		},
+		Runner: r,
+	}
+}
+
+func TestSSHArgs(t *testing.T) {
+	tests := []struct {
+		name string
+		ssh  config.SSHConfig
+		want []string
+	}{
+		{
+			name: "full options",
+			ssh: config.SSHConfig{
+				BatchMode:                  true,
+				ConnectTimeoutSeconds:      5,
+				ServerAliveIntervalSeconds: 15,
+				ServerAliveCountMax:        3,
+			},
+			want: []string{
+				"ssh",
+				"-o", "BatchMode=yes",
+				"-o", "ConnectTimeout=5",
+				"-o", "ServerAliveInterval=15",
+				"-o", "ServerAliveCountMax=3",
+				"worker", "true",
+			},
+		},
+		{
+			name: "zero values omitted rather than sent as disabling zeros",
+			ssh:  config.SSHConfig{},
+			want: []string{"ssh", "worker", "true"},
+		},
+		{
+			name: "negative values omitted",
+			ssh: config.SSHConfig{
+				BatchMode:             true,
+				ConnectTimeoutSeconds: -1,
+			},
+			want: []string{"ssh", "-o", "BatchMode=yes", "worker", "true"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Client{Host: "worker", SSH: tc.ssh}
+			got := c.SSHArgs("true")
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("SSHArgs() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSSHArgsCommandIsFinalArgument(t *testing.T) {
+	c := testClient(nil)
+	argv := c.SSHArgs("cd '/x' && ls")
+	if argv[len(argv)-1] != "cd '/x' && ls" {
+		t.Errorf("command not last: %q", argv)
+	}
+	if argv[len(argv)-2] != "worker" {
+		t.Errorf("host not immediately before command: %q", argv)
+	}
+}
+
+func TestNewFromConfig(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Host = "other-host"
+	c := New(cfg)
+	if c.Host != "other-host" {
+		t.Errorf("Host = %q, want %q", c.Host, "other-host")
+	}
+	if c.SSH != cfg.SSH {
+		t.Errorf("SSH = %+v, want %+v", c.SSH, cfg.SSH)
+	}
+	if c.Runner != nil {
+		t.Error("Runner should default to nil (internal/exec)")
+	}
+}
+
+func TestPreflight(t *testing.T) {
+	tests := []struct {
+		name    string
+		resp    response
+		wantErr bool
+	}{
+		{name: "available", resp: response{code: 0}},
+		{name: "non-zero exit", resp: response{code: 1, stderr: "denied"}, wantErr: true},
+		{name: "transport exit", resp: response{code: 255, stderr: "connection refused"}, wantErr: true},
+		{
+			name:    "ssh binary missing",
+			resp:    response{code: exec.ExitStartFailure, err: &exec.StartError{Argv: []string{"ssh"}, Err: errors.New("not found")}},
+			wantErr: true,
+		},
+		{
+			name:    "timeout",
+			resp:    response{code: exec.ExitUnknown, err: &exec.CancelError{Argv: []string{"ssh"}, Err: context.DeadlineExceeded}},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeRunner{responses: []response{tc.resp}}
+			err := testClient(f).Preflight(context.Background())
+			if tc.wantErr {
+				if !IsUnavailable(err) {
+					t.Fatalf("err = %v, want RemoteUnavailable (kind %v)", err, KindOf(err))
+				}
+				var re *Error
+				if !errors.As(err, &re) || re.ExitCode() != ExitRemoteUnavailable {
+					t.Errorf("exit code = %v, want %d", err, ExitRemoteUnavailable)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Preflight() = %v, want nil", err)
+			}
+			if got := f.lastRemoteCommand(t); got != "true" {
+				t.Errorf("probe command = %q, want %q", got, "true")
+			}
+		})
+	}
+}
+
+func TestPreflightIsBounded(t *testing.T) {
+	// A preflight must never inherit an unbounded caller context: an offline
+	// host may accept the TCP connection and then hang.
+	var deadlineSeen bool
+	f := &deadlineRunner{seen: &deadlineSeen}
+	if err := testClient(f).Preflight(context.Background()); err != nil {
+		t.Fatalf("Preflight() = %v", err)
+	}
+	if !deadlineSeen {
+		t.Error("preflight context carried no deadline")
+	}
+}
+
+type deadlineRunner struct{ seen *bool }
+
+func (d *deadlineRunner) Run(ctx context.Context, _ exec.Cmd) (int, error) {
+	_, ok := ctx.Deadline()
+	*d.seen = ok
+	return 0, nil
+}
+
+func (d *deadlineRunner) Output(ctx context.Context, _ exec.Cmd) (string, int, error) {
+	_, ok := ctx.Deadline()
+	*d.seen = ok
+	return "", 0, nil
+}
+
+func TestPreflightTimeoutBounds(t *testing.T) {
+	tests := []struct {
+		connect int
+		wantSec float64
+	}{
+		{connect: 0, wantSec: 5},
+		{connect: 5, wantSec: 10},
+		{connect: 120, wantSec: 30},
+	}
+	for _, tc := range tests {
+		c := &Client{Host: "h", SSH: config.SSHConfig{ConnectTimeoutSeconds: tc.connect}}
+		if got := c.preflightTimeout().Seconds(); got != tc.wantSec {
+			t.Errorf("connect=%d timeout = %vs, want %vs", tc.connect, got, tc.wantSec)
+		}
+	}
+}
+
+func TestDetectCPUs(t *testing.T) {
+	tests := []struct {
+		name      string
+		responses []response
+		want      int
+		wantErr   bool
+		wantCalls int
+	}{
+		{
+			name:      "nproc succeeds",
+			responses: []response{{stdout: "16\n"}},
+			want:      16,
+			wantCalls: 1,
+		},
+		{
+			name:      "nproc missing falls back to getconf",
+			responses: []response{{code: 127, stderr: "nproc: command not found"}, {stdout: " 8 \n"}},
+			want:      8,
+			wantCalls: 2,
+		},
+		{
+			name:      "unparseable nproc output falls back",
+			responses: []response{{stdout: "banana\n"}, {stdout: "4\n"}},
+			want:      4,
+			wantCalls: 2,
+		},
+		{
+			name:      "both probes fail",
+			responses: []response{{code: 127}, {code: 127}},
+			wantErr:   true,
+			wantCalls: 2,
+		},
+		{
+			name:      "zero count rejected",
+			responses: []response{{stdout: "0\n"}, {stdout: "0\n"}},
+			wantErr:   true,
+			wantCalls: 2,
+		},
+		{
+			name: "ssh unusable",
+			responses: []response{
+				{code: exec.ExitStartFailure, err: &exec.StartError{Argv: []string{"ssh"}, Err: errors.New("not found")}},
+			},
+			wantErr:   true,
+			wantCalls: 2,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeRunner{responses: tc.responses}
+			got, err := testClient(f).DetectCPUs(context.Background())
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("DetectCPUs() = %d, want error", got)
+				}
+				if !errors.Is(err, ErrCPUDetection) {
+					t.Errorf("err = %v, want wrapping ErrCPUDetection", err)
+				}
+				if got != 0 {
+					t.Errorf("count = %d, want 0 on failure", got)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("DetectCPUs() error = %v", err)
+				}
+				if got != tc.want {
+					t.Errorf("count = %d, want %d", got, tc.want)
+				}
+			}
+			if len(f.calls) != tc.wantCalls {
+				t.Errorf("probe calls = %d, want %d", len(f.calls), tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestDetectCPUsProbeOrder(t *testing.T) {
+	f := &fakeRunner{responses: []response{{code: 1}, {stdout: "2\n"}}}
+	if _, err := testClient(f).DetectCPUs(context.Background()); err != nil {
+		t.Fatalf("DetectCPUs() = %v", err)
+	}
+	want := []string{"nproc", "getconf _NPROCESSORS_ONLN"}
+	for i, call := range f.calls {
+		if got := call.Argv[len(call.Argv)-1]; got != want[i] {
+			t.Errorf("probe %d = %q, want %q", i, got, want[i])
+		}
+	}
+}
+
+func TestRunClassification(t *testing.T) {
+	tests := []struct {
+		name     string
+		resp     response
+		wantCode int
+		wantKind FailureKind
+	}{
+		{name: "success", resp: response{code: 0}, wantCode: 0, wantKind: FailureNone},
+		{name: "remote non-zero exit is not a transport failure", resp: response{code: 1}, wantCode: 1, wantKind: FailureNone},
+		{name: "remote command not found", resp: response{code: 127}, wantCode: 127, wantKind: FailureNone},
+		{name: "remote signal death", resp: response{code: 130}, wantCode: 130, wantKind: FailureNone},
+		{name: "remote 254 passes through", resp: response{code: 254}, wantCode: 254, wantKind: FailureNone},
+		{
+			name:     "ssh 255 is transport failure",
+			resp:     response{code: 255},
+			wantCode: ExitTransportAfterStart,
+			wantKind: TransportAfterStart,
+		},
+		{
+			name:     "cancellation leaves completion unknown",
+			resp:     response{code: exec.ExitUnknown, err: &exec.CancelError{Argv: []string{"ssh"}, Err: context.Canceled}},
+			wantCode: ExitTransportAfterStart,
+			wantKind: TransportAfterStart,
+		},
+		{
+			name:     "ssh binary missing is a client failure",
+			resp:     response{code: exec.ExitStartFailure, err: &exec.StartError{Argv: []string{"ssh"}, Err: errors.New("not found")}},
+			wantCode: ExitClientFailure,
+			wantKind: ClientFailure,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeRunner{responses: []response{tc.resp}}
+			code, err := testClient(f).Run(context.Background(), RemoteCommand{
+				Dir:  "/remote/ws",
+				Argv: []string{"make", "test"},
+			})
+			if code != tc.wantCode {
+				t.Errorf("code = %d, want %d", code, tc.wantCode)
+			}
+			if got := KindOf(err); got != tc.wantKind {
+				t.Errorf("kind = %v (err %v), want %v", got, err, tc.wantKind)
+			}
+			if tc.wantKind == FailureNone && err != nil {
+				t.Errorf("err = %v, want nil for a command result", err)
+			}
+			if tc.wantKind == TransportAfterStart && !IsTransportFailure(err) {
+				t.Errorf("IsTransportFailure(%v) = false", err)
+			}
+		})
+	}
+}
+
+func TestRunStreamsAndForwardsStdin(t *testing.T) {
+	f := &fakeRunner{responses: []response{{stdout: "out", stderr: "err"}}}
+	var stdout, stderr strings.Builder
+	stdin := strings.NewReader("input")
+	if _, err := testClient(f).Run(context.Background(), RemoteCommand{
+		Dir:    "/remote/ws",
+		Argv:   []string{"cat"},
+		Stdin:  stdin,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	}); err != nil {
+		t.Fatalf("Run() = %v", err)
+	}
+	call := f.calls[0]
+	if call.Stdin != stdin {
+		t.Error("stdin not forwarded to the ssh child")
+	}
+	if stdout.String() != "out" || stderr.String() != "err" {
+		t.Errorf("streams = %q/%q, want out/err", stdout.String(), stderr.String())
+	}
+}
+
+func TestRunRejectsEmptyArgv(t *testing.T) {
+	f := &fakeRunner{}
+	code, err := testClient(f).Run(context.Background(), RemoteCommand{Dir: "/x"})
+	if KindOf(err) != ClientFailure || !errors.Is(err, ErrInvalidCommand) {
+		t.Fatalf("err = %v, want ClientFailure wrapping ErrInvalidCommand", err)
+	}
+	if code != ExitClientFailure {
+		t.Errorf("code = %d, want %d", code, ExitClientFailure)
+	}
+	if len(f.calls) != 0 {
+		t.Error("ssh was invoked despite an invalid request")
+	}
+}
+
+func TestEnsureDirs(t *testing.T) {
+	f := &fakeRunner{responses: []response{{code: 0}}}
+	err := testClient(f).EnsureDirs(context.Background(), "/state/ws", "/cache/uv dir")
+	if err != nil {
+		t.Fatalf("EnsureDirs() = %v", err)
+	}
+	want := "mkdir -p -- /state/ws '/cache/uv dir'"
+	if got := f.lastRemoteCommand(t); got != want {
+		t.Errorf("command = %q, want %q", got, want)
+	}
+}
+
+func TestEnsureDirsNoDirsIsNoop(t *testing.T) {
+	f := &fakeRunner{}
+	if err := testClient(f).EnsureDirs(context.Background()); err != nil {
+		t.Fatalf("EnsureDirs() = %v", err)
+	}
+	if len(f.calls) != 0 {
+		t.Error("ssh invoked for an empty directory list")
+	}
+}
+
+func TestEnsureDirsRejectsBlank(t *testing.T) {
+	f := &fakeRunner{}
+	err := testClient(f).EnsureDirs(context.Background(), "/ok", "  ")
+	if KindOf(err) != ClientFailure {
+		t.Fatalf("err = %v, want ClientFailure", err)
+	}
+	if len(f.calls) != 0 {
+		t.Error("ssh invoked despite an invalid directory")
+	}
+}
+
+func TestEnsureDirsClassification(t *testing.T) {
+	tests := []struct {
+		name string
+		resp response
+		want FailureKind
+	}{
+		{name: "remote failure", resp: response{code: 1, stderr: "permission denied"}, want: RemoteExit},
+		{name: "transport failure", resp: response{code: 255}, want: TransportAfterStart},
+		{
+			name: "client failure",
+			resp: response{code: exec.ExitStartFailure, err: &exec.StartError{Argv: []string{"ssh"}, Err: errors.New("boom")}},
+			want: ClientFailure,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeRunner{responses: []response{tc.resp}}
+			err := testClient(f).EnsureDirs(context.Background(), "/state/ws")
+			if got := KindOf(err); got != tc.want {
+				t.Errorf("kind = %v (err %v), want %v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestRemoveUnderRootRefusals(t *testing.T) {
+	tests := []struct {
+		name   string
+		root   string
+		target string
+	}{
+		{name: "empty target", root: "/srv/rexec", target: ""},
+		{name: "target is the root itself", root: "/srv/rexec", target: "/srv/rexec"},
+		{name: "traversal escape", root: "/srv/rexec", target: "../etc"},
+		{name: "indirect traversal", root: "/srv/rexec", target: "ws/../../etc"},
+		{name: "absolute outside root", root: "/srv/rexec", target: "/etc"},
+		{name: "filesystem root as root", root: "/", target: "/etc"},
+		{name: "relative root", root: "srv/rexec", target: "ws"},
+		{name: "sibling prefix is not containment", root: "/srv/rexec", target: "/srv/rexec-evil/ws"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeRunner{}
+			err := testClient(f).RemoveUnderRoot(context.Background(), tc.root, tc.target)
+			if KindOf(err) != ClientFailure {
+				t.Fatalf("err = %v, want ClientFailure", err)
+			}
+			if len(f.calls) != 0 {
+				t.Fatalf("rm was built for a rejected path: %q", f.calls[0].Argv)
+			}
+		})
+	}
+}
+
+func TestRemoveUnderRootCommand(t *testing.T) {
+	f := &fakeRunner{responses: []response{{code: 0}}}
+	err := testClient(f).RemoveUnderRoot(context.Background(), "/srv/rexec", "ws/repo-abc123")
+	if err != nil {
+		t.Fatalf("RemoveUnderRoot() = %v", err)
+	}
+	got := f.lastRemoteCommand(t)
+	want := `printf 'rexec: removing %s\n' /srv/rexec/ws/repo-abc123 >&2 && rm -rf -- /srv/rexec/ws/repo-abc123`
+	if got != want {
+		t.Errorf("command = %q, want %q", got, want)
+	}
+}
+
+func TestRemoveUnderRootQuotesAdversarialPath(t *testing.T) {
+	f := &fakeRunner{responses: []response{{code: 0}}}
+	err := testClient(f).RemoveUnderRoot(context.Background(), "/srv/rexec", "ws/a b; rm -rf /")
+	if err != nil {
+		t.Fatalf("RemoveUnderRoot() = %v", err)
+	}
+	got := f.lastRemoteCommand(t)
+	if !strings.Contains(got, `rm -rf -- '/srv/rexec/ws/a b; rm -rf '`) {
+		t.Errorf("adversarial path not quoted: %q", got)
+	}
+}
+
+func TestFailureKindExitCodes(t *testing.T) {
+	tests := []struct {
+		kind FailureKind
+		want int
+	}{
+		{FailureNone, 0},
+		{RemoteUnavailable, ExitRemoteUnavailable},
+		{ClientFailure, ExitClientFailure},
+		{SyncFailure, ExitSyncFailure},
+		{TransportAfterStart, ExitTransportAfterStart},
+		{RemoteExit, 0},
+		{ArtifactFailure, ExitArtifactFailure},
+		{LocalFallbackExit, 0},
+	}
+	seen := map[int]FailureKind{}
+	for _, tc := range tests {
+		if got := tc.kind.ExitCode(); got != tc.want {
+			t.Errorf("%v.ExitCode() = %d, want %d", tc.kind, got, tc.want)
+		}
+		if tc.want == 0 {
+			continue
+		}
+		// Reserved codes must be unique and must not collide with the exit
+		// codes a real command commonly produces.
+		if prev, dup := seen[tc.want]; dup {
+			t.Errorf("code %d used by both %v and %v", tc.want, prev, tc.kind)
+		}
+		seen[tc.want] = tc.kind
+		if tc.want < 20 || tc.want > 24 {
+			t.Errorf("%v code %d outside the documented reserved range", tc.kind, tc.want)
+		}
+		if tc.kind.String() == "" {
+			t.Errorf("%d has no name", int(tc.kind))
+		}
+	}
+}
+
+func TestTransportErrorMessageStatesUnknownCompletion(t *testing.T) {
+	err := &Error{Kind: TransportAfterStart, Op: "run", Host: "worker"}
+	if !strings.Contains(err.Error(), "completion is unknown") {
+		t.Errorf("message = %q, want an unknown-completion statement (spec 18.6)", err.Error())
+	}
+}
+
+func TestErrorUnwrap(t *testing.T) {
+	cause := errors.New("cause")
+	err := &Error{Kind: ClientFailure, Op: "run", Host: "h", Err: cause}
+	if !errors.Is(err, cause) {
+		t.Error("Error does not unwrap to its cause")
+	}
+	if KindOf(nil) != FailureNone {
+		t.Error("KindOf(nil) should be FailureNone")
+	}
+	if KindOf(errors.New("plain")) != FailureNone {
+		t.Error("KindOf(plain error) should be FailureNone")
+	}
+}

@@ -1,0 +1,79 @@
+package sync
+
+// modeFlags recurses and preserves symlinks, permissions, times, and
+// device/special files. Deliberately not -a: -a additionally implies -og
+// (owner/group), which is meaningless across two accounts and only produces
+// chown errors. It applies in both transfer directions.
+const modeFlags = "-rlptD"
+
+// baseTransferFlags are the push-direction flags fixed by spec §9.6.
+//
+//   - --delete: files removed locally are removed from the mirror, which is what
+//     makes the remote tree a mirror rather than an accumulating union (AC-02).
+//   - --delete-delay: deletions are computed during the transfer but applied at
+//     the end, so a file that is moved rather than deleted is not removed before
+//     its replacement arrives.
+//
+// Compression is intentionally absent: on a LAN it trades CPU for negligible
+// transfer savings (spec §9.6).
+var baseTransferFlags = []string{modeFlags, "--delete", "--delete-delay"}
+
+// secludedArgs keeps remote paths off the remote shell's command line.
+//
+// Without it, rsync pastes the remote path into a shell command that ssh runs,
+// so a worktree path containing a space, quote, or glob character is re-split or
+// expanded remotely. The alternative — pre-quoting the path for a shell we do
+// not control — was rejected: it hard-codes an assumption about the remote login
+// shell's quoting rules and silently double-escapes on any rsync new enough to
+// seclude arguments by default (3.2.4+). Passing -s makes the behaviour explicit
+// and identical on every rsync from 3.0.0 onward, which is well below the
+// versions shipped by the supported platforms. Local (host-less) transfers never
+// involve a shell, so the flag is inert there.
+const secludedArgs = "-s"
+
+// BuildArgs returns the complete argv for one push pass, from the executable
+// name through the source and destination operands.
+//
+// Excludes are emitted as one repeated --exclude= argument per pattern rather
+// than an --exclude-from file: rsync applies exclude rules in order, and keeping
+// them in argv means the effective policy is visible in any process listing or
+// verbose diagnostic instead of hidden in a temporary file whose lifetime would
+// have to be managed across the convergence loop.
+//
+// itemize adds --itemize-changes, whose report is the convergence signal.
+func BuildArgs(rsyncPath, source, dest string, excludes []string, itemize bool) []string {
+	argv := make([]string, 0, len(excludes)+len(baseTransferFlags)+6)
+	argv = append(argv, rsyncPath)
+	argv = append(argv, baseTransferFlags...)
+	argv = append(argv, secludedArgs)
+	if itemize {
+		argv = append(argv, "--itemize-changes")
+	}
+	for _, pattern := range excludes {
+		argv = append(argv, "--exclude="+pattern)
+	}
+	// "--" terminates option parsing so a repository path beginning with a
+	// hyphen cannot be read as a flag.
+	argv = append(argv, "--", source, dest)
+	return argv
+}
+
+// BuildPullArgs returns the argv that copies one remote artifact back.
+//
+// The direction is reversed and --delete is deliberately absent: the local tree
+// is authoritative (D1), so a pull must never remove local files that the remote
+// side happens not to have.
+//
+// source is the remote artifact path *without* a trailing slash and dest is the
+// local parent directory *with* one. That pairing is the only form that behaves
+// identically for files and directories and stays idempotent whether or not the
+// destination already exists: rsync places the named entry inside dest, so
+// `reports/cov.xml` lands at `<root>/reports/cov.xml` and `dist` lands at
+// `<root>/dist` on both the first and every later pull. Trailing-slashing the
+// source instead would be an error for a file, and omitting the trailing slash
+// on dest would nest `dist/dist` once `dist` exists.
+func BuildPullArgs(rsyncPath, source, dest string) []string {
+	// The mode flags carry over; --delete/--delete-delay are dropped.
+	argv := []string{rsyncPath, modeFlags, secludedArgs, "--", source, dest}
+	return argv
+}

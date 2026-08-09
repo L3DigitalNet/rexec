@@ -1,0 +1,138 @@
+// Package config loads and merges rexec's typed TOML configuration.
+//
+// Three layers combine with increasing precedence: built-in defaults, the
+// user config (~/.config/rexec/config.toml), and the repository config
+// (.rexec.toml at the repository root). Command-line flags are a fourth,
+// higher-precedence layer applied by cmd/rexec, not by this package.
+package config
+
+// Config is the fully merged rexec configuration used by every other
+// package. Values are concrete (never pointers): callers never need to
+// distinguish "unset" from "zero value" once Load has merged all layers.
+type Config struct {
+	// Host is the SSH alias for the remote execution target (e.g. "worker").
+	// It SHALL be exactly the configured SSH alias; hostname/IP/user/key
+	// details stay in ~/.ssh/config (spec §14.1).
+	Host string
+
+	// RemoteStateRoot is the remote directory rexec uses for per-workspace
+	// state (locks, workspace metadata).
+	RemoteStateRoot string
+
+	// RemoteCacheRoot is the remote directory rexec uses for caches shared
+	// across workspaces on the remote host.
+	RemoteCacheRoot string
+
+	// MaxSyncPasses bounds the number of rsync convergence passes before
+	// sync is considered failed (spec §9.7).
+	MaxSyncPasses int
+
+	// LockWait selects whether rexec blocks on a held workspace lock
+	// (true) or fails fast (false).
+	LockWait bool
+
+	// FallbackToLocal selects whether a failed remote-availability
+	// preflight falls back to local execution instead of failing outright.
+	FallbackToLocal bool
+
+	SSH       SSHConfig
+	Execution ExecutionConfig
+
+	// Env holds [env] placeholder values (e.g. "{remote_cache}/uv") applied
+	// to the remote command environment. Placeholders are left intact by
+	// Load/merge and are only expanded by ExpandRemote, since expansion
+	// requires the resolved remote cache/state directories that depend on
+	// workspace identity.
+	Env map[string]string
+
+	// SyncExclude is the union of user- and repo-level rsync exclude
+	// patterns, in first-seen order. It supplements, and never replaces,
+	// the mandatory excludes (.git/, spec §9.3 defaults, .rexecignore)
+	// assembled by internal/sync.
+	SyncExclude []string
+
+	Provision ProvisionConfig
+}
+
+// SSHConfig controls the OpenSSH client options rexec applies to every
+// remote invocation (spec §14.1, §27 SSH behavior).
+type SSHConfig struct {
+	// BatchMode forces ssh -o BatchMode=yes, disabling interactive prompts.
+	BatchMode bool
+
+	ConnectTimeoutSeconds      int
+	ServerAliveIntervalSeconds int
+	ServerAliveCountMax        int
+}
+
+// ExecutionConfig controls automatic parallelism injection (spec §11.9).
+type ExecutionConfig struct {
+	// AutoParallel enables detection-based -j/--parallel/-n injection for
+	// recognized build/test commands.
+	AutoParallel bool
+
+	// Jobs is the configured job count. Zero means unset: callers fall
+	// back to remote CPU-count detection (internal/parallel.EffectiveJobs).
+	Jobs int
+}
+
+// ProvisionConfig declares remote setup prerequisites (spec §14.2, §14.3).
+// It intentionally excludes any arbitrary-shell escape hatch; requirements
+// are typed package/tool declarations only.
+type ProvisionConfig struct {
+	// Enabled selects whether `rexec setup`/preflight provisioning runs
+	// at all.
+	Enabled bool
+
+	Fedora FedoraProvision
+
+	// Tools declares shared tool requirements keyed by tool name.
+	Tools map[string]ToolRequirement
+}
+
+// FedoraProvision declares Fedora system packages required on the remote
+// host.
+type FedoraProvision struct {
+	// Packages is the union of user- and repo-declared packages, in
+	// first-seen order (repo extends the user baseline; it never removes
+	// packages the user declared).
+	Packages []string
+}
+
+// ToolRequirement is a minimal, typed tool prerequisite: a probe command
+// used to check whether the tool is already present. It deliberately has
+// no arbitrary-shell field; see spec §14.3 (no sudo_command escape hatch).
+type ToolRequirement struct {
+	// Probe is the command run on the remote host to check whether the
+	// tool is already installed (exit 0 => satisfied).
+	Probe string
+}
+
+// Defaults returns rexec's built-in configuration, matching the values in
+// spec §14.1's recommended baseline. It is the base layer that Load merges
+// user and repository configuration on top of.
+func Defaults() Config {
+	return Config{
+		Host:            "worker",
+		RemoteStateRoot: "~/.local/state/rexec",
+		RemoteCacheRoot: "~/.cache/rexec",
+		MaxSyncPasses:   3,
+		LockWait:        true,
+		FallbackToLocal: true,
+		SyncExclude:     nil,
+		Env:             nil,
+		SSH: SSHConfig{
+			BatchMode:                  true,
+			ConnectTimeoutSeconds:      5,
+			ServerAliveIntervalSeconds: 15,
+			ServerAliveCountMax:        3,
+		},
+		Execution: ExecutionConfig{
+			AutoParallel: true,
+			Jobs:         0, // unset -> dynamic detection
+		},
+		Provision: ProvisionConfig{
+			Enabled: true,
+		},
+	}
+}

@@ -1,0 +1,219 @@
+# rexec
+
+## NAME
+
+`rexec` — run a repository's own commands on the `worker` host, transparently, with local fallback.
+
+## SYNOPSIS
+
+```bash
+rexec [options] -- <command> [args...]
+rexec [options] --shell '<expression>'
+rexec <subcommand> [options]
+```
+
+## DESCRIPTION
+
+`rexec` synchronizes the current repository to `worker` over `rsync`, runs the given command there over `ssh`, streams its output back, and exits with the remote command's own exit code. When the remote host is unavailable it falls back to running the command locally unless `--remote-only` is given. See `docs/remote-execution.md` for the full specification this implementation follows.
+
+## INSTALLATION
+
+```bash
+go install ./cmd/rexec
+```
+
+This installs `rexec` into `$(go env GOBIN)` (or `$(go env GOPATH)/bin`); make sure that directory is on `PATH`. Building directly is also supported:
+
+```bash
+go build ./cmd/rexec
+```
+
+## CONFIGURATION
+
+`rexec` reads TOML configuration in two layers, merged with command-line arguments taking highest precedence:
+
+```text
+built-in defaults < user config (~/.config/rexec/config.toml) < repository config (.rexec.toml) < CLI arguments
+```
+
+### User configuration — `~/.config/rexec/config.toml`
+
+```toml
+[default]
+host = "worker"
+remote_state_root = "~/.local/state/rexec"
+remote_cache_root = "~/.cache/rexec"
+max_sync_passes = 3
+lock_wait = true
+fallback_to_local = true
+
+[ssh]
+batch_mode = true
+connect_timeout_seconds = 5
+server_alive_interval_seconds = 15
+server_alive_count_max = 3
+
+[execution]
+auto_parallel = true
+# Omit `jobs` to use all logical CPUs detected on the worker.
+
+[provision]
+enabled = true
+
+[provision.fedora]
+packages = [
+  # User-selected shared development packages.
+]
+```
+
+The SSH host is the exact SSH alias configured in `~/.ssh/config` (`worker` above); `rexec` does not duplicate hostname, user, or key configuration that already belongs there.
+
+### Repository configuration — `.rexec.toml`
+
+Optional, at the repository root:
+
+```toml
+[remote]
+host = "worker"
+
+[env]
+UV_CACHE_DIR = "{remote_cache}/uv"
+UV_PROJECT_ENVIRONMENT = "{remote_cache}/python-env"
+
+[sync]
+exclude = [
+  ".env",
+  ".env.*",
+  "scratch/",
+]
+
+[provision.fedora]
+packages = [
+  # Repository-specific system development packages, if any.
+]
+
+[provision.tools]
+# Declarative shared tool requirements may be added here.
+
+[artifacts]
+# Optional named convenience groups for future use.
+```
+
+`.rexec.toml` configures remote execution and declarative remote prerequisites; it is deliberately not a general task runner (spec §14.3) and has no arbitrary root-shell escape hatch.
+
+### `.rexecignore`
+
+An optional per-repository file, alongside `.gitignore`, listing additional rsync exclude patterns for files that should stay local (for example, local secrets not required remotely). It is layered after the mandatory `.git/` exclusion and any `[sync] exclude` entries in `.rexec.toml`. `rexec` does not automatically treat `.gitignore` as `.rexecignore`; a missing `.rexecignore` is normal.
+
+Exclusion applies at synchronization time only: it stops a file from being sent, and does not remove one that is already there. A file added to `.rexecignore` after it has already been mirrored stays in the remote worktree, because the exclude rule now also hides it from the deletion pass. After newly excluding a secret, run `rexec clean` so the next synchronization rebuilds the worktree without it.
+
+## EVERYDAY USAGE
+
+Run a command on `worker`, falling back locally if the host is unreachable:
+
+```bash
+rexec -- uv run pytest
+rexec -- cargo test
+rexec -- uv run ruff check .
+```
+
+Run a shell expression remotely instead of an argv list:
+
+```bash
+rexec --shell 'uv run pytest -k "not slow"'
+```
+
+Because a remote `rexec` invocation is still just an ordinary shell command with streamed output and a meaningful exit code, it drops directly into VS Code tasks and coding-agent tool calls (see the VS Code example below); no dedicated remote-execution API is needed.
+
+## POLICY FLAGS
+
+| Flag | Effect |
+| --- | --- |
+| `--remote-only` | Require remote execution; never fall back locally. |
+| `--local` | Execute locally; no SSH, sync, or locking. |
+| `--jobs N` | Remote job count (N >= 1); overrides CPU detection. |
+| `--no-auto-parallel` | Export `REXEC_JOBS` but do not rewrite argv to inject a parallelism flag. |
+| `--env NAME=value` | Forward one environment entry remotely (repeatable). |
+| `--shell 'expr'` | Run `expr` through the remote shell instead of an argv after `--`. |
+| `--pull path` | Copy a remote artifact back after execution (repeatable). |
+| `--no-wait` | Fail immediately when the workspace lock is held instead of waiting. |
+| `-v`, `-vv` | Info- and debug-level diagnostics on stderr. |
+| `--version` | Print the rexec version and exit. |
+
+`--remote-only` and `--local` are mutually exclusive.
+
+## SUBCOMMANDS
+
+### `rexec setup [--check|--upgrade]`
+
+Converge the remote host to the declared package/tool baseline from `[provision]` configuration. `--check` reports drift without changing anything (exit `3` if drift is found); `--upgrade` allows upgrading already-installed packages instead of only installing missing ones.
+
+### `rexec doctor`
+
+Runs the environment checklist described in spec §16: SSH reachability and batch-mode suitability, remote free space, and provisioning status. Useful for confirming a host is ready for unattended agent/VS Code execution.
+
+### `rexec sync`
+
+Synchronizes the workspace to `worker` without executing a command.
+
+### `rexec path`
+
+Prints the remote workspace path for the current repository.
+
+### `rexec clean [--cache|--all]`
+
+Removes remote workspace state. `--cache` clears cached artifacts only; `--all` removes the full remote workspace for this repository.
+
+## ARTIFACT PULL
+
+Use `--pull PATH` (repeatable) to copy files or directories back from the remote workspace after the command completes, for example a build output:
+
+```bash
+rexec --pull dist/ -- uv build
+```
+
+Each `--pull` path is validated against traversal before it reaches the remote side.
+
+## EXIT CODES
+
+| Code | Meaning |
+| --- | --- |
+| _(passthrough)_ | The remote (or local-fallback) command's own exit code. |
+| `2` | Usage error. |
+| `3` | `rexec setup --check` found drift between declared and actual state. |
+| `20` | Remote unavailable (and `--remote-only` prevented fallback). |
+| `21` | Client-side failure unrelated to the remote command. |
+| `22` | Sync (rsync) failure. |
+| `23` | Transport failure after the remote command had already started. |
+| `24` | Artifact pull failure. |
+| `25` | Package convergence succeeded but declared tools remain unresolved. |
+
+Codes `20`-`24` are the reserved transport/client range; `rexec` never reuses them for a remote program's own exit status.
+
+## VS CODE INTEGRATION
+
+`rexec` needs no VS Code extension because it is an ordinary shell command. Example `.vscode/tasks.json`:
+
+```json
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "Test: Remote",
+			"type": "shell",
+			"command": "rexec -- uv run pytest",
+			"group": "test",
+			"problemMatcher": []
+		},
+		{
+			"label": "Build wheel: Remote",
+			"type": "shell",
+			"command": "rexec --pull dist/ -- uv build"
+		}
+	]
+}
+```
+
+## SEE ALSO
+
+`docs/remote-execution.md` (full specification), `docs/handoff/architecture.md` (package structure).

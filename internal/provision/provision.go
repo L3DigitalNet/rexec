@@ -1,0 +1,355 @@
+// Package provision converges the remote host to rexec's declared baseline:
+// Fedora system packages, shared developer tools, and the rexec state/cache
+// roots (spec §6.3, §6.4, §27.6).
+//
+// This is the only rexec code path permitted to run privileged commands on the
+// remote host, so its central invariant is that no repository-provided string
+// can ever become part of a privileged invocation. Two independent mechanisms
+// enforce that:
+//
+//  1. Every package and tool name is validated against the RPM name charset
+//     before it is used, so a value carrying whitespace or shell metacharacters
+//     is rejected with a diagnostic naming it — never quoted and executed.
+//  2. Privileged commands are built from a fixed argv allow-list
+//     (`sudo dnf install -y --`, `sudo dnf upgrade -y --`) with validated names
+//     appended as separate argv words. There is deliberately no generic
+//     `sudo_command` escape hatch (spec §14.3), and configured tool probes run
+//     unprivileged only.
+//
+// Detect, Plan and Verify are strictly read-only and noninteractive; only Apply
+// may escalate privilege, and only it may pass the caller's stdin through for
+// an interactive sudo password prompt (spec §6.3).
+package provision
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+
+	"github.com/L3DigitalNet/remote-execution/internal/config"
+)
+
+// Validation and precondition failures. Callers may match these with
+// [errors.Is].
+var (
+	// ErrInvalidName reports a package or tool name that is not a plain RPM
+	// name. It is the defense-in-depth check that runs before shell quoting.
+	ErrInvalidName = errors.New("provision: invalid requirement name")
+
+	// ErrUnsupportedOS reports a remote host that is not Fedora. The Fedora
+	// provider refuses to mutate such a host.
+	ErrUnsupportedOS = errors.New("provision: unsupported remote OS")
+
+	// ErrOSReleaseUnreadable reports that /etc/os-release could not be read or
+	// carried no ID field, so the remote distribution is unknown.
+	ErrOSReleaseUnreadable = errors.New("provision: cannot identify remote OS")
+
+	// ErrPlanRequired reports an Apply call with a Plan that was not produced
+	// by Plan (no detected OS). Apply never re-detects: refusing is safer than
+	// silently mutating a host whose identity was never established.
+	ErrPlanRequired = errors.New("provision: plan was not produced by Plan")
+
+	// ErrRemoteCommand reports a remote command that failed in a way that
+	// leaves convergence undefined (non-zero exit of an install or mkdir).
+	ErrRemoteCommand = errors.New("provision: remote command failed")
+)
+
+// FedoraID is the /etc/os-release ID value the Fedora provider requires.
+const FedoraID = "fedora"
+
+// OSInfo describes the remote distribution as reported by /etc/os-release.
+type OSInfo struct {
+	// ID is the machine-readable distribution id (e.g. "fedora").
+	ID string
+
+	// VersionID is the machine-readable release (e.g. "44"). It may be empty
+	// on rolling distributions.
+	VersionID string
+
+	// PrettyName is the human-readable name used in reports.
+	PrettyName string
+}
+
+// String renders the OS for diagnostics, preferring the pretty name.
+func (o OSInfo) String() string {
+	switch {
+	case o.PrettyName != "":
+		return o.PrettyName
+	case o.VersionID != "":
+		return o.ID + " " + o.VersionID
+	default:
+		return o.ID
+	}
+}
+
+// Tool is a declared shared developer CLI requirement.
+type Tool struct {
+	// Name is the executable name. It is validated as an RPM-style name so it
+	// can be embedded in a probe command safely.
+	Name string
+
+	// Probe is the optional configured presence check, run UNPRIVILEGED in a
+	// remote login shell. Empty means `command -v <Name>`.
+	//
+	// A probe is never combined with sudo: configuration may describe how to
+	// observe the host, never how to change it as root (spec §14.3).
+	Probe string
+}
+
+// Requirements is the declared desired state of the remote host: the merged
+// user and repository provisioning configuration (spec §6.4) plus the rexec
+// directory roots that setup must create.
+type Requirements struct {
+	// Packages are Fedora system package names, in declaration order.
+	Packages []string
+
+	// Tools are shared CLI requirements, ordered by name.
+	Tools []Tool
+
+	// Directories are rexec state/cache roots to create. A leading "~" is
+	// expanded against the remote user's home directory by Apply; the paths
+	// are created unprivileged.
+	Directories []string
+}
+
+// RequirementsFrom converts merged configuration into Requirements, validating
+// every package and tool name up front so an invalid declaration is reported
+// before any remote command is built.
+//
+// dirs are the rexec state/cache roots (config.RemoteStateRoot,
+// config.RemoteCacheRoot); they are paths rather than names and are not subject
+// to the RPM-name charset.
+func RequirementsFrom(cfg config.ProvisionConfig, dirs ...string) (Requirements, error) {
+	req := Requirements{
+		Packages:    append([]string(nil), cfg.Fedora.Packages...),
+		Directories: append([]string(nil), dirs...),
+	}
+	if err := ValidateNames(req.Packages); err != nil {
+		return Requirements{}, err
+	}
+
+	// Tool order follows the sorted key set: the configuration is a map, and
+	// unstable ordering would make plans, reports and tests nondeterministic.
+	names := make([]string, 0, len(cfg.Tools))
+	for name := range cfg.Tools {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	if err := ValidateNames(names); err != nil {
+		return Requirements{}, err
+	}
+	for _, name := range names {
+		req.Tools = append(req.Tools, Tool{Name: name, Probe: cfg.Tools[name].Probe})
+	}
+	return req, nil
+}
+
+// ValidateName reports whether name is usable as a package or tool name.
+//
+// The accepted charset is the RPM name charset ([A-Za-z0-9._+-]) with a leading
+// '-' additionally rejected, so a name can never be mistaken for an option by
+// `dnf`, `rpm` or `command -v`. Everything else — whitespace, quotes, `;`,
+// `$(`, backticks, and every non-ASCII byte including Unicode look-alikes — is
+// refused. This runs before shell.Quote, not instead of it: quoting makes a
+// hostile value inert, while this check makes it impossible to declare.
+func ValidateName(name string) error {
+	if name == "" {
+		return fmt.Errorf("%w: empty name", ErrInvalidName)
+	}
+	if name[0] == '-' {
+		return fmt.Errorf("%w: %q must not start with '-'", ErrInvalidName, name)
+	}
+	for i := range len(name) {
+		if !isNameByte(name[i]) {
+			return fmt.Errorf("%w: %q contains disallowed character %q", ErrInvalidName, name, string(name[i]))
+		}
+	}
+	return nil
+}
+
+// ValidateNames validates every name, reporting the first offending value.
+func ValidateNames(names []string) error {
+	for _, name := range names {
+		if err := ValidateName(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isNameByte(c byte) bool {
+	switch {
+	case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		return true
+	}
+	return c == '.' || c == '_' || c == '+' || c == '-'
+}
+
+// Plan is the computed, purely descriptive delta between the declared
+// requirements and the observed remote host. It performs no I/O of its own and
+// is what --check reports (spec §6.3, AC-26).
+type Plan struct {
+	// OS is the distribution observed during planning. Apply refuses a Plan
+	// whose OS is not Fedora.
+	OS OSInfo
+
+	// MissingPackages are declared packages that `rpm -q` did not find.
+	MissingPackages []string
+
+	// SatisfiedPackages are declared packages already installed.
+	SatisfiedPackages []string
+
+	// MissingTools are declared tools whose probe failed.
+	MissingTools []string
+
+	// SatisfiedTools are declared tools whose probe succeeded.
+	SatisfiedTools []string
+
+	// UpgradePackages are the declared packages that --upgrade would move to
+	// newer allowed versions. It is empty unless upgrade mode was requested,
+	// and never contains anything not declared (spec §6.3).
+	UpgradePackages []string
+
+	// Directories are the rexec roots Apply will create (mkdir -p, so listing
+	// them implies no drift detection: creation is idempotent).
+	Directories []string
+
+	// Tools carries the declared tool requirements so Apply can re-probe the
+	// missing ones after package installation.
+	Tools []Tool
+}
+
+// ChangesHost reports whether applying this plan would modify the remote host's
+// package set. Directory creation is excluded because mkdir -p on an existing
+// root is not a change.
+func (p Plan) ChangesHost() bool {
+	return len(p.MissingPackages) > 0 || len(p.UpgradePackages) > 0
+}
+
+// PlanOptions selects the planning mode.
+type PlanOptions struct {
+	// Upgrade requests `setup --upgrade` semantics: every declared package is
+	// listed for upgrade, in addition to installing missing ones.
+	Upgrade bool
+}
+
+// ApplyOptions controls how a plan is applied.
+type ApplyOptions struct {
+	// Interactive permits an interactive sudo password prompt by passing the
+	// caller's stdin through to the remote command. It is honoured only by
+	// Apply; Detect, Plan and Verify are always noninteractive. When false,
+	// sudo is invoked with -n so a host that would prompt fails fast instead
+	// of hanging.
+	Interactive bool
+
+	// Stdout and Stderr receive the streamed output of privileged commands so
+	// the user can see what dnf is doing. Nil means the runner's default.
+	Stdout, Stderr io.Writer
+}
+
+// CheckKind distinguishes the two requirement classes in a CheckResult.
+type CheckKind string
+
+const (
+	// CheckPackage is a Fedora system package requirement.
+	CheckPackage CheckKind = "package"
+
+	// CheckTool is a shared developer CLI requirement.
+	CheckTool CheckKind = "tool"
+)
+
+// CheckResult is the post-convergence status of one declared requirement,
+// produced by Verify (spec §6.3 step 7).
+type CheckResult struct {
+	Kind      CheckKind
+	Name      string
+	Satisfied bool
+
+	// Detail carries the observed evidence: the resolved executable path for a
+	// satisfied tool, or a short failure reason.
+	Detail string
+}
+
+// UnsatisfiedToolsError reports declared tools that are still absent after a
+// successful package convergence.
+//
+// It is not a failure of Apply's own actions: typed configuration declares only
+// how to *probe* for a tool, never how to install it as root, so a tool that no
+// declared package provides cannot be converged automatically. Callers surface
+// it as a "install these yourself, or declare the providing package"
+// diagnostic.
+type UnsatisfiedToolsError struct {
+	Tools []string
+}
+
+func (e *UnsatisfiedToolsError) Error() string {
+	return "provision: declared tools not present after convergence: " + strings.Join(e.Tools, ", ")
+}
+
+// ParseOSRelease parses the contents of /etc/os-release.
+//
+// The format is shell-like `KEY=value` with optionally quoted values; only the
+// three fields rexec reports are extracted. A missing ID is an error, because
+// "unknown distribution" must never be treated as a supported one.
+func ParseOSRelease(content string) (OSInfo, error) {
+	var info OSInfo
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		value = unquoteOSReleaseValue(strings.TrimSpace(value))
+		switch strings.TrimSpace(key) {
+		case "ID":
+			info.ID = value
+		case "VERSION_ID":
+			info.VersionID = value
+		case "PRETTY_NAME":
+			info.PrettyName = value
+		}
+	}
+	if info.ID == "" {
+		return OSInfo{}, fmt.Errorf("%w: no ID field in /etc/os-release", ErrOSReleaseUnreadable)
+	}
+	return info, nil
+}
+
+func unquoteOSReleaseValue(v string) string {
+	if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
+		return v[1 : len(v)-1]
+	}
+	return v
+}
+
+// ParsePackageQuery interprets the stdout of
+// `rpm -q --qf '%{NAME}\n' -- <packages...>` and splits requested into the
+// installed and missing sets, preserving request order.
+//
+// The query format is what makes the parse safe: an installed package emits its
+// name as the only token on a line, while rpm's failure line for an absent
+// package ("package foo is not installed") contains spaces and therefore never
+// matches a requested name.
+func ParsePackageQuery(out string, requested []string) (satisfied, missing []string) {
+	present := make(map[string]bool, len(requested))
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.ContainsAny(line, " \t") {
+			continue
+		}
+		present[line] = true
+	}
+	for _, pkg := range requested {
+		if present[pkg] {
+			satisfied = append(satisfied, pkg)
+			continue
+		}
+		missing = append(missing, pkg)
+	}
+	return satisfied, missing
+}

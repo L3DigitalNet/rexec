@@ -1,0 +1,344 @@
+package sync
+
+import (
+	"context"
+	"errors"
+	"os"
+	osexec "os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/L3DigitalNet/remote-execution/internal/config"
+	"github.com/L3DigitalNet/remote-execution/internal/exec"
+)
+
+// The integration tests below drive the real system rsync between two temporary
+// directories, with Host empty so no ssh (and no localhost login) is involved.
+// They exist because the unit tests can only prove that rexec builds the argv it
+// intended; only rsync itself can prove that argv actually mirrors deletions,
+// honours the exclude order, and keeps .git out of the remote worktree
+// (AC-02, AC-03, AC-15).
+
+func requireRsync(t *testing.T) {
+	t.Helper()
+	if _, err := osexec.LookPath(DefaultRsyncPath); err != nil {
+		t.Skipf("rsync not available: %v", err)
+	}
+}
+
+// localSyncer wires a Syncer between two real directories with no remote host.
+func localSyncer(t *testing.T, local, remote string) *Syncer {
+	t.Helper()
+	excludes, err := BuildExcludes(local, []string{"config-excluded/"})
+	if err != nil {
+		t.Fatalf("BuildExcludes: %v", err)
+	}
+	return &Syncer{
+		LocalRoot:      local,
+		RemoteWorktree: remote,
+		Excludes:       excludes,
+		MaxPasses:      3,
+		Stderr:         os.Stderr,
+	}
+}
+
+func mustExist(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("expected %s to exist: %v", path, err)
+	}
+}
+
+func mustNotExist(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("expected %s to be absent, stat err = %v", path, err)
+	}
+}
+
+func TestIntegrationMirrorsTreeAndHonoursExcludes(t *testing.T) {
+	t.Parallel()
+	requireRsync(t)
+
+	local, remote := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(local, "src", "main.go"), "package main\n")
+	writeFile(t, filepath.Join(local, "untracked.txt"), "untracked\n")  // AC-01
+	writeFile(t, filepath.Join(local, "build", "generated.o"), "obj\n") // §9.3: kept
+	writeFile(t, filepath.Join(local, "target", "artifact.bin"), "bin\n")
+	writeFile(t, filepath.Join(local, ".git", "config"), "[core]\n") // AC-03
+	writeFile(t, filepath.Join(local, "__pycache__", "m.pyc"), "x\n")
+	writeFile(t, filepath.Join(local, ".venv", "pyvenv.cfg"), "x\n")
+	writeFile(t, filepath.Join(local, "config-excluded", "x.txt"), "x\n")
+	writeFile(t, filepath.Join(local, ".env"), "SECRET=hunter2\n") // AC-15
+	writeFile(t, filepath.Join(local, "secrets", "key.pem"), "key\n")
+	writeFile(t, filepath.Join(local, IgnoreFileName), "# secrets\n.env\nsecrets/\n")
+
+	passes, err := localSyncer(t, local, remote).Converge(t.Context())
+	if err != nil {
+		t.Fatalf("Converge: %v", err)
+	}
+	if passes != 2 {
+		t.Errorf("passes = %d, want 2 for a quiescent tree", passes)
+	}
+
+	mustExist(t, filepath.Join(remote, "src", "main.go"))
+	mustExist(t, filepath.Join(remote, "untracked.txt"))
+	mustExist(t, filepath.Join(remote, "build", "generated.o"))
+	mustExist(t, filepath.Join(remote, "target", "artifact.bin"))
+	// .rexecignore itself synchronizes (spec §9.4).
+	mustExist(t, filepath.Join(remote, IgnoreFileName))
+
+	mustNotExist(t, filepath.Join(remote, ".git"))
+	mustNotExist(t, filepath.Join(remote, "__pycache__"))
+	mustNotExist(t, filepath.Join(remote, ".venv"))
+	mustNotExist(t, filepath.Join(remote, "config-excluded"))
+	mustNotExist(t, filepath.Join(remote, ".env"))
+	mustNotExist(t, filepath.Join(remote, "secrets"))
+}
+
+// AC-02: a locally deleted file disappears from the mirror on the next sync.
+func TestIntegrationPropagatesDeletions(t *testing.T) {
+	t.Parallel()
+	requireRsync(t)
+
+	local, remote := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(local, "keep.txt"), "keep\n")
+	writeFile(t, filepath.Join(local, "gone", "doomed.txt"), "bye\n")
+
+	s := localSyncer(t, local, remote)
+	if _, err := s.Converge(t.Context()); err != nil {
+		t.Fatalf("first Converge: %v", err)
+	}
+	mustExist(t, filepath.Join(remote, "gone", "doomed.txt"))
+
+	if err := os.RemoveAll(filepath.Join(local, "gone")); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if _, err := s.Converge(t.Context()); err != nil {
+		t.Fatalf("second Converge: %v", err)
+	}
+
+	mustNotExist(t, filepath.Join(remote, "gone"))
+	mustExist(t, filepath.Join(remote, "keep.txt"))
+}
+
+// A stray file created directly in the mirror is also removed, which is what
+// keeps the remote a mirror of local authority (D1) rather than a union.
+func TestIntegrationRemovesRemoteOnlyFiles(t *testing.T) {
+	t.Parallel()
+	requireRsync(t)
+
+	local, remote := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(local, "a.txt"), "a\n")
+	writeFile(t, filepath.Join(remote, "stray.txt"), "stray\n")
+
+	if _, err := localSyncer(t, local, remote).Converge(t.Context()); err != nil {
+		t.Fatalf("Converge: %v", err)
+	}
+	mustNotExist(t, filepath.Join(remote, "stray.txt"))
+}
+
+func TestIntegrationPreservesSymlinksAndExecutableBits(t *testing.T) {
+	t.Parallel()
+	requireRsync(t)
+
+	local, remote := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(local, "run.sh"), "#!/bin/sh\n")
+	if err := os.Chmod(filepath.Join(local, "run.sh"), 0o700); err != nil { // #nosec G302 -- test script needs the exec bit to verify executable-bit preservation.
+		t.Fatalf("chmod: %v", err)
+	}
+	if err := os.Symlink("run.sh", filepath.Join(local, "link.sh")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if _, err := localSyncer(t, local, remote).Converge(t.Context()); err != nil {
+		t.Fatalf("Converge: %v", err)
+	}
+
+	info, err := os.Stat(filepath.Join(remote, "run.sh"))
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if info.Mode().Perm()&0o100 == 0 {
+		t.Errorf("executable bit lost: mode = %v", info.Mode())
+	}
+	link, err := os.Lstat(filepath.Join(remote, "link.sh"))
+	if err != nil {
+		t.Fatalf("lstat: %v", err)
+	}
+	if link.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("symlink not preserved: mode = %v", link.Mode())
+	}
+}
+
+// AC-16 end to end: a real write landing between the initial pass and the first
+// convergence pass forces an extra pass, and execution proceeds once it settles.
+func TestIntegrationConvergesAfterMidSyncWrite(t *testing.T) {
+	t.Parallel()
+	requireRsync(t)
+
+	local, remote := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(local, "a.txt"), "a\n")
+
+	s := localSyncer(t, local, remote)
+	perturbed := false
+	s.Run = func(ctx context.Context, c exec.Cmd) (string, int, error) {
+		out, code, err := exec.Output(ctx, c)
+		if !perturbed {
+			perturbed = true
+			writeFile(t, filepath.Join(local, "b.txt"), "written mid-sync\n")
+		}
+		return out, code, err
+	}
+
+	passes, err := s.Converge(t.Context())
+	if err != nil {
+		t.Fatalf("Converge: %v", err)
+	}
+	if passes != 3 {
+		t.Errorf("passes = %d, want 3 (initial, changed, clean)", passes)
+	}
+	mustExist(t, filepath.Join(remote, "b.txt"))
+}
+
+// AC-17 end to end: a tree that never settles fails before execution.
+func TestIntegrationUnstableTreeFails(t *testing.T) {
+	t.Parallel()
+	requireRsync(t)
+
+	local, remote := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(local, "a.txt"), "a\n")
+
+	s := localSyncer(t, local, remote)
+	n := 0
+	s.Run = func(ctx context.Context, c exec.Cmd) (string, int, error) {
+		out, code, err := exec.Output(ctx, c)
+		n++
+		// The churn must change the file's *size*, not just its contents: see
+		// Converge's note on rsync's quick check, which ignores sub-second mtime
+		// differences and so would not see a same-size rewrite within a second.
+		writeFile(t, filepath.Join(local, "churn.txt"), strings.Repeat("churn\n", n))
+		return out, code, err
+	}
+
+	if _, err := s.Converge(t.Context()); !errors.Is(err, ErrUnstableTree) {
+		t.Fatalf("Converge error = %v, want ErrUnstableTree", err)
+	}
+}
+
+// Paths containing spaces survive argument construction; -s keeps them off any
+// remote shell command line and rsync receives them as single arguments.
+func TestIntegrationPathsWithSpaces(t *testing.T) {
+	t.Parallel()
+	requireRsync(t)
+
+	base := t.TempDir()
+	local := filepath.Join(base, "my repo")
+	remote := filepath.Join(base, "work trees", "abc def")
+	if err := os.MkdirAll(remote, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	writeFile(t, filepath.Join(local, "a file.txt"), "spaces\n")
+	writeFile(t, filepath.Join(local, "a dir", "nested file.txt"), "more\n")
+
+	if _, err := localSyncer(t, local, remote).Converge(t.Context()); err != nil {
+		t.Fatalf("Converge: %v", err)
+	}
+	mustExist(t, filepath.Join(remote, "a file.txt"))
+	mustExist(t, filepath.Join(remote, "a dir", "nested file.txt"))
+}
+
+// AC-14: declared artifacts come back, as files and as directories, and a
+// repeated pull is idempotent rather than nesting dist/dist.
+func TestIntegrationPullFilesAndDirectories(t *testing.T) {
+	t.Parallel()
+	requireRsync(t)
+
+	local, remote := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(remote, "dist", "pkg.whl"), "wheel\n")
+	writeFile(t, filepath.Join(remote, "dist", "sub", "extra.txt"), "extra\n")
+	writeFile(t, filepath.Join(remote, "reports", "coverage.xml"), "<coverage/>\n")
+	writeFile(t, filepath.Join(remote, "out dir", "art.bin"), "bin\n")
+
+	s := localSyncer(t, local, remote)
+	paths := []string{"dist/", "reports/coverage.xml", "out dir"}
+	for range 2 { // twice: the second pull must not nest or fail
+		if err := s.Pull(t.Context(), paths, ""); err != nil {
+			t.Fatalf("Pull: %v", err)
+		}
+	}
+
+	mustExist(t, filepath.Join(local, "dist", "pkg.whl"))
+	mustExist(t, filepath.Join(local, "dist", "sub", "extra.txt"))
+	mustExist(t, filepath.Join(local, "reports", "coverage.xml"))
+	mustExist(t, filepath.Join(local, "out dir", "art.bin"))
+	mustNotExist(t, filepath.Join(local, "dist", "dist"))
+}
+
+// A pull adds without removing: the local tree stays authoritative.
+func TestIntegrationPullDoesNotDeleteLocalFiles(t *testing.T) {
+	t.Parallel()
+	requireRsync(t)
+
+	local, remote := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(remote, "dist", "pkg.whl"), "wheel\n")
+	writeFile(t, filepath.Join(local, "dist", "local-only.txt"), "mine\n")
+
+	if err := localSyncer(t, local, remote).Pull(t.Context(), []string{"dist"}, ""); err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	mustExist(t, filepath.Join(local, "dist", "local-only.txt"))
+	mustExist(t, filepath.Join(local, "dist", "pkg.whl"))
+}
+
+func TestIntegrationPullMissingArtifactFails(t *testing.T) {
+	t.Parallel()
+	requireRsync(t)
+
+	local, remote := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(remote, "present.txt"), "here\n")
+
+	err := localSyncer(t, local, remote).Pull(t.Context(), []string{"absent.txt", "present.txt"}, "")
+	if err == nil {
+		t.Fatal("Pull = nil error, want failure for the missing artifact")
+	}
+	// The requested artifact that does exist still arrives.
+	mustExist(t, filepath.Join(local, "present.txt"))
+}
+
+func TestNewAssemblesExcludesFromConfig(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, IgnoreFileName), "scratch/\n")
+
+	cfg := config.Defaults()
+	cfg.SyncExclude = []string{"datasets/"}
+
+	s, err := New(cfg, root, "/srv/rexec/wt")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if s.Host != cfg.Host || s.MaxPasses != cfg.MaxSyncPasses {
+		t.Errorf("New did not carry host/passes: %+v", s)
+	}
+	want := append([]string{MandatoryExclude}, DefaultExcludes()...)
+	want = append(want, "datasets/", "scratch/")
+	if !slices.Equal(s.Excludes, want) {
+		t.Errorf("Excludes\n got %q\nwant %q", s.Excludes, want)
+	}
+}
+
+func TestNewPropagatesExcludeFailure(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, IgnoreFileName), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if _, err := New(config.Defaults(), root, "/srv/rexec/wt"); err == nil {
+		t.Fatal("New = nil error, want the exclude-assembly failure")
+	}
+}

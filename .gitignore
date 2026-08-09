@@ -33,3 +33,6 @@ go.work.sum
 
 # Repository-local executable Go tools installed by `make go-tools`.
 .tools/
+
+# Orchestration scratch directory.
+.workflow/

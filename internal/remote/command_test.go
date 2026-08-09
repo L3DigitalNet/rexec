@@ -1,0 +1,231 @@
+package remote
+
+import (
+	"context"
+	"errors"
+	"os/exec"
+	"strings"
+	"testing"
+
+	iexec "github.com/L3DigitalNet/remote-execution/internal/exec"
+)
+
+func TestBuildCommand(t *testing.T) {
+	tests := []struct {
+		name string
+		cmd  RemoteCommand
+		want string
+	}{
+		{
+			name: "argv only",
+			cmd:  RemoteCommand{Argv: []string{"make", "test"}},
+			want: `make test`,
+		},
+		{
+			name: "directory prefix",
+			cmd:  RemoteCommand{Dir: "/srv/rexec/ws/repo", Argv: []string{"ls"}},
+			want: `cd /srv/rexec/ws/repo && ls`,
+		},
+		{
+			name: "environment is sorted for stable output",
+			cmd: RemoteCommand{
+				Dir:  "/w",
+				Env:  map[string]string{"UV_CACHE_DIR": "/c/uv", "REXEC_JOBS": "16"},
+				Argv: []string{"uv", "run", "pytest"},
+			},
+			want: `cd /w && REXEC_JOBS=16 UV_CACHE_DIR=/c/uv uv run pytest`,
+		},
+		{
+			name: "empty argument survives",
+			cmd:  RemoteCommand{Argv: []string{"echo", ""}},
+			want: `echo ''`,
+		},
+		{
+			name: "metacharacters in arguments are inert",
+			cmd:  RemoteCommand{Argv: []string{"echo", "a; rm -rf /", "$(id)", "`id`", "x|y", "*"}},
+			want: `echo 'a; rm -rf /' '$(id)' '` + "`id`" + `' 'x|y' '*'`,
+		},
+		{
+			name: "embedded single quote in argument",
+			cmd:  RemoteCommand{Argv: []string{"echo", "it's"}},
+			want: `echo 'it'\''s'`,
+		},
+		{
+			name: "environment value with metacharacters is quoted",
+			cmd: RemoteCommand{
+				Env:  map[string]string{"X": "a b; rm -rf / '$(id)'"},
+				Argv: []string{"env"},
+			},
+			want: `X='a b; rm -rf / '\''$(id)'\''' env`,
+		},
+		{
+			name: "empty environment value",
+			cmd:  RemoteCommand{Env: map[string]string{"X": ""}, Argv: []string{"env"}},
+			want: `X='' env`,
+		},
+		{
+			name: "directory with spaces and quotes",
+			cmd:  RemoteCommand{Dir: "/srv/it's here", Argv: []string{"pwd"}},
+			want: `cd '/srv/it'\''s here' && pwd`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := BuildCommand(tc.cmd)
+			if err != nil {
+				t.Fatalf("BuildCommand() error = %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("BuildCommand() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBuildCommandRejects(t *testing.T) {
+	tests := []struct {
+		name string
+		cmd  RemoteCommand
+	}{
+		{name: "empty argv", cmd: RemoteCommand{Dir: "/w"}},
+		{name: "empty env name", cmd: RemoteCommand{Env: map[string]string{"": "v"}, Argv: []string{"x"}}},
+		{name: "env name with equals", cmd: RemoteCommand{Env: map[string]string{"A=B": "v"}, Argv: []string{"x"}}},
+		{name: "env name with space", cmd: RemoteCommand{Env: map[string]string{"A B": "v"}, Argv: []string{"x"}}},
+		{name: "env name starting with digit", cmd: RemoteCommand{Env: map[string]string{"1A": "v"}, Argv: []string{"x"}}},
+		{name: "env name with metacharacter", cmd: RemoteCommand{Env: map[string]string{"A;id": "v"}, Argv: []string{"x"}}},
+		{name: "env name with dash", cmd: RemoteCommand{Env: map[string]string{"A-B": "v"}, Argv: []string{"x"}}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := BuildCommand(tc.cmd)
+			if !errors.Is(err, ErrInvalidCommand) {
+				t.Fatalf("BuildCommand() = %q, %v; want ErrInvalidCommand", got, err)
+			}
+		})
+	}
+}
+
+func TestBuildCommandAcceptsUnderscoreNames(t *testing.T) {
+	got, err := BuildCommand(RemoteCommand{
+		Env:  map[string]string{"_X9": "v"},
+		Argv: []string{"x"},
+	})
+	if err != nil {
+		t.Fatalf("BuildCommand() error = %v", err)
+	}
+	if got != `_X9=v x` {
+		t.Errorf("BuildCommand() = %q", got)
+	}
+}
+
+// shRunner stands in for the ssh transport: it drops the ssh options and host
+// and executes the generated remote command string with the local /bin/sh, so
+// quoting and environment scoping are verified against a real POSIX shell.
+type shRunner struct{}
+
+func (s shRunner) argv(c iexec.Cmd) []string {
+	return []string{"sh", "-c", c.Argv[len(c.Argv)-1]}
+}
+
+func (s shRunner) Run(ctx context.Context, c iexec.Cmd) (int, error) {
+	c.Argv = s.argv(c)
+	return iexec.Run(ctx, c)
+}
+
+func (s shRunner) Output(ctx context.Context, c iexec.Cmd) (string, int, error) {
+	c.Argv = s.argv(c)
+	return iexec.Output(ctx, c)
+}
+
+func TestRunThroughRealShell(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no POSIX shell available")
+	}
+
+	tests := []struct {
+		name string
+		cmd  RemoteCommand
+		want string
+	}{
+		{
+			name: "argument boundaries and metacharacters preserved",
+			cmd:  RemoteCommand{Argv: []string{"printf", "[%s]", "a b", "$(id)", "it's", ""}},
+			want: `[a b][$(id)][it's][]`,
+		},
+		{
+			name: "environment reaches the command",
+			cmd: RemoteCommand{
+				Env:  map[string]string{"REXEC_JOBS": "16", "ODD": "a b'c"},
+				Argv: []string{"sh", "-c", `printf '%s|%s' "$REXEC_JOBS" "$ODD"`},
+			},
+			want: `16|a b'c`,
+		},
+		{
+			name: "working directory applied",
+			cmd:  RemoteCommand{Dir: "/", Argv: []string{"pwd"}},
+			want: "/\n",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errOut strings.Builder
+			tc.cmd.Stdout = &out
+			tc.cmd.Stderr = &errOut
+			c := testClient(shRunner{})
+			code, err := c.Run(context.Background(), tc.cmd)
+			if err != nil {
+				t.Fatalf("Run() = %v (stderr %q)", err, errOut.String())
+			}
+			if code != 0 {
+				t.Fatalf("exit code = %d (stderr %q)", code, errOut.String())
+			}
+			if out.String() != tc.want {
+				t.Errorf("stdout = %q, want %q", out.String(), tc.want)
+			}
+		})
+	}
+}
+
+func TestRunThroughRealShellPropagatesExitCode(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no POSIX shell available")
+	}
+	var out, errOut strings.Builder
+	code, err := testClient(shRunner{}).Run(context.Background(), RemoteCommand{
+		Argv:   []string{"sh", "-c", "exit 7"},
+		Stdout: &out,
+		Stderr: &errOut,
+	})
+	if err != nil {
+		t.Fatalf("Run() = %v", err)
+	}
+	if code != 7 {
+		t.Errorf("code = %d, want 7", code)
+	}
+}
+
+func TestEnsureDirsAndRemoveThroughRealShell(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no POSIX shell available")
+	}
+	root := t.TempDir()
+	c := testClient(shRunner{})
+
+	target := root + "/ws/repo abc"
+	if err := c.EnsureDirs(context.Background(), target); err != nil {
+		t.Fatalf("EnsureDirs() = %v", err)
+	}
+	if err := c.RemoveUnderRoot(context.Background(), root, "ws/repo abc"); err != nil {
+		t.Fatalf("RemoveUnderRoot() = %v", err)
+	}
+	if _, err := exec.Command("test", "-d", target).Output(); err == nil { // #nosec G204 -- test intentionally runs a generated command string through sh.
+		t.Errorf("%q still exists after removal", target)
+	}
+	// The root itself must survive: only the validated subtree is removed.
+	if err := exec.Command("test", "-d", root+"/ws").Run(); err != nil { // #nosec G204 -- test intentionally runs a generated command string through sh.
+		t.Errorf("parent directory %q was removed", root+"/ws")
+	}
+}

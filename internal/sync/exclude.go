@@ -1,0 +1,111 @@
+package sync
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// MandatoryExclude is the one pattern rexec never lets a caller drop.
+//
+// The remote worktree must not contain a synchronized `.git/` (spec §9.3,
+// AC-03): the remote side is an execution mirror, not a clone, and copying the
+// object store would both dwarf the source transfer and let a remote tool mutate
+// history that only the local repository is authoritative for (D1, D3).
+const MandatoryExclude = ".git/"
+
+// IgnoreFileName is the optional repository-root file holding project-specific
+// rsync exclude patterns (spec §9.4).
+const IgnoreFileName = ".rexecignore"
+
+// DefaultExcludes returns the conservative built-in exclusions of spec §9.3:
+// local machine state and regenerable heavyweight caches.
+//
+// Generic build-output names such as build/ and target/ are deliberately absent.
+// Some repositories track source under exactly those names, and silently
+// withholding tracked source would make the remote tree differ from the local
+// one in a way no developer would think to look for (spec §9.3). Anyone who
+// wants them excluded declares it in configuration or `.rexecignore`.
+func DefaultExcludes() []string {
+	return []string{
+		".venv/",
+		"__pycache__/",
+		".pytest_cache/",
+		".mypy_cache/",
+		".ruff_cache/",
+		".tox/",
+		".nox/",
+		"node_modules/",
+		".DS_Store",
+	}
+}
+
+// BuildExcludes assembles the full ordered exclude list for a repository.
+//
+// Order is the policy, because rsync applies the first matching rule: the
+// mandatory `.git/` rule comes first and can never be overridden, then the
+// spec §9.3 defaults, then configured patterns, then `.rexecignore` from the
+// repository root — most general to most project-specific.
+//
+// A missing `.rexecignore` is normal and yields no error; any other read failure
+// does, because silently continuing would mean transferring files the developer
+// believed were withheld (AC-15). `.rexecignore` is not self-excluding: it
+// synchronizes with the rest of the tree unless a rule excludes it (spec §9.4).
+func BuildExcludes(repoRoot string, cfgExcludes []string) ([]string, error) {
+	defaults := DefaultExcludes()
+	excludes := make([]string, 0, len(defaults)+len(cfgExcludes)+8)
+	excludes = append(excludes, MandatoryExclude)
+	excludes = append(excludes, defaults...)
+
+	for _, pattern := range cfgExcludes {
+		// A blank configured pattern would become "--exclude=", which rsync
+		// rejects; drop it rather than fail a whole run over dead config.
+		if trimmed := strings.TrimSpace(pattern); trimmed != "" {
+			excludes = append(excludes, trimmed)
+		}
+	}
+
+	fromFile, err := readIgnoreFile(filepath.Join(repoRoot, IgnoreFileName))
+	if err != nil {
+		return nil, err
+	}
+	return append(excludes, fromFile...), nil
+}
+
+// readIgnoreFile parses `.rexecignore` into rsync exclude patterns.
+//
+// The syntax is rsync's own (spec §9.4); this function only strips the two
+// conveniences the spec's example relies on — blank lines and `#` comments.
+// It deliberately does not interpret, reorder, or validate the patterns, so a
+// developer's rule reaches rsync exactly as written.
+func readIgnoreFile(path string) ([]string, error) {
+	f, err := os.Open(path) // #nosec G304 -- path is the repository root's .rexecignore.
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("sync: read %s: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	var patterns []string
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		// Surrounding whitespace is stripped: rsync would treat a trailing
+		// space as part of the pattern, which is never what an editor-inserted
+		// space means.
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		patterns = append(patterns, line)
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("sync: read %s: %w", path, err)
+	}
+	return patterns, nil
+}

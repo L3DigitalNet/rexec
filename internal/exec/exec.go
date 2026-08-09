@@ -1,0 +1,216 @@
+// Package exec runs external commands (ssh, rsync, and local fallback
+// programs) with streaming output, context cancellation, and exit-status
+// extraction.
+//
+// The central contract of this package is that callers can always tell a
+// command that ran and exited non-zero from a command that never started.
+// Transport layers classify failures on that distinction (spec §27.12): a
+// non-zero exit of the requested program is a command result, while a failure
+// to start the local ssh/rsync binary is a client failure. Run therefore
+// returns (code, nil) whenever the child ran to completion, and a non-nil
+// error only when the child could not be started or was cancelled.
+//
+// Output is never buffered in full merely to replay it after completion
+// (spec §11.6, §27.3): the caller's writers are wired straight to the child.
+package exec
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	osexec "os/exec"
+	"strings"
+	"time"
+)
+
+// ExitStartFailure is the exit code reported alongside a *StartError, when the
+// command could never be launched (missing executable, unreadable working
+// directory, empty argv). 127 matches the POSIX shell convention for
+// "command not found" and is deliberately distinct from a successful run.
+const ExitStartFailure = 127
+
+// ExitUnknown is the exit code reported when a child ran but its final status
+// could not be established (an I/O failure while waiting, or a cancellation
+// that killed the process before the kernel status could be interpreted).
+// Callers must not treat it as a command result; the accompanying error is
+// always non-nil.
+const ExitUnknown = -1
+
+// terminateGrace is how long a cancelled child is given to exit after SIGTERM.
+// It is installed as the command's WaitDelay, which makes os/exec escalate to
+// SIGKILL and close the output plumbing once it expires. That second role
+// matters when Stdout/Stderr are not *os.File values: os/exec then interposes a
+// pipe, and a surviving grandchild holding the write end would otherwise block
+// Wait indefinitely.
+const terminateGrace = 2 * time.Second
+
+// Cmd describes a single external command invocation.
+//
+// The zero value is not usable: Argv must name the program and its arguments.
+// No shell is involved — Argv[0] is resolved through PATH and the remaining
+// elements are passed to the program verbatim, so callers that need shell
+// semantics must construct an explicit shell invocation themselves.
+type Cmd struct {
+	// Argv is the program and its arguments. Argv[0] is resolved via PATH.
+	Argv []string
+
+	// Dir is the child's working directory; empty means the current process's
+	// working directory.
+	Dir string
+
+	// Env holds additional environment entries in "KEY=value" form.
+	//
+	// Semantics: nil means the child inherits the parent environment unchanged.
+	// A non-nil Env is appended to os.Environ(), so entries here override
+	// inherited ones of the same name (the last assignment wins in exec) while
+	// everything else is still inherited. This package never offers a way to
+	// run with a fully empty environment, because ssh and rsync depend on
+	// inherited state such as HOME, PATH, and SSH_AUTH_SOCK.
+	Env []string
+
+	// Stdin, when non-nil, is wired to the child's standard input. A nil Stdin
+	// gives the child an immediately-closed (empty) stdin rather than the
+	// parent's, so background transports cannot steal terminal input.
+	Stdin io.Reader
+
+	// Stdout and Stderr receive the child's output as it is produced. Nil means
+	// os.Stdout / os.Stderr. Output is never accumulated in memory first.
+	Stdout io.Writer
+	Stderr io.Writer
+}
+
+// StartError reports that a command never ran: the executable was not found,
+// was not executable, the working directory was invalid, or Argv was empty.
+// Callers classify this as a client-side failure, never as a command result.
+type StartError struct {
+	Argv []string
+	Err  error
+}
+
+func (e *StartError) Error() string {
+	return fmt.Sprintf("exec: cannot start %s: %v", strings.Join(e.Argv, " "), e.Err)
+}
+
+func (e *StartError) Unwrap() error { return e.Err }
+
+// CancelError reports that a command started but was terminated because its
+// context was cancelled or its deadline expired. The child's exit status is
+// meaningless in this case; Err carries the context's reason.
+type CancelError struct {
+	Argv []string
+	Err  error
+}
+
+func (e *CancelError) Error() string {
+	return fmt.Sprintf("exec: %s cancelled: %v", strings.Join(e.Argv, " "), e.Err)
+}
+
+func (e *CancelError) Unwrap() error { return e.Err }
+
+// IsStartFailure reports whether err indicates the command never started.
+func IsStartFailure(err error) bool {
+	var se *StartError
+	return errors.As(err, &se)
+}
+
+// IsCancel reports whether err indicates the command was terminated by context
+// cancellation or deadline expiry.
+func IsCancel(err error) bool {
+	var ce *CancelError
+	return errors.As(err, &ce)
+}
+
+// Run starts the command and waits for it to finish, streaming its output to
+// the configured writers as it is produced.
+//
+// If the child ran to completion, Run returns its exit code and a nil error —
+// including for non-zero exits, which are command results and not failures of
+// this package. A non-nil error means either the child never started
+// (*StartError, with code ExitStartFailure) or it was killed by context
+// cancellation (*CancelError), or its status could not be determined
+// (code ExitUnknown).
+//
+// On cancellation the child's whole process group is signalled where the
+// platform allows it, so that ssh's own children die with it.
+func Run(ctx context.Context, c Cmd) (int, error) {
+	cmd, err := c.command(ctx)
+	if err != nil {
+		return ExitStartFailure, err
+	}
+	if err := cmd.Start(); err != nil {
+		return ExitStartFailure, &StartError{Argv: c.argvCopy(), Err: err}
+	}
+
+	waitErr := cmd.Wait()
+
+	// Cancellation is checked before the exit status is interpreted: a killed
+	// child reports a signal status that must not be mistaken for the remote
+	// program's own exit code (spec §27.13).
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ExitUnknown, &CancelError{Argv: c.argvCopy(), Err: ctxErr}
+	}
+	if waitErr == nil {
+		return 0, nil
+	}
+
+	var exitErr *osexec.ExitError
+	if errors.As(waitErr, &exitErr) {
+		return exitCode(exitErr), nil
+	}
+	return ExitUnknown, fmt.Errorf("exec: %s: %w", strings.Join(c.Argv, " "), waitErr)
+}
+
+// Output runs the command with its standard output captured and returned as a
+// string. It is intended only for small, bounded probes such as `nproc`;
+// anything whose output the user should see must go through Run, which streams.
+//
+// Standard error still streams to c.Stderr (or os.Stderr). The returned string
+// is whatever the child wrote before exiting, even when the exit code is
+// non-zero or an error is returned.
+func Output(ctx context.Context, c Cmd) (string, int, error) {
+	var buf strings.Builder
+	c.Stdout = &buf
+	code, err := Run(ctx, c)
+	return buf.String(), code, err
+}
+
+// command builds the os/exec command, including the platform-specific process
+// group setup and cancellation behaviour.
+func (c Cmd) command(ctx context.Context) (*osexec.Cmd, error) {
+	if len(c.Argv) == 0 {
+		return nil, &StartError{Err: errors.New("empty argv")}
+	}
+
+	cmd := osexec.CommandContext(ctx, c.Argv[0], c.Argv[1:]...) // #nosec G204 -- callers own argv construction; no shell is involved.
+	cmd.Dir = c.Dir
+	if c.Env != nil {
+		cmd.Env = append(os.Environ(), c.Env...)
+	}
+	if c.Stdin != nil {
+		cmd.Stdin = c.Stdin
+	}
+	cmd.Stdout = c.Stdout
+	if cmd.Stdout == nil {
+		cmd.Stdout = os.Stdout
+	}
+	cmd.Stderr = c.Stderr
+	if cmd.Stderr == nil {
+		cmd.Stderr = os.Stderr
+	}
+
+	// Detaching into its own process group lets cancellation reach grandchildren
+	// (ssh -> remote shell wrapper), but it also makes the child a background
+	// job for terminal purposes, where reading the tty raises SIGTTIN. Commands
+	// with wired stdin (interactive sudo during provisioning) therefore stay in
+	// the caller's group and are signalled individually.
+	setProcessGroup(cmd, c.Stdin == nil)
+	cmd.Cancel = func() error { return terminate(cmd) }
+	cmd.WaitDelay = terminateGrace
+	return cmd, nil
+}
+
+func (c Cmd) argvCopy() []string {
+	return append([]string(nil), c.Argv...)
+}
