@@ -69,6 +69,7 @@ var helpTopics = []helpTopic{
 	{"ignore", ".rexecignore syntax, and what exclusion does not remove", topicIgnore},
 	{"parallel", "REXEC_JOBS, automatic parallelism and its precedence rules", topicParallel},
 	{"caches", "remote workspace layout and the [env] cache placeholders", topicCaches},
+	{"logging", "the repository-local execution log under .rexec/", topicLogging},
 	{"exit-codes", "every exit status rexec can produce", topicExitCodes()},
 }
 
@@ -155,7 +156,9 @@ SUBCOMMANDS
   setup [--check|--upgrade]
         Converge the remote host to the declared package and tool baseline. --check
         reports drift and changes nothing; --upgrade also upgrades declared packages.
-        This is the only command that may install anything.
+        This is the only command that may install anything. It supports Fedora (dnf)
+        and Debian/Ubuntu (apt), detected automatically, and refuses other
+        distributions; running commands works on any POSIX host.
   doctor
         Run the environment checklist, printing [ok]/[fail] lines and ending in "ready".
   sync [--no-wait]
@@ -216,7 +219,8 @@ PREREQUISITES
     user, port or key settings; it passes the alias to ssh verbatim.
   * Noninteractive key-based authentication: rexec connects with BatchMode=yes and will
     not answer a password prompt.
-  * rsync and a POSIX shell on both machines, and git locally.
+  * rsync and a POSIX shell on both machines, and git locally. Any POSIX host can run
+    commands; only rexec setup needs a supported family (Fedora/dnf, Debian or Ubuntu/apt).
   * rexec doctor checks all of the above and reports exactly what is missing.
 
 TOPICS
@@ -392,9 +396,11 @@ must stay on this machine, such as local secrets or bulky generated data.
   * One pattern per line, in rsync's pattern syntax.
   * Blank lines are ignored; a line beginning with # is a comment.
   * A trailing / matches a directory, for example: scratch/
-  * Patterns apply in order, after the mandatory .git/ exclusion, the built-in defaults
-    (.venv/, __pycache__/, .pytest_cache/, .mypy_cache/, .ruff_cache/, .tox/, .nox/,
-    node_modules/, .DS_Store) and any [sync] exclude entries from .rexec.toml.
+  * Patterns apply in order, after the mandatory .git/ and .rexec/ exclusions, the
+    built-in defaults (.venv/, __pycache__/, .pytest_cache/, .mypy_cache/, .ruff_cache/,
+    .tox/, .nox/, node_modules/, .DS_Store) and any [sync] exclude entries from
+    .rexec.toml. The two mandatory rules cannot be overridden: the remote side is an
+    execution mirror, not a clone, and .rexec/ is this machine's own run log.
 
 Example:
 
@@ -503,6 +509,56 @@ committed .rexec.toml.
   rexec clean          remove the worktree (rebuilt on the next run)
   rexec clean --cache  remove the cache directory
   rexec clean --all    remove both
+`
+
+const topicLogging = `EXECUTION LOG
+
+rexec records what it did in the repository it did it in, under <repo>/.rexec/:
+
+  history.jsonl    one JSON record appended per invocation
+  history.jsonl.1  the single previous generation, kept after rotation
+  last-run.log     the most recent run's debug diagnostics, rewritten every run
+  .gitignore       "*", written on first use, so the directory ignores itself
+
+last-run.log always holds debug-level detail whatever -v you passed, because the run you
+want to understand is always one that has already finished. The terminal keeps the level
+you asked for.
+
+Each history record carries:
+
+  ts                completion time, RFC 3339
+  version           the rexec build that wrote the record
+  workspace_id      stable per-checkout identifier
+  host              the ssh alias; empty for --local, which selects no host
+  mode              remote, local-fallback or local
+  argv              the command as you supplied it, before any parallelism rewriting
+  rel_dir           your directory relative to the repository root
+  sync_passes       rsync passes convergence needed
+  sync_ms           synchronization duration
+  cpus_detected     remote logical CPUs, 0 when detection did not run or failed
+  jobs_effective    the value exported as REXEC_JOBS, 0 when none was
+  parallel_injected whether the argv was rewritten with a concurrency option
+  exec_ms           command duration
+  exit_code         the status rexec returned
+  failure_kind      rexec-level failure class; empty when only your command failed
+  artifacts         the --pull paths requested
+  pull_ms           artifact retrieval duration
+
+Records hold no environment values, command output, file contents or credentials.
+
+Configuration, in either TOML file:
+
+  [logging]
+  enabled = true              write the log at all; false creates no .rexec/ directory
+  history_max_bytes = 5242880 rotate history.jsonl to history.jsonl.1 past this size
+
+The directory never leaves this machine: .rexec/ is a mandatory rsync exclusion beside
+.git/, so no configuration can push it to the remote worktree, and its own .gitignore
+keeps it out of git status.
+
+Logging is best-effort and can never fail a command. If the log cannot be written — an
+unwritable repository, a full disk — the run proceeds exactly as it would have, and the
+reason is reported only under -v.
 `
 
 func topicExitCodes() string {

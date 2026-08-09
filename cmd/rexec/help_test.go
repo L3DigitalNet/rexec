@@ -1,9 +1,13 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"strings"
 	"testing"
+
+	"github.com/L3DigitalNet/remote-execution/internal/runlog"
+	"github.com/L3DigitalNet/remote-execution/internal/sync"
 )
 
 // TestHelpMentionsEveryFlag is the drift guard: a flag that exists but is not
@@ -272,5 +276,69 @@ func TestPrintSubcommandHelpFallsBackToOverview(t *testing.T) {
 	printSubcommandHelp(&b, "deploy")
 	if !strings.Contains(b.String(), "SYNOPSIS") {
 		t.Errorf("printSubcommandHelp(unknown) = %q, want the overview", b.String())
+	}
+}
+
+// The ignore topic tells users which rules they cannot override, so it must stay
+// in step with the list internal/sync actually applies. This is the same drift
+// guard as TestHelpMentionsEveryFlag, aimed at the other end of the contract.
+func TestIgnoreTopicListsEveryMandatoryExclude(t *testing.T) {
+	t.Parallel()
+
+	topic, ok := lookupTopic("ignore")
+	if !ok {
+		t.Fatal("the ignore topic is missing")
+	}
+	for _, pattern := range sync.MandatoryExcludes() {
+		if !strings.Contains(topic.body, pattern) {
+			t.Errorf("the ignore topic does not mention the mandatory exclusion %q", pattern)
+		}
+	}
+}
+
+// The logging topic is the only documentation of the record format a copied
+// binary carries, so every field name must appear in it.
+func TestLoggingTopicDocumentsEveryRecordField(t *testing.T) {
+	t.Parallel()
+
+	topic, ok := lookupTopic("logging")
+	if !ok {
+		t.Fatal("the logging topic is missing")
+	}
+
+	data, err := json.Marshal(runlog.Record{})
+	if err != nil {
+		t.Fatalf("marshal record: %v", err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatalf("unmarshal record: %v", err)
+	}
+	for name := range fields {
+		if !strings.Contains(topic.body, name) {
+			t.Errorf("the logging topic does not document the %q field", name)
+		}
+	}
+
+	for _, want := range []string{
+		runlog.HistoryName, runlog.RotatedHistoryName, runlog.LastRunName,
+		runlog.GitignoreName, "enabled", "history_max_bytes", "best-effort",
+	} {
+		if !strings.Contains(topic.body, want) {
+			t.Errorf("the logging topic does not mention %q", want)
+		}
+	}
+}
+
+// setup is the one command with a host requirement beyond POSIX, so the overview
+// must say which distributions it can converge.
+func TestOverviewNamesSupportedProvisioningFamilies(t *testing.T) {
+	t.Parallel()
+
+	help := overviewHelp()
+	for _, want := range []string{"Fedora", "Debian", "Ubuntu", "POSIX"} {
+		if !strings.Contains(help, want) {
+			t.Errorf("the overview does not mention %q as a provisioning host family", want)
+		}
 	}
 }

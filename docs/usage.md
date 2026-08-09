@@ -113,7 +113,7 @@ packages = [
 
 ### `.rexecignore`
 
-An optional per-repository file, alongside `.gitignore`, listing additional rsync exclude patterns for files that should stay local (for example, local secrets not required remotely). It is layered after the mandatory `.git/` exclusion and any `[sync] exclude` entries in `.rexec.toml`. `rexec` does not automatically treat `.gitignore` as `.rexecignore`; a missing `.rexecignore` is normal.
+An optional per-repository file, alongside `.gitignore`, listing additional rsync exclude patterns for files that should stay local (for example, local secrets not required remotely). It is layered after the mandatory `.git/` and `.rexec/` exclusions and any `[sync] exclude` entries in `.rexec.toml`. `rexec` does not automatically treat `.gitignore` as `.rexecignore`; a missing `.rexecignore` is normal.
 
 Exclusion applies at synchronization time only: it stops a file from being sent, and does not remove one that is already there. A file added to `.rexecignore` after it has already been mirrored stays in the remote worktree, because the exclude rule now also hides it from the deletion pass. After newly excluding a secret, run `rexec clean` so the next synchronization rebuilds the worktree without it.
 
@@ -181,7 +181,7 @@ Writes an annotated starter configuration file and prints the path written. With
 
 ### `rexec help [topic]`
 
-Prints the built-in manual on stdout. `rexec --help` and `rexec -h` print the same overview, and `rexec <subcommand> --help` prints that subcommand's own page. Deep-dive topics are `config`, `ignore`, `parallel`, `caches`, and `exit-codes` — for example `rexec help parallel` for the automatic-parallelism rules. The manual is embedded in the binary, so it works with no repository, no network, and no documentation checkout.
+Prints the built-in manual on stdout. `rexec --help` and `rexec -h` print the same overview, and `rexec <subcommand> --help` prints that subcommand's own page. Deep-dive topics are `config`, `ignore`, `parallel`, `caches`, `logging`, and `exit-codes` — for example `rexec help parallel` for the automatic-parallelism rules, or `rexec help logging` for the execution log. The manual is embedded in the binary, so it works with no repository, no network, and no documentation checkout.
 
 ## ARTIFACT PULL
 
