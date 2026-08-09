@@ -1,10 +1,52 @@
 # remote-execution
 
-Perform heavy dev loads on a LAN workstation/server.
+`rexec` runs a repository's own commands on a spare LAN workstation or server instead of your laptop: it syncs the working tree over `rsync`, runs the command over `ssh` with the remote host's full CPU count, streams output back live, and exits with the command's own status. When the remote host is unreachable, it falls back to running the command locally, so a single invocation works the same whether the host is up or not.
+
+The result is a heavier dev loop, such as a full test suite or a parallel build, off your local machine without a bespoke remote-execution setup: `rexec` drops into VS Code tasks and coding-agent tool calls as an ordinary shell command.
+
+## Quick start
+
+Install the CLI:
+
+```bash
+go install ./cmd/rexec
+```
+
+Add a minimal `~/.config/rexec/config.toml`:
+
+```toml
+[default]
+host = "worker"
+```
+
+The host must match an alias already configured in `~/.ssh/config`; `rexec` does not duplicate hostname, user, or key configuration that belongs there.
+
+Confirm the host is ready, then converge it to any declared package baseline:
+
+```bash
+rexec doctor
+rexec setup
+```
+
+Run a command remotely, falling back locally if the host is unreachable:
+
+```bash
+rexec -- uv run pytest
+```
+
+## Features
+
+- **Transparent fallback**: the same command runs remotely or locally depending on host availability, without changing how you invoke it.
+- **Full remote CPU use**: `rexec` detects the remote CPU count and rewrites recognized test/build invocations to use it, unless `--no-auto-parallel` is given.
+- **Artifact pull**: `--pull PATH` copies files or directories back from the remote workspace after the command completes.
+- **`.rexecignore`**: an optional per-repository file listing extra `rsync` exclude patterns for files that should stay local.
+- **`rexec doctor` / `rexec setup`**: an environment checklist and a converge step for the remote host's declared package/tool baseline, useful for unattended agent or VS Code execution.
+
+See `docs/usage.md` for the full CLI reference (flags, subcommands, configuration layers, exit codes) and `docs/remote-execution.md` for the specification this implementation follows.
 
 ## Development
 
-Go tooling is available for the planned `rexec` implementation. CI runs the Go gate whenever Go-owned files change.
+Go work uses the module and toolchain declared in `go.mod`.
 
 ```bash
 # Go gate. Install pinned repository-local tools once per checkout.
