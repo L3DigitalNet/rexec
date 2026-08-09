@@ -406,6 +406,8 @@ A host SHALL consume only its own family's list. Packages declared for the other
 
 The setup operation MAY invoke `sudo` interactively. Normal `rexec -- <command>` execution SHALL remain noninteractive with respect to privilege escalation.
 
+`rexec` SHALL pass `sudo -n` whenever its own stdin is not a terminal, so a host that would otherwise block on a password prompt fails fast instead of hanging an unattended run. `rexec` SHALL allocate a remote tty (`ssh -t`) only on the interactive path — when stdin is a terminal and the operation is not the non-mutating `setup --check` — because a tty is what makes a remote `sudo` password prompt visible in the first place; `setup --check` is never interactive and therefore never allocates one.
+
 Setup SHALL be safe to run repeatedly. Already-satisfied requirements SHOULD be left unchanged unless an explicit update/upgrade mode is requested.
 
 Support:
@@ -686,6 +688,8 @@ remote execution was not started
 
 This does not create a mathematically atomic snapshot, but it gives normal editor/agent activity deterministic quiescence semantics without introducing staging-tree copies.
 
+Not every non-quiescent-looking pass is churn. `rsync`'s partial-transfer status (exit `23`) is ambiguous by itself: it is reported both when a file changed as it was being read — genuine churn — and when a file could not be transferred at all, such as one the local user cannot read. A pass is churn only when it also itemized a change; a pass that reports exit `23` while itemizing nothing observed a quiescent tree and failed anyway, which is a standing local defect, not source-tree instability. `rexec` SHALL distinguish the two rather than retrying a persistent defect into the convergence-limit failure of Section 18.3 (see Section 18.2).
+
 ---
 
 ## 10. Persistent Remote State
@@ -883,6 +887,8 @@ Client-side conditions SHALL use a small documented set of reserved statuses tha
 `2` is the conventional usage status and sits deliberately outside the reserved block so that a caller can distinguish "rexec was invoked wrongly" from "the run failed". The `20`–`25` block sits outside the ranges programs (`0`–`2`), shells (`126`, `127`), and signal deaths (`128+N`) normally use.
 
 Every other status rexec returns is the executed program's own, unchanged — including `127` for a missing remote tool (Section 18.4) and `128+N` for a locally executed fallback command killed by a signal.
+
+A local fallback command whose own executable cannot be found (rather than being killed by a signal, or exiting non-zero on its own) SHALL likewise exit `127` — the same missing-tool status a shell would report — rather than a reserved client code. `rexec`'s own client/configuration failures are reserved to keep them from masquerading as a remote result; a typo in the requested command is not one of those, and reporting it as `21` would make it indistinguishable from a fault in `rexec` itself.
 
 The exit-code table presented by `rexec help exit-codes` SHALL be generated from the same constants the implementation classifies with, so documentation cannot drift from behavior.
 
@@ -1269,11 +1275,15 @@ packages = [
 ]
 
 [provision.tools]
-# Declarative shared tool requirements may be added here.
+# Declarative shared tool requirements may be added here, e.g.:
+# [provision.tools.uv]
+# probe = "uv --version"
 
 [artifacts]
 # Optional named convenience groups for future use.
 ```
+
+A configured `probe` SHALL be a validated command word list (argv), never a shell expression. It is split on whitespace into a command and its arguments and passed as positional parameters to a fixed, compile-time-constant remote script, which the shell exposes as `"$@"` and never re-parses as source; repository-provided probe text therefore cannot be evaluated as code. A probe containing a shell metacharacter, a quote character, a newline, or a leading-dash command word SHALL be rejected with `ErrInvalidProbe` before any remote execution is attempted, and this rejection applies uniformly to `rexec setup`, `rexec setup --check`, and `rexec doctor` — every mode that runs a probe. This closes what was previously an arbitrary-remote-shell exposure: a hostile or careless `.rexec.toml` probe could otherwise execute as shell source merely from cloning a repository and running a read-only check.
 
 Configuration precedence SHOULD be:
 
@@ -1537,11 +1547,15 @@ Then execute the requested command locally.
 
 With `--remote-only`, fail non-zero without local execution.
 
+If the local fallback command's own executable cannot be found, `rexec` SHALL exit `127` — the program's own missing-tool status, per Section 11.7.1 — not a reserved client exit code.
+
 ### 18.2 Synchronization failure
 
 If synchronization fails because `worker` becomes unreachable and `rexec` can establish that the requested remote command has not started, the default policy MAY fall back locally.
 
 If the failure is due to a local configuration error, invalid exclude rule, local filesystem error, remote permission problem, insufficient remote disk space, or another non-availability defect, fail rather than hiding the defect through fallback.
+
+A `rsync` partial-transfer status (exit `23`) that persists across every permitted convergence pass without ever itemizing a change — for example, one unreadable local file — SHALL be reported as a synchronization failure (exit `22`) describing a local filesystem or permission defect. It SHALL NOT be reported with the "source tree changed continuously" diagnostic of Section 9.7/18.3, which is reserved for genuine, clearing churn. Only a pass that itemizes a change drives the convergence retry; a pass that exits `23` while itemizing nothing is evidence of a standing defect, not an in-flight edit.
 
 When `--remote-only` is active, any synchronization failure SHALL fail without local execution.
 
@@ -1589,6 +1603,8 @@ Two adjacent cases SHALL NOT be reclassified:
 
 - A **local fallback command** killed by a signal keeps the normal `128+N` passthrough. There is no transport in between, so the status is exactly what the caller would have seen running the command directly.
 - A **signalled `rsync`** during synchronization is a synchronization failure and SHALL exit `22`, not `21` and not `23`. The transfer was killed mid-flight; nothing remote was started.
+
+A **pre-command control operation** — remote directory creation, cleanup, or a tool probe: anything that runs before the requested user command starts — SHALL NOT be classified as transport-after-start, even when the underlying transport fails in the same way (a signalled or `255`-exiting `ssh`). Nothing the user asked for can have started, so completion is not in doubt. Such a failure SHALL be classified as a client/remote-setup failure and exits `21`, and SHALL NOT emit the "remote command completion is unknown" diagnostic, which is reserved for the case where the requested command may already be running. Exit `23` and that diagnostic remain confined to a signalled or `255`-exiting `ssh` after the user command has, or may have, started.
 
 An interruption that arrives during the availability preflight, before any remote command exists, is a cancelled client invocation rather than an unavailable host: it SHALL be reported as such and SHALL NOT announce a local fallback onto an already-cancelled context.
 
@@ -1684,7 +1700,9 @@ The prohibition in this section is explicit and applies to both files:
 - no file contents;
 - no SSH or other credentials.
 
-Environment variable **names** MAY be recorded; their values SHALL NOT be.
+Environment variable **names** MAY be recorded; their values SHALL NOT be. This prohibition covers every rendering of a command that reaches either file, including a wrapped diagnostic produced from a failed remote command: an `--env`/`[env]`-prefixed command string embedded in an error message SHALL be redacted the same way before it is logged, not only the top-level `command` field.
+
+Execution logging is not limited to `rexec -- <command>`. The management subcommands — `sync`, `clean`, `setup`, and `doctor` — SHALL also append a `history.jsonl` record and write `last-run.log` for their own invocation, on the same best-effort terms as Section 19.4, so that "why did `rexec sync` fail on that machine last week" is answerable from the log a management command left behind, not only from an ordinary run.
 
 ### 19.6 Configuration
 
@@ -2019,9 +2037,9 @@ Start a remote command and then interrupt the transport after remote execution m
 
 `rexec` exits `23`, prints a stderr diagnostic stating that remote command completion is unknown, does not re-run the command locally, and does not pull artifacts.
 
-A local fallback command killed by a signal still returns `128+N`, and an `rsync` killed by a signal during synchronization still returns `22`.
+A local fallback command killed by a signal still returns `128+N`, and an `rsync` killed by a signal during synchronization still returns `22`. A pre-command control operation (remote directory creation, cleanup, a tool probe) that fails the same way — a signalled or `255`-exiting `ssh` — is a distinct case and is out of scope for this criterion: it exits `21` and never emits the completion-unknown diagnostic, because nothing the user asked for had started (Section 18.6, 27.12).
 
-**Status:** Verified live on the worker 2026-08-09 (ssh child SIGKILL → exit 23, completion-unknown diagnostic, no local re-run, no artifact pull).
+**Status:** Verified live on the worker 2026-08-09 (ssh child SIGKILL → exit 23, completion-unknown diagnostic, no local re-run, no artifact pull). The control-operation distinction added above is covered by automated tests; not separately live-verified.
 
 ### AC-14 — Artifact retrieval
 
@@ -2199,7 +2217,7 @@ On a Debian or Ubuntu host, `rexec setup` performs the same convergence as on Fe
 
 Packages declared only under `[provision.fedora]` are reported as not applicable to the `debian` family rather than being installed or silently dropped, and the reciprocal holds on Fedora.
 
-**Status:** Fedora-host skip half verified live on the worker 2026-08-09 (Debian declaration reported not-applicable, apt never invoked); Debian-host install half not yet live-verified — a dedicated Debian 13 target (40 CPUs) now exists, but this criterion has not yet been formally re-run against it.
+**Status:** Verified live 2026-08-09 — Fedora-host skip half on the worker (apt never invoked for the Fedora declaration); Debian-host install half on a Debian 13 target (apt installed ccache 4.11.2-2, no `--` separator, idempotent, cross-family skip honored).
 
 ### AC-33 — dnf5 compatibility
 
@@ -2215,7 +2233,19 @@ The remote mirror contains no `.rexec/` directory.
 
 Making `.rexec/` unwritable does not change either command's behavior or exit status.
 
-**Status:** Verified live on the worker 2026-08-09 (history.jsonl records for remote, local-fallback, and transport-failure runs; .rexec/ self-ignoring and absent from the remote mirror).
+Running `sync`, `clean`, `setup`, and `doctor` each appends its own `history.jsonl` record and refreshes `last-run.log`, on the same terms as an ordinary `rexec -- <command>` run.
+
+Neither file contains a value forwarded with `--env` or configured under `[env]`, including inside a wrapped diagnostic for a run that failed with such a value set; only environment variable names appear.
+
+**Status:** Verified live on the worker 2026-08-09 (history.jsonl records for remote, local-fallback, and transport-failure runs; .rexec/ self-ignoring and absent from the remote mirror). The management-command logging coverage and the wrapped-diagnostic redaction are covered by automated tests; not separately live-verified.
+
+### AC-35 — Tool probes cannot reach a shell
+
+Given a `.rexec.toml` declaring a tool probe that contains a shell metacharacter, a quote character, a newline, or a leading-dash command word, `rexec setup`, `rexec setup --check`, and `rexec doctor` each reject it with `ErrInvalidProbe` before any remote command is built, and none of them evaluates the probe text as shell source on the remote host.
+
+Given a well-formed probe (a plain command and arguments, e.g. `uv --version`), the probe's own exit status determines whether the tool is reported satisfied, and the probe never runs with `sudo`.
+
+**Status:** Covered by automated tests; not yet live-verified.
 
 ---
 
@@ -2341,11 +2371,15 @@ Provider selection SHALL be a separate step from provisioning: detect the OS fro
 
 The privileged surface SHALL be an allow-list: compile-time constant verbs and flags, with every appended operand a validated package name. `sudo` SHALL be reached through a single chokepoint that adds `-n` whenever stdin is not interactive, so a host that would prompt for a password fails immediately instead of blocking an unattended run forever.
 
+The SSH transport SHALL allocate a remote tty (`ssh -t`) only when the invocation is interactive — this process's own stdin is a terminal, and the operation is not the non-mutating `setup --check`, which is never interactive. A tty is what makes a remote `sudo` password prompt answerable at all; requesting one unconditionally would pollute machine-facing output, and never requesting one would make the `-n` fail-fast path the only outcome even when a human is present to answer the prompt.
+
 System package installation SHOULD be modeled as structured package names passed as arguments, not interpolated shell fragments. Where the package manager rejects a `--` operand separator (dnf5), operand safety SHALL come from name validation alone; the separator SHALL NOT be added back.
 
 Applying a plan SHALL be idempotent by construction: a plan computed against a converged host lists no package work, so the command sequence is empty and no privileged command is issued at all. A plan not produced by the planner SHALL be rejected rather than applied, since only planning establishes the host's family.
 
 Tools SHALL be re-probed after package convergence rather than trusted from the plan, because a tool may be provided by a package just installed. Tools that remain absent have no typed install recipe and SHALL be reported as an unresolved-tools condition (exit `25`), never papered over with root shell.
+
+A configured tool probe SHALL be a validated command word list (argv), not a shell fragment. The probe's command word and arguments become positional parameters (`"$@"`) of one compile-time-constant remote script; bash never re-parses positional parameters as source, so a hostile probe word is inert data reaching `execve`, never code. Validation is defense in depth on top of that construction: a probe spanning multiple lines, containing a shell metacharacter or quote character, or whose command word begins with `-`, SHALL be rejected with `ErrInvalidProbe` before any remote command is built. This validation runs at configuration-merge time, before Plan exists, so it applies identically to `setup`, the non-mutating `setup --check`, and `doctor` — there is no probe-carrying code path that bypasses it.
 
 The provisioner SHALL separate:
 
@@ -2444,6 +2478,8 @@ Where the OpenSSH client makes remote command exit status available, return it u
 Client-side failures SHALL use the reserved exit codes enumerated in Section 11.7.1, which do not masquerade as successful remote execution. Classification SHALL happen in exactly one place, so that no call site invents a status of its own, and callers SHALL decide policy from the classification rather than from message text.
 
 The signal cases require care, and the rules of Section 18.6 apply: a signalled `ssh` child is transport-after-start (`23`); a signalled `rsync` is a synchronization failure (`22`); a signalled local fallback command keeps `128+N`. Only the synchronization and transport call sites may reinterpret a signal error, because the same error from a local command is a legitimate result.
+
+A pre-command control operation (remote directory creation, cleanup, a tool probe) SHALL be classified separately from both of these, even though it also runs over `ssh`: nothing the user's command needs has started, so it is a client/remote-setup failure (exit `21`), never transport-after-start (`23`) and never accompanied by the completion-unknown diagnostic. This is the one client-side kind that shares its reserved exit code with ordinary client/configuration failures rather than owning a code of its own, because both name the same reserved range.
 
 ### 27.13 Signals and cancellation
 

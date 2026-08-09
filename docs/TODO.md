@@ -7,7 +7,6 @@ Add maintainer requests here with a link to the related issue.
 ## Agent tasks
 
 - Convert `docs/remote-execution.md` to a canonical Project Spec only after a reviewed mapping preserves its existing requirements and intent.
-- Complete AC-32 (Debian provisioning parity): live-verify the Debian-host install half (apt) against a Debian target. Fedora-host half is live-verified.
 - Add a test that the pytest-form tables in `internal/parallel` and `cmd/rexec/policy.go` recognize the same invocations.
 - Consider strict unknown-key rejection in `config.Load` so a misspelled configuration key fails loudly (spec §27.8 SHOULD).
 

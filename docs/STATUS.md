@@ -15,4 +15,4 @@
 - The Go tooling lane uses Go 1.26.5, Make targets, golangci-lint 2.12.2, and govulncheck 1.6.0.
 - `docs/remote-execution.md` is a living specification (AC-30..34 added) with per-criterion live-verification status against `worker`.
 - No canonical Project Spec conversion has started; `docs/usage.md` documents the built CLI.
-- Deferred: the Debian-host install half of AC-32 — a dedicated Debian 13 target (40 CPUs) now exists but has not yet been formally re-run against it — and optional §19 history metadata logging.
+- AC-32 Debian parity is live-verified (apt install of ccache on a Debian 13 target); all acceptance criteria now pass on live hardware.
