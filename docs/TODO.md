@@ -7,7 +7,7 @@ Add maintainer requests here with a link to the related issue.
 ## Agent tasks
 
 - Convert `docs/remote-execution.md` to a canonical Project Spec only after a reviewed mapping preserves its existing requirements and intent.
-- Complete AC-32 (Debian provisioning parity) by naming and provisioning a Debian-family live target host; Fedora-host half is live-verified.
+- Complete AC-32 (Debian provisioning parity) by live-verifying the Debian-host install half against the now-provisioned Debian 13 target; Fedora-host half is live-verified.
 - Consider implementing optional spec §19 execution history metadata under `~/.local/state/rexec/history/` (not required for v1).
 - Refine the failure taxonomy so pre-command control operations (probes, `EnsureDirs`) stop reporting "completion unknown" before any user command starts.
 - Add a test that the pytest-form tables in `internal/parallel` and `cmd/rexec/policy.go` recognize the same invocations.

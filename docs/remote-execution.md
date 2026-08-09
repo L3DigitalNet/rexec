@@ -2199,7 +2199,7 @@ On a Debian or Ubuntu host, `rexec setup` performs the same convergence as on Fe
 
 Packages declared only under `[provision.fedora]` are reported as not applicable to the `debian` family rather than being installed or silently dropped, and the reciprocal holds on Fedora.
 
-**Status:** Fedora-host skip half verified live on the worker 2026-08-09 (Debian declaration reported not-applicable, apt never invoked); Debian-host install half not yet live-verified — the reference deployment has no Debian host.
+**Status:** Fedora-host skip half verified live on the worker 2026-08-09 (Debian declaration reported not-applicable, apt never invoked); Debian-host install half not yet live-verified — a dedicated Debian 13 target (40 CPUs) now exists, but this criterion has not yet been formally re-run against it.
 
 ### AC-33 — dnf5 compatibility
 

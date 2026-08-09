@@ -22,5 +22,5 @@
 
 ## Standing backlog
 
-- The Debian-host install half of AC-32 remains deferred (no Debian-family live target host is named).
+- The Debian-host install half of AC-32 remains deferred: a Debian 13 target now exists, but this criterion has not yet been formally re-run against it.
 - Optional spec §19 execution history metadata (distinct from the implemented repo-local `.rexec/` logging) is not implemented.
