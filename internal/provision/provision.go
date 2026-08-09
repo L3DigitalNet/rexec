@@ -22,6 +22,12 @@
 //     `sudo_command` escape hatch (spec §14.3), and configured tool probes run
 //     unprivileged only.
 //
+// The same invariant governs the unprivileged read-only path, because Plan runs
+// during `setup --check` and `doctor`: a configured tool probe is a validated
+// argv, never shell source. The only shell text rexec ever evaluates is a
+// compile-time constant script, and repository-provided words reach it as
+// positional parameters, which bash never re-parses (see [Tool.ProbeArgv]).
+//
 // Detect, Plan and Verify are strictly read-only and noninteractive; only Apply
 // may escalate privilege, and only it may pass the caller's stdin through for
 // an interactive sudo password prompt (spec §6.3).
@@ -44,6 +50,11 @@ var (
 	// ErrInvalidName reports a package or tool name that is not a plain RPM
 	// name. It is the defense-in-depth check that runs before shell quoting.
 	ErrInvalidName = errors.New("provision: invalid requirement name")
+
+	// ErrInvalidProbe reports a configured tool probe that is not a plain
+	// command word list. Because a probe comes from a repository's .rexec.toml,
+	// it is validated before it can reach the remote host at all.
+	ErrInvalidProbe = errors.New("provision: invalid tool probe")
 
 	// ErrUnsupportedOS reports a remote host belonging to no supported family,
 	// or one handed to a provider of a different family. Providers refuse to
@@ -142,12 +153,121 @@ type Tool struct {
 	// can be embedded in a probe command safely.
 	Name string
 
-	// Probe is the optional configured presence check, run UNPRIVILEGED in a
-	// remote login shell. Empty means `command -v <Name>`.
+	// Probe is the optional configured presence check, run UNPRIVILEGED on the
+	// remote host. Empty means "is Name on PATH".
+	//
+	// It is a whitespace-separated command word list — NOT a shell fragment.
+	// `uv --version` is a valid probe; `touch /tmp/x; command -v uv` is
+	// rejected. See [Tool.ProbeArgv] for why the distinction is load-bearing.
 	//
 	// A probe is never combined with sudo: configuration may describe how to
 	// observe the host, never how to change it as root (spec §14.3).
 	Probe string
+}
+
+// Remote probe shape. The script text is a compile-time constant and the only
+// varying part is the trailing argv, which bash exposes as "$@" and never
+// re-parses as source.
+//
+// bash -l is required, not cosmetic: tools installed under the remote user's own
+// prefix (~/.local/bin, ~/.cargo/bin) are on PATH only once the login profile
+// has run, so a probe that skipped it would report such a tool missing.
+const (
+	// probeLookupScript answers the default question — is "$1" on PATH — using
+	// a shell builtin, since `command` has no standalone executable.
+	probeLookupScript = `command -v -- "$1"`
+
+	// probeExecScript runs a configured probe. exec replaces the shell rather
+	// than interpreting anything further, so the tool's own exit status is the
+	// probe result.
+	probeExecScript = `exec "$@"`
+
+	// probeArg0 is the $0 the probe shell reports in its own diagnostics. It is
+	// never the tool name, so a bash error message cannot be mistaken for the
+	// probed tool's output.
+	probeArg0 = "rexec-probe"
+)
+
+// ProbeArgv returns the complete, shell-free remote argv that tests for this
+// tool's presence, or an error if the declaration is not usable.
+//
+// This is the security boundary for repository-controlled configuration on the
+// read-only path. A `.rexec.toml` probe is executed during Plan, which runs for
+// `setup`, the documented non-mutating `setup --check` (AC-26) and `doctor`, so
+// a probe that reached a shell as source would be remote code execution as the
+// SSH user merely from cloning a repository. Two independent mechanisms prevent
+// that:
+//
+//  1. By construction: every configured word is a positional parameter of a
+//     constant script. A word containing `;`, `$(`, a backtick, `|` or `&` is
+//     inert data to bash — it is passed to execve, never evaluated.
+//  2. By validation: the words are checked anyway ([ValidateName] for the
+//     command, [validateProbeArg] for its arguments), so a hostile declaration
+//     is refused with a diagnostic naming it instead of silently running.
+//
+// Callers must not build a probe command any other way.
+func (t Tool) ProbeArgv() ([]string, error) {
+	if err := ValidateName(t.Name); err != nil {
+		return nil, err
+	}
+	words, err := probeWords(t.Probe)
+	if err != nil {
+		return nil, err
+	}
+	if len(words) == 0 {
+		return []string{"bash", "-lc", probeLookupScript, probeArg0, t.Name}, nil
+	}
+	return append([]string{"bash", "-lc", probeExecScript, probeArg0}, words...), nil
+}
+
+// probeWords splits a configured probe into validated argv words, returning nil
+// for an empty probe (the caller then falls back to the default lookup).
+//
+// Splitting on whitespace with no quote handling is deliberate: a probe needing
+// quoting is a probe needing a shell, which this package does not offer. Such a
+// declaration is rejected below rather than mis-split.
+func probeWords(probe string) ([]string, error) {
+	// A line break is refused rather than treated as a word separator: a
+	// multi-line probe is a script, and silently flattening it into one command's
+	// arguments would run something the author did not write.
+	if strings.ContainsAny(probe, "\n\r") {
+		return nil, fmt.Errorf("%w: %q spans multiple lines", ErrInvalidProbe, probe)
+	}
+	words := strings.Fields(probe)
+	if len(words) == 0 {
+		return nil, nil
+	}
+	if err := ValidateName(words[0]); err != nil {
+		return nil, fmt.Errorf("%w: %q is not a plain command name: %w", ErrInvalidProbe, words[0], err)
+	}
+	for _, arg := range words[1:] {
+		if err := validateProbeArg(arg); err != nil {
+			return nil, err
+		}
+	}
+	return words, nil
+}
+
+// validateProbeArg accepts an argument of a configured probe.
+//
+// The charset is the name charset plus the bytes real CLI flags and operands
+// need (`=`, `:`, `,`, `/`, `@`); a leading '-' is allowed here, unlike in a
+// name, because `--version` is the whole point. Everything else — whitespace,
+// quotes and every shell metacharacter — is refused.
+func validateProbeArg(arg string) error {
+	for i := range len(arg) {
+		if !isProbeArgByte(arg[i]) {
+			return fmt.Errorf("%w: argument %q contains disallowed character %q", ErrInvalidProbe, arg, string(arg[i]))
+		}
+	}
+	return nil
+}
+
+func isProbeArgByte(c byte) bool {
+	if isNameByte(c) {
+		return true
+	}
+	return c == '=' || c == ':' || c == ',' || c == '/' || c == '@'
 }
 
 // Requirements is the declared desired state of the remote host: the merged
@@ -208,7 +328,14 @@ func RequirementsFrom(cfg config.ProvisionConfig, dirs ...string) (Requirements,
 		return Requirements{}, err
 	}
 	for _, name := range names {
-		req.Tools = append(req.Tools, Tool{Name: name, Probe: cfg.Tools[name].Probe})
+		tool := Tool{Name: name, Probe: cfg.Tools[name].Probe}
+		// Building the argv here discards it: the point is to refuse a hostile
+		// or unusable probe at the configuration boundary, before any remote
+		// command exists to carry it.
+		if _, err := tool.ProbeArgv(); err != nil {
+			return Requirements{}, err
+		}
+		req.Tools = append(req.Tools, tool)
 	}
 	return req, nil
 }

@@ -29,11 +29,18 @@ func TestLocalModeNeverContactsTheHost(t *testing.T) {
 	}
 }
 
+// A local command that does not exist exits 127, exactly as a shell reports a
+// missing program (spec §11.7.1). Reporting rexec's own client-failure status
+// would make a typo indistinguishable from a broken rexec configuration.
 func TestLocalModeReportsUnstartableCommand(t *testing.T) {
-	newInproc(t)
+	p := newInproc(t)
 
-	if code := run([]string{"--local", "--", "rexec-no-such-command"}); code != remote.ExitClientFailure {
-		t.Errorf("exit status = %d, want %d (ExitClientFailure)", code, remote.ExitClientFailure)
+	if code := run([]string{"--local", "--", "rexec-no-such-command"}); code != exitCommandNotFound {
+		t.Errorf("exit status = %d, want %d", code, exitCommandNotFound)
+	}
+	_, stderr := p.output()
+	if !strings.Contains(stderr, "rexec-no-such-command") {
+		t.Errorf("stderr = %q, want a diagnostic naming the missing command", stderr)
 	}
 }
 
@@ -184,29 +191,89 @@ func TestRemoteRunSurvivesCPUDetectionFailure(t *testing.T) {
 func TestPytestParallelismFollowsTheXdistProbe(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
-		probeExit  string
+		hasXdist   bool
 		wantInject bool
 	}{
-		{"xdist present", "0", true},
-		{"xdist absent", "1", false},
+		{"xdist present", true, true},
+		{"xdist absent", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newInproc(t)
-			// The probe is `python3 -c 'import xdist'`; a stub python3 makes its
-			// answer deterministic regardless of what this workstation has.
-			p.script(t, "python3", "#!/bin/sh\nexit "+tc.probeExit+"\n")
-			p.script(t, "pytest", "#!/bin/sh\nprintf 'pytest args: %s\\n' \"$*\"\n")
+			// The probe asks the resolved pytest itself for its --help, so the
+			// stub answers it: an xdist-enabled pytest advertises
+			// --numprocesses there, and one without it does not.
+			p.script(t, "pytest", xdistStubPytest(tc.hasXdist))
 
 			if code := run([]string{"--jobs", "4", "--", "pytest", "tests"}); code != 0 {
 				t.Fatalf("exit status = %d, want 0", code)
 			}
 			stdout, _ := p.output()
-			injected := strings.Contains(stdout, "-n")
+			injected := strings.Contains(stdout, "pytest args: -n")
 			if injected != tc.wantInject {
 				t.Errorf("pytest invocation %q: injected -n = %v, want %v", stdout, injected, tc.wantInject)
 			}
 		})
 	}
+}
+
+// The probe must run in the same environment the command will, --env forwarding
+// included: a forwarded variable can select the very interpreter that decides
+// whether xdist is there (spec §11.9.3, finding #6).
+func TestXdistProbeSeesForwardedEnvironment(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		args       []string
+		wantInject bool
+	}{
+		// The stub only advertises xdist when REXEC_TEST_XDIST_ENV reaches it,
+		// so injection happens if and only if --env was forwarded to the probe.
+		{name: "forwarded", args: []string{"--env", "REXEC_TEST_XDIST_ENV=yes"}, wantInject: true},
+		{name: "not forwarded", wantInject: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newInproc(t)
+			p.script(t, "pytest", `#!/bin/sh
+case "$1" in
+-p)
+	if [ "${REXEC_TEST_XDIST_ENV:-}" = "yes" ]; then
+		printf -- '  -n numprocesses, --numprocesses=numprocesses\n'
+	fi
+	exit 0
+	;;
+esac
+printf 'pytest args: %s\n' "$*"
+`)
+
+			args := append([]string{"--jobs", "4"}, tc.args...)
+			args = append(args, "--", "pytest", "tests")
+			if code := run(args); code != 0 {
+				t.Fatalf("exit status = %d, want 0", code)
+			}
+			stdout, _ := p.output()
+			if injected := strings.Contains(stdout, "pytest args: -n"); injected != tc.wantInject {
+				t.Errorf("pytest invocation %q: injected -n = %v, want %v", stdout, injected, tc.wantInject)
+			}
+		})
+	}
+}
+
+// xdistStubPytest is a pytest that answers the --help probe the way an
+// installation with, or without, pytest-xdist would, and otherwise echoes the
+// argv it was given so a test can see what rexec injected.
+func xdistStubPytest(withXdist bool) string {
+	help := ""
+	if withXdist {
+		help = `printf -- '  -n numprocesses, --numprocesses=numprocesses\n'`
+	}
+	return `#!/bin/sh
+case "$1" in
+-p)
+	` + help + `
+	exit 0
+	;;
+esac
+printf 'pytest args: %s\n' "$*"
+`
 }
 
 // A shell expression is never rewritten: rexec does not parse shell syntax, so
@@ -420,8 +487,11 @@ func TestRemoteRunReportsDirectoryCreationFailure(t *testing.T) {
 	p := newInproc(t)
 	t.Setenv("REXEC_TEST_SSH_FAIL_MATCH", "mkdir*")
 
-	if code := run([]string{"--", "true"}); code != remote.ExitTransportAfterStart {
-		t.Errorf("exit status = %d, want %d (ExitTransportAfterStart)", code, remote.ExitTransportAfterStart)
+	// Creating the layout is a control operation that runs before the requested
+	// command exists, so its failure is a client failure rather than the
+	// "completion is unknown" status (finding #8).
+	if code := run([]string{"--", "true"}); code != remote.ExitClientFailure {
+		t.Errorf("exit status = %d, want %d (ExitClientFailure)", code, remote.ExitClientFailure)
 	}
 	if strings.Contains(p.rsyncCommands(t), "--delete") {
 		t.Errorf("synchronization started after the layout failed: %q", p.rsyncCommands(t))
@@ -521,5 +591,27 @@ func TestLockPathRequiresAResolvableCacheDirectory(t *testing.T) {
 
 	if _, err := a.lockPath(); err == nil {
 		t.Fatal("lockPath succeeded with no resolvable user cache directory")
+	}
+}
+
+// A --local command that does not exist is the program's own 127, so the history
+// record classifies no rexec-level failure — exactly as a remote command-not-found
+// does (spec §18.5).
+func TestUnstartableLocalCommandIsRecordedAsAResult(t *testing.T) {
+	p := newInproc(t)
+
+	if code := run([]string{"--local", "--", "rexec-no-such-command"}); code != exitCommandNotFound {
+		t.Fatalf("exit status = %d, want %d", code, exitCommandNotFound)
+	}
+
+	records := readHistory(t, p)
+	if len(records) != 1 {
+		t.Fatalf("history holds %d records, want 1", len(records))
+	}
+	if got := records[0].FailureKind; got != "" {
+		t.Errorf("failure_kind = %q, want it empty for a missing program", got)
+	}
+	if records[0].ExitCode != exitCommandNotFound {
+		t.Errorf("exit_code = %d, want %d", records[0].ExitCode, exitCommandNotFound)
 	}
 }

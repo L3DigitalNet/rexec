@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -227,7 +229,7 @@ func TestSSHBaseExcludesTheRemoteCommand(t *testing.T) {
 	newInproc(t)
 	a := newTestApp(t)
 
-	base := a.sshBase()
+	base := a.sshBase(false)
 	if len(base) == 0 || base[0] != "ssh" {
 		t.Fatalf("sshBase = %v, want it to start with ssh", base)
 	}
@@ -236,6 +238,79 @@ func TestSSHBaseExcludesTheRemoteCommand(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(base, " "), "BatchMode=yes") {
 		t.Errorf("sshBase = %v, want BatchMode enabled", base)
+	}
+	if slices.Contains(base, "-t") {
+		t.Errorf("sshBase(false) = %v, want no tty request", base)
+	}
+}
+
+// An interactive provisioning run needs a tty on the remote side: without one
+// sudo has nowhere to print its password prompt and the run appears to hang.
+func TestSSHBaseAllocatesATTYOnlyWhenInteractive(t *testing.T) {
+	newInproc(t)
+	a := newTestApp(t)
+
+	base := a.sshBase(true)
+	if len(base) < 2 || base[0] != "ssh" || base[1] != "-t" {
+		t.Fatalf("sshBase(true) = %v, want ssh -t first", base)
+	}
+	if base[len(base)-1] != fakeHost {
+		t.Errorf("sshBase(true) = %v, want it to end with the host alias", base)
+	}
+	// Everything the non-interactive base carries must survive the insertion.
+	plain := a.sshBase(false)
+	if got := slices.Delete(slices.Clone(base), 1, 2); !slices.Equal(got, plain) {
+		t.Errorf("sshBase(true) without -t = %v, want %v", got, plain)
+	}
+}
+
+// The terminal test drives both the tty request and the Interactive flag handed
+// to internal/provision, so it must answer for a real character device and for a
+// pipe alike.
+func TestStdinIsTerminal(t *testing.T) {
+	charDevice, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatalf("open %s: %v", os.DevNull, err)
+	}
+	t.Cleanup(func() { _ = charDevice.Close() })
+
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = reader.Close()
+		_ = writer.Close()
+	})
+
+	closed, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatalf("open %s: %v", os.DevNull, err)
+	}
+	if err := closed.Close(); err != nil {
+		t.Fatalf("close %s: %v", os.DevNull, err)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		stdin *os.File
+		want  bool
+	}{
+		// os.DevNull is a character device, which is what a terminal is too:
+		// the mode bit is the property rexec actually depends on.
+		{name: "character device", stdin: charDevice, want: true},
+		{name: "pipe", stdin: reader, want: false},
+		{name: "unusable descriptor", stdin: closed, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := os.Stdin
+			os.Stdin = tc.stdin
+			t.Cleanup(func() { os.Stdin = previous })
+
+			if got := stdinIsTerminal(); got != tc.want {
+				t.Errorf("stdinIsTerminal() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

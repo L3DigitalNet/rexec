@@ -255,7 +255,9 @@ command allowed to install anything, and it refuses to run when [provision] enab
 
 Package installation runs sudo on the remote host and may prompt for a password on your
 terminal. Declared tools are probed, never installed: a tool that no declared package
-provides is reported with exit %d, for you to install or to declare a package for.
+provides is reported with exit %d, for you to install or to declare a package for. A probe
+is a command and its arguments, such as "uv --version", not a shell expression; shell
+metacharacters are rejected rather than executed.
 
 Declare the baseline with rexec config init and rexec help config.
 `, exitSetupDrift, exitSetupUnsatisfied)

@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/L3DigitalNet/remote-execution/internal/provision"
 	"github.com/L3DigitalNet/remote-execution/internal/remote"
+	"github.com/L3DigitalNet/remote-execution/internal/runlog"
 )
 
 func TestCmdSyncSynchronizesWithoutExecuting(t *testing.T) {
@@ -734,8 +738,10 @@ func TestCmdSyncReportsDirectoryCreationFailure(t *testing.T) {
 	p := newInproc(t)
 	t.Setenv("REXEC_TEST_SSH_FAIL_MATCH", "mkdir*")
 
-	if code := run([]string{"sync"}); code != remote.ExitTransportAfterStart {
-		t.Errorf("exit status = %d, want %d (ExitTransportAfterStart)", code, remote.ExitTransportAfterStart)
+	// The failure is a control operation before the command exists, so it is a
+	// client failure and not the "completion is unknown" status (finding #8).
+	if code := run([]string{"sync"}); code != remote.ExitClientFailure {
+		t.Errorf("exit status = %d, want %d (ExitClientFailure)", code, remote.ExitClientFailure)
 	}
 	if strings.Contains(p.rsyncCommands(t), "--delete") {
 		t.Errorf("synchronization started without a remote layout: %q", p.rsyncCommands(t))
@@ -756,7 +762,7 @@ func TestCmdCleanReportsFailures(t *testing.T) {
 		{
 			name:     "connection lost during removal",
 			env:      map[string]string{"REXEC_TEST_SSH_FAIL_MATCH": "printf*"},
-			wantCode: remote.ExitTransportAfterStart,
+			wantCode: remote.ExitClientFailure,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -769,5 +775,180 @@ func TestCmdCleanReportsFailures(t *testing.T) {
 				t.Errorf("exit status = %d, want %d", code, tc.wantCode)
 			}
 		})
+	}
+}
+
+// An unattended `rexec setup` must not allocate a tty: with no terminal behind
+// stdin there is nobody to answer a sudo prompt, and internal/provision's
+// non-interactive path fails fast instead of blocking forever (spec §27.6).
+// With a terminal, the tty is what gives sudo somewhere to prompt (spec §6.3.2).
+func TestCmdSetupRequestsATTYOnlyForAnInteractiveStdin(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		terminal bool
+		wantTTY  bool
+		args     []string
+	}{
+		{name: "terminal", terminal: true, wantTTY: true, args: []string{"setup"}},
+		{name: "pipe", args: []string{"setup"}},
+		// --check never mutates, so it can never prompt: a terminal must not turn
+		// a read-only report into an interactive session.
+		{name: "check with terminal", terminal: true, args: []string{"setup", "--check"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newInproc(t)
+			p.hostConfig(t, "\n[provision.fedora]\npackages = [\"make\"]\n")
+			t.Setenv("REXEC_TEST_RPM_OUT", "make\n")
+			if tc.terminal {
+				terminalStdin(t)
+			}
+
+			if code := run(tc.args); code != 0 {
+				t.Fatalf("exit status = %d, want 0", code)
+			}
+
+			argvs := p.sshArgvs(t)
+			if argvs == "" {
+				t.Fatal("no ssh invocation was recorded")
+			}
+			gotTTY := false
+			for _, line := range strings.Split(strings.TrimSpace(argvs), "\n") {
+				if strings.HasPrefix(line, "-t ") {
+					gotTTY = true
+				}
+			}
+			if gotTTY != tc.wantTTY {
+				t.Errorf("ssh argv %q: tty requested = %v, want %v", argvs, gotTTY, tc.wantTTY)
+			}
+		})
+	}
+}
+
+// Setup's interactivity decision is what internal/provision turns into `sudo -n`
+// or a plain sudo, so the privileged command itself must follow stdin.
+func TestCmdSetupSudoInteractivityFollowsStdin(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		terminal bool
+		wantNoN  bool
+	}{
+		{name: "terminal keeps the prompt", terminal: true, wantNoN: true},
+		{name: "pipe fails fast instead of prompting"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newInproc(t)
+			p.hostConfig(t, "\n[provision.fedora]\npackages = [\"absent-package\"]\n")
+			if tc.terminal {
+				terminalStdin(t)
+			}
+
+			// The fake host reports the package still absent after the install,
+			// which is the unsatisfied-requirement report; the privileged command
+			// this test is about has been issued by then.
+			if code := run([]string{"setup"}); code != exitSetupUnsatisfied {
+				t.Fatalf("exit status = %d, want %d", code, exitSetupUnsatisfied)
+			}
+
+			var sudo string
+			for _, line := range strings.Split(strings.TrimSpace(p.sshCommands(t)), "\n") {
+				if strings.Contains(line, "sudo") {
+					sudo = line
+					break
+				}
+			}
+			if sudo == "" {
+				t.Fatalf("ssh log = %q, want a privileged command", p.sshCommands(t))
+			}
+			// internal/provision owns the -n guarantee; rexec owns the flag that
+			// decides it.
+			if interactive := !strings.Contains(sudo, "-n"); interactive != tc.wantNoN {
+				t.Errorf("privileged command %q: interactive sudo = %v, want %v", sudo, interactive, tc.wantNoN)
+			}
+		})
+	}
+}
+
+// Every management subcommand leaves diagnostics behind, which is exactly what
+// spec §19.2's "why did that fail on that machine" case needs.
+func TestManagementSubcommandsAreRecorded(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		wantMode string
+	}{
+		{name: "sync", args: []string{"sync"}, wantMode: runlog.ModeSync},
+		{name: "clean", args: []string{"clean", "--all"}, wantMode: runlog.ModeClean},
+		{name: "setup", args: []string{"setup", "--check"}, wantMode: runlog.ModeSetup},
+		{name: "doctor", args: []string{"doctor"}, wantMode: runlog.ModeDoctor},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newInproc(t)
+
+			if code := run(tc.args); code != 0 {
+				t.Fatalf("exit status = %d, want 0", code)
+			}
+
+			records := readHistory(t, p)
+			if len(records) != 1 {
+				t.Fatalf("history holds %d records, want 1: %+v", len(records), records)
+			}
+			rec := records[0]
+			if rec.Mode != tc.wantMode {
+				t.Errorf("mode = %q, want %q", rec.Mode, tc.wantMode)
+			}
+			if rec.ExitCode != 0 || rec.FailureKind != "" {
+				t.Errorf("record = %+v, want a clean outcome", rec)
+			}
+			if rec.WorkspaceID == "" || rec.Timestamp == "" || rec.Version == "" {
+				t.Errorf("record is missing identity fields: %+v", rec)
+			}
+			if len(rec.Argv) < 2 || rec.Argv[0] != "rexec" || rec.Argv[1] != tc.args[0] {
+				t.Errorf("argv = %q, want it to name the subcommand", rec.Argv)
+			}
+
+			data, err := os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.LastRunName)) // #nosec G304 -- test sandbox path.
+			if err != nil {
+				t.Fatalf("read last-run.log: %v", err)
+			}
+			if !strings.Contains(string(data), "level=DEBUG") {
+				t.Errorf("last-run.log = %q, want debug diagnostics for the subcommand", data)
+			}
+		})
+	}
+}
+
+// A failed management subcommand is recorded with the classification the caller
+// saw, so the log distinguishes "the host was down" from "the command worked".
+func TestManagementSubcommandRecordsFailureKind(t *testing.T) {
+	p := newInproc(t)
+	t.Setenv("REXEC_TEST_SSH_FAIL", "1")
+
+	if code := run([]string{"sync"}); code == 0 {
+		t.Fatal("sync against an unavailable host succeeded")
+	}
+
+	records := readHistory(t, p)
+	if len(records) != 1 {
+		t.Fatalf("history holds %d records, want 1", len(records))
+	}
+	if got := records[0].FailureKind; got != "remote-unavailable" {
+		t.Errorf("failure_kind = %q, want %q", got, "remote-unavailable")
+	}
+}
+
+// A management subcommand's record must not carry flag values: the log lives in
+// a working tree and a forwarded value is the caller's business, not the log's.
+func TestManageArgvCarriesNoFlagValues(t *testing.T) {
+	t.Parallel()
+
+	inv := invocation{
+		sub:    "clean",
+		action: "",
+		opts:   options{cleanAll: true, noWait: true, env: []string{"TOKEN=secret"}},
+	}
+	got := manageArgv(inv)
+	want := []string{"rexec", "clean", "--all", "--no-wait"}
+	if !slices.Equal(got, want) {
+		t.Errorf("manageArgv() = %q, want %q", got, want)
 	}
 }

@@ -34,6 +34,13 @@ const (
 	// SHALL NOT fall back to local execution (spec §18.6).
 	TransportAfterStart
 
+	// ControlFailure means a management operation (remote directory creation,
+	// cleanup, or a capability probe) failed. These run before any user command
+	// exists, so completion is not in doubt and nothing remote was started:
+	// spec §27.12 cases 1-2, never §18.6. It shares the client-failure exit
+	// status because the reserved range names one client-side failure code.
+	ControlFailure
+
 	// RemoteExit means the remote command ran and exited. This is a command
 	// result rather than a transport failure, even when the code is non-zero.
 	RemoteExit
@@ -74,6 +81,8 @@ func (k FailureKind) String() string {
 		return "client-failure"
 	case SyncFailure:
 		return "sync-failure"
+	case ControlFailure:
+		return "control-failure"
 	case TransportAfterStart:
 		return "transport-after-start"
 	case RemoteExit:
@@ -95,7 +104,7 @@ func (k FailureKind) ExitCode() int {
 	switch k {
 	case RemoteUnavailable:
 		return ExitRemoteUnavailable
-	case ClientFailure:
+	case ClientFailure, ControlFailure:
 		return ExitClientFailure
 	case SyncFailure:
 		return ExitSyncFailure

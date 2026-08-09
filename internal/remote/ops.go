@@ -158,7 +158,17 @@ func (c *Client) Run(ctx context.Context, r RemoteCommand) (int, error) {
 	}
 
 	argv := c.SSHArgs(remoteCmd)
-	slog.Debug("remote command", "host", c.Host, "command", remoteCmd)
+	// Diagnostics record what was run, never with what secrets: spec §19.5
+	// forbids environment *values* in any rexec log or history record, and
+	// cmd/rexec installs a debug-level file handler on every run, so anything
+	// logged here is persisted to .rexec/. The assembled command string carries
+	// the `NAME='value'` assignment prefix and therefore must not be logged in
+	// any form; names alone are permitted and are what a reader actually needs.
+	slog.Debug("remote command",
+		"host", c.Host,
+		"dir", r.Dir,
+		"argv", r.Argv,
+		"env_names", sortedNames(r.Env))
 
 	code, err := c.runner().Run(ctx, exec.Cmd{
 		Argv:   argv,
@@ -166,6 +176,12 @@ func (c *Client) Run(ctx context.Context, r RemoteCommand) (int, error) {
 		Stdout: r.Stdout,
 		Stderr: r.Stderr,
 	})
+	// internal/exec quotes the whole failing argv into its error messages, and
+	// the last element of that argv is the env-prefixed command string. The
+	// classification switch still reads the raw error (redaction preserves the
+	// wrapped chain), but only the redacted form is ever carried outward, where
+	// a caller may print or log it.
+	err = redactEnvValues(err, r, remoteCmd)
 	switch {
 	case exec.IsStartFailure(err):
 		return ExitClientFailure, &Error{Kind: ClientFailure, Op: "run", Host: c.Host, Err: err}
@@ -206,6 +222,13 @@ func (c *Client) probe(ctx context.Context, remoteCmd string) (string, int, erro
 
 // runControl executes a management command (mkdir, rm) whose output is
 // diagnostic rather than user-facing, and classifies its result.
+//
+// Transport loss here is deliberately *not* TransportAfterStart. Control
+// operations run before (or instead of) any user command, so nothing the user
+// asked for can have started: spec §27.12 cases 1-2 apply, not §18.6. Reporting
+// them as transport-after-start would tell the developer "remote command
+// completion is unknown" about a command that never existed, and would forbid
+// the local fallback that is legitimate when nothing ran remotely.
 func (c *Client) runControl(ctx context.Context, op, remoteCmd string) error {
 	var stderr strings.Builder
 	_, code, err := c.runner().Output(ctx, exec.Cmd{
@@ -216,10 +239,10 @@ func (c *Client) runControl(ctx context.Context, op, remoteCmd string) error {
 	case exec.IsStartFailure(err):
 		return &Error{Kind: ClientFailure, Op: op, Host: c.Host, Err: err}
 	case err != nil:
-		return &Error{Kind: TransportAfterStart, Op: op, Host: c.Host, Err: err}
+		return &Error{Kind: ControlFailure, Op: op, Host: c.Host, Err: err}
 	case code == sshTransportExit:
 		return &Error{
-			Kind: TransportAfterStart,
+			Kind: ControlFailure,
 			Op:   op,
 			Host: c.Host,
 			Err:  fmt.Errorf("ssh exited %d", sshTransportExit),

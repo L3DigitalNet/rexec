@@ -146,7 +146,10 @@ func (a *app) paths(ctx context.Context) (remotePaths, error) {
 		return remotePaths{}, fmt.Errorf("remote_cache_root %q: %w", a.cfg.RemoteCacheRoot, err)
 	}
 
-	p := buildRemotePaths(stateRoot, cacheRoot, a.sourceHost, a.id, a.ws.RelDir)
+	p, err := buildRemotePaths(stateRoot, cacheRoot, a.sourceHost, a.id, a.ws.RelDir)
+	if err != nil {
+		return remotePaths{}, err
+	}
 	slog.Info("remote layout", "worktree", p.Worktree, "cache", p.CacheDir, "workdir", p.WorkDir)
 	return p, nil
 }
@@ -197,7 +200,39 @@ func (a *app) remoteStatus(ctx context.Context, argv []string) (int, string, err
 // sshBase is the local ssh argv up to but excluding the remote command, which
 // is what internal/provision's SSHRunner expects. It is derived from
 // Client.SSHArgs so SSH option policy stays owned by internal/remote.
-func (a *app) sshBase() []string {
+//
+// interactive adds -t, which is what makes a remote sudo password prompt
+// readable: without a tty sudo has nowhere to prompt, so an interactive setup
+// would appear to hang. It is requested only when rexec's own stdin is a
+// terminal (spec §6.3.2); an unattended run keeps the plain base, and
+// internal/provision then adds sudo -n so a host that would prompt fails fast
+// instead of blocking forever (spec §27.6).
+func (a *app) sshBase(interactive bool) []string {
 	argv := a.client.SSHArgs("")
-	return argv[:len(argv)-1]
+	argv = argv[:len(argv)-1]
+	if !interactive {
+		return argv
+	}
+	// After "ssh" and before the options, so the flag can never be mistaken for
+	// an operand of the -o pair that follows it.
+	base := make([]string, 0, len(argv)+1)
+	base = append(base, argv[0], "-t")
+	return append(base, argv[1:]...)
+}
+
+// stdinIsTerminal reports whether this process's standard input is attached to
+// a terminal.
+//
+// It is deliberately a mode check rather than an isatty(3) call through a new
+// dependency: a character device is exactly the condition that distinguishes an
+// operator sitting at a prompt from a pipe, a file or a CI runner, and rexec
+// only needs the answer to decide whether a password prompt could be answered
+// at all. An unreadable stdin is treated as non-interactive, because failing
+// fast is the safe direction.
+func stdinIsTerminal() bool {
+	info, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
 }

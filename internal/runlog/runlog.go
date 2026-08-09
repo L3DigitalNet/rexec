@@ -25,9 +25,18 @@
 // Records are appended with a single write to a file opened O_APPEND, and a
 // record is far below the pipe/file atomicity threshold every supported system
 // guarantees (4 KiB or more), so concurrent appends interleave whole lines
-// rather than corrupting them. No lock file is used: rexec already serializes
-// invocations of one workspace through the workspace lock, and the only
-// invocations that escape it (--local) still write single small records.
+// rather than corrupting them. Appending therefore takes no lock: rexec already
+// serializes invocations of one workspace through the workspace lock, and the
+// only invocations that escape it (--local, or two checkouts sharing a root)
+// still write single small records.
+//
+// Rotation is the exception. It stats the history and then renames it, and two
+// processes interleaving those steps would both rename, so the second would
+// destroy the generation the first had just preserved. It is therefore done
+// under a short-lived OS file lock on .rexec/.rotate.lock, with the size
+// re-tested once the lock is held. The lock is advisory and best-effort: a
+// process that cannot take it skips rotation rather than failing, since another
+// process holding it is already doing the work.
 package runlog
 
 import (
@@ -38,6 +47,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/gofrs/flock"
 )
 
 // File and directory names inside the repository.
@@ -59,6 +70,11 @@ const (
 
 	// GitignoreName is the self-ignoring rule file written on first use.
 	GitignoreName = ".gitignore"
+
+	// RotateLockName is the lock file serializing history rotation between
+	// processes. It is a separate file from the history so that taking the lock
+	// can never truncate, create or otherwise disturb the data being rotated.
+	RotateLockName = ".rotate.lock"
 )
 
 // DefaultHistoryMaxBytes is the size at which history.jsonl is rotated.
@@ -86,6 +102,20 @@ const (
 
 	// ModeLocal means --local was requested, so no remote work was attempted.
 	ModeLocal = "local"
+)
+
+// Modes recorded for the management subcommands, each named after the
+// subcommand that produced it.
+//
+// They extend the set above rather than replacing it: Mode is a plain string in
+// the record, so a reader that only knows the three execution modes keeps
+// decoding these records and simply sees a mode it does not recognize, which is
+// what lets the set grow without a schema version.
+const (
+	ModeSync   = "sync"
+	ModeClean  = "clean"
+	ModeSetup  = "setup"
+	ModeDoctor = "doctor"
 )
 
 // Record is one invocation's history entry.
@@ -250,17 +280,43 @@ func (l *Logger) LastRunPath() string { return filepath.Join(l.dir, LastRunName)
 //
 // Rotation happens before the append rather than after, so the cap bounds the
 // file rexec opens rather than the one it leaves behind; the difference is one
-// record and the check costs a single stat.
+// record and the unlocked check costs a single stat.
+//
+// The stat and the rename are separated by a window in which another process
+// can rotate the same file, and both would then rename — the second over the
+// first, destroying the one generation the loser had just preserved. Appends do
+// not need a lock (see the package comment) but this compound operation does,
+// so it is performed under a short-lived OS file lock and the size is re-tested
+// once the lock is held, which is what makes a lost generation impossible
+// rather than merely unlikely. A lock that cannot be taken means another
+// process is already rotating: skipping is correct, and never failing keeps the
+// best-effort contract.
 func (l *Logger) rotateIfLarge() error {
 	path := l.HistoryPath()
-	info, err := os.Stat(path)
+	if oversize, err := l.oversize(path); err != nil || !oversize {
+		return err
+	}
+
+	lockPath := filepath.Join(l.dir, RotateLockName)
+	lock := flock.New(lockPath)
+	locked, err := lock.TryLock()
 	switch {
-	case errors.Is(err, os.ErrNotExist):
-		return nil
 	case err != nil:
-		return fmt.Errorf("runlog: inspect %s: %w", path, err)
-	case info.Size() < l.maxBytes:
+		// The lock file could not even be opened, which means the log directory
+		// itself is unusable rather than busy — the same class of fault as a
+		// failed stat, and reported the same way.
+		return fmt.Errorf("runlog: lock %s: %w", lockPath, err)
+	case !locked:
+		// Contention, not a fault: another process is rotating this history right
+		// now, so there is nothing left for this one to do.
 		return nil
+	}
+	defer func() { _ = lock.Unlock() }()
+
+	// Re-tested under the lock: the holder that just released it may have
+	// rotated this very file, leaving an empty (or absent) history behind.
+	if oversize, err := l.oversize(path); err != nil || !oversize {
+		return err
 	}
 
 	rotated := filepath.Join(l.dir, RotatedHistoryName)
@@ -268,6 +324,19 @@ func (l *Logger) rotateIfLarge() error {
 		return fmt.Errorf("runlog: rotate %s: %w", path, err)
 	}
 	return nil
+}
+
+// oversize reports whether the history has grown past the cap. A history that
+// does not exist yet is not oversize.
+func (l *Logger) oversize(path string) (bool, error) {
+	info, err := os.Stat(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("runlog: inspect %s: %w", path, err)
+	}
+	return info.Size() >= l.maxBytes, nil
 }
 
 // OpenLastRun truncates and opens the current run's diagnostic log. The caller

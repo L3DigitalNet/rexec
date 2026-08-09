@@ -289,18 +289,15 @@ func (h host) queryPackages(ctx context.Context, packages []string) (satisfied, 
 
 // probeTool runs a tool's presence check unprivileged in a remote login shell.
 //
-// A login shell is used so tools installed under the remote user's own prefix
-// (~/.local/bin, ~/.cargo/bin) are on PATH exactly as they will be for real
-// rexec commands.
+// The argv comes from [Tool.ProbeArgv], which is the only permitted way to turn
+// a declared tool into a command: it re-validates the declaration and keeps the
+// repository-provided words out of the shell's source text.
 func (h host) probeTool(ctx context.Context, tool Tool) (satisfied bool, out string, err error) {
-	if err := ValidateName(tool.Name); err != nil {
+	argv, err := tool.ProbeArgv()
+	if err != nil {
 		return false, "", err
 	}
-	probe := strings.TrimSpace(tool.Probe)
-	if probe == "" {
-		probe = "command -v " + tool.Name
-	}
-	out, code, err := h.capture(ctx, []string{"bash", "-lc", probe})
+	out, code, err := h.capture(ctx, argv)
 	if err != nil {
 		return false, "", err
 	}
@@ -408,7 +405,10 @@ func validateRequirements(req Requirements) error {
 		return err
 	}
 	for _, tool := range req.Tools {
-		if err := ValidateName(tool.Name); err != nil {
+		// A hand-built Requirements never passed through RequirementsFrom, so
+		// the probe is validated here too: Plan and Verify must refuse a hostile
+		// declaration before issuing any remote command.
+		if _, err := tool.ProbeArgv(); err != nil {
 			return err
 		}
 	}

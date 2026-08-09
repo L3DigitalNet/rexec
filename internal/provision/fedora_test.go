@@ -23,8 +23,15 @@ type fakeHost struct {
 	// configFiles holds packages dpkg still records but that are removed
 	// (status "config-files"). They must count as missing, not installed.
 	configFiles map[string]bool
-	probes      map[string]bool // probe command string -> succeeds
-	home        string
+	// probes maps a probe's argv WORDS, space-joined ("go", "uv --version"),
+	// to whether it succeeds. Keying on the words rather than the shell text is
+	// the point: the shell text is a constant, and anything a repository
+	// declares can only ever appear as a positional parameter.
+	probes map[string]bool
+	// shellText records every script string handed to `bash -lc`, so a test can
+	// assert that no declared value ever reached the shell as source.
+	shellText []string
+	home      string
 
 	commands     [][]string
 	interactives []bool
@@ -91,7 +98,8 @@ func (h *fakeHost) respond(argv []string) (string, int) {
 		}
 		return b.String(), code
 	case "bash":
-		if h.probes[argv[2]] {
+		h.shellText = append(h.shellText, argv[2])
+		if h.probes[strings.Join(argv[4:], " ")] {
 			return "/usr/bin/tool\n", 0
 		}
 		return "", 1
@@ -128,7 +136,7 @@ func TestPlanComputesDelta(t *testing.T) {
 	t.Parallel()
 
 	host := newFakeHost("gcc", "rsync")
-	host.probes["command -v go"] = true
+	host.probes["go"] = true
 	req := Requirements{
 		FedoraPackages: []string{"gcc", "ninja-build", "rsync"},
 		Tools:          []Tool{{Name: "go"}, {Name: "uv", Probe: "uv --version"}},
@@ -206,9 +214,11 @@ func TestPlanProbesToolsUnprivilegedInLoginShell(t *testing.T) {
 			probes = append(probes, argv)
 		}
 	}
+	// The configured probe's words are positional parameters of a constant
+	// script, never part of the shell source.
 	want := [][]string{
-		{"bash", "-lc", "uv --version"},
-		{"bash", "-lc", "command -v go"},
+		{"bash", "-lc", probeExecScript, probeArg0, "uv", "--version"},
+		{"bash", "-lc", probeLookupScript, probeArg0, "go"},
 	}
 	if !reflect.DeepEqual(probes, want) {
 		t.Errorf("probe argv = %v, want %v", probes, want)
@@ -363,7 +373,7 @@ func TestApplyIsIdempotent(t *testing.T) {
 	t.Parallel()
 
 	host := newFakeHost("gcc")
-	host.probes["command -v go"] = true
+	host.probes["go"] = true
 	provider := NewFedora(host.runner())
 	req := Requirements{
 		FedoraPackages: []string{"gcc", "ninja-build"},
@@ -514,7 +524,7 @@ func TestApplyAcceptsToolProvidedByAnInstalledPackage(t *testing.T) {
 	}
 	// The install makes the tool appear; Apply re-probes rather than trusting
 	// the pre-install plan.
-	host.probes["command -v go"] = true
+	host.probes["go"] = true
 
 	if err := provider.Apply(t.Context(), plan, ApplyOptions{}); err != nil {
 		t.Fatalf("Apply() error: %v", err)
@@ -525,7 +535,7 @@ func TestVerifyReportsEveryRequirement(t *testing.T) {
 	t.Parallel()
 
 	host := newFakeHost("gcc")
-	host.probes["command -v go"] = true
+	host.probes["go"] = true
 	req := Requirements{
 		FedoraPackages: []string{"gcc", "ninja-build"},
 		Tools:          []Tool{{Name: "go"}, {Name: "uv"}},

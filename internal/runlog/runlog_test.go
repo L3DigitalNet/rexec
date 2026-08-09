@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/gofrs/flock"
 )
 
 func sample() Record {
@@ -409,4 +411,56 @@ func historyLines(t *testing.T, l *Logger) []string {
 		return nil
 	}
 	return strings.Split(trimmed, "\n")
+}
+
+// Rotation is serialized between processes, so a history that another process is
+// already rotating is left alone rather than rotated a second time — which is
+// what would destroy the one generation the first process just preserved.
+//
+// A second process is not needed to prove it: the lock is an OS file lock taken
+// through a separate descriptor, so a second flock handle in this process
+// contends exactly as a second rexec would. The lost-generation race itself
+// cannot be reproduced deterministically, which is why the lock exists rather
+// than a test for the window.
+func TestRotationSkipsAHistoryAnotherProcessIsRotating(t *testing.T) {
+	t.Parallel()
+
+	l, err := New(t.TempDir(), 1)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := os.WriteFile(l.HistoryPath(), []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("seed history: %v", err)
+	}
+
+	held := flock.New(filepath.Join(l.Dir(), RotateLockName))
+	locked, err := held.TryLock()
+	if err != nil || !locked {
+		t.Fatalf("TryLock() = %v, %v; want the lock to be taken", locked, err)
+	}
+	t.Cleanup(func() { _ = held.Unlock() })
+
+	// The append still succeeds: rotation is best-effort and contention is not a
+	// failure the caller should ever hear about.
+	if err := l.Append(sample()); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(l.Dir(), RotatedHistoryName)); !os.IsNotExist(err) {
+		t.Errorf("stat %s = %v, want no rotation while the lock is held", RotatedHistoryName, err)
+	}
+
+	if lines := historyLines(t, l); len(lines) != 2 {
+		t.Errorf("history holds %d lines, want the seeded one plus the appended one", len(lines))
+	}
+
+	// Once the lock is released the next append rotates as usual.
+	if err := held.Unlock(); err != nil {
+		t.Fatalf("Unlock: %v", err)
+	}
+	if err := l.Append(sample()); err != nil {
+		t.Fatalf("second Append: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(l.Dir(), RotatedHistoryName)); err != nil {
+		t.Errorf("stat %s = %v, want the rotated generation", RotatedHistoryName, err)
+	}
 }

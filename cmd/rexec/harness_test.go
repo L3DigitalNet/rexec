@@ -44,6 +44,9 @@ const fakeSSH = `#!/bin/sh
 set -u
 for cmd; do :; done
 printf '%s\n' "$cmd" >> "$REXEC_TEST_SSH_LOG"
+# The whole local argv goes to a second log, because the client options — -t
+# above all — are invisible in the remote command string the first one keeps.
+printf '%s\n' "$*" >> "$REXEC_TEST_SSH_ARGV_LOG"
 
 if [ -n "${REXEC_TEST_SSH_FAIL:-}" ]; then
 	printf 'fake ssh: %s: no route to host\n' "$cmd" >&2
@@ -161,8 +164,9 @@ type inproc struct {
 	// first entry on PATH.
 	bin string
 
-	sshLog   string
-	rsyncLog string
+	sshLog     string
+	sshArgvLog string
+	rsyncLog   string
 
 	// output returns everything written to os.Stdout and os.Stderr since the
 	// harness was created.
@@ -179,16 +183,18 @@ func newInproc(t *testing.T) *inproc {
 
 	s := newSandbox(t)
 	p := &inproc{
-		sandbox:  s,
-		bin:      t.TempDir(),
-		sshLog:   filepath.Join(t.TempDir(), "ssh.log"),
-		rsyncLog: filepath.Join(t.TempDir(), "rsync.log"),
+		sandbox:    s,
+		bin:        t.TempDir(),
+		sshLog:     filepath.Join(t.TempDir(), "ssh.log"),
+		sshArgvLog: filepath.Join(t.TempDir(), "ssh-argv.log"),
+		rsyncLog:   filepath.Join(t.TempDir(), "rsync.log"),
 	}
 
 	t.Setenv("HOME", s.home)
 	t.Setenv("XDG_CONFIG_HOME", s.config)
 	t.Setenv("XDG_CACHE_HOME", s.cache)
 	t.Setenv("REXEC_TEST_SSH_LOG", p.sshLog)
+	t.Setenv("REXEC_TEST_SSH_ARGV_LOG", p.sshArgvLog)
 	t.Setenv("REXEC_TEST_RSYNC_LOG", p.rsyncLog)
 	t.Setenv("PATH", p.bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Chdir(s.repo)
@@ -196,9 +202,45 @@ func newInproc(t *testing.T) *inproc {
 	p.script(t, "ssh", fakeSSH)
 	p.script(t, "rsync", fakeRsync)
 	p.output = captureStdio(t)
+	redirectStdin(t)
 	discardDefaultLogger(t)
 	p.hostConfig(t, "")
 	return p
+}
+
+// redirectStdin points os.Stdin at an empty regular file for the rest of the
+// test.
+//
+// It reads as immediate EOF, and — deliberately — is not a character device.
+// `go test` hands the test binary /dev/null, which is one, so without this the
+// terminal detection that decides whether `rexec setup` may prompt for a sudo
+// password would answer differently depending on how the suite was launched.
+func redirectStdin(t *testing.T) {
+	t.Helper()
+	f := createTemp(t, filepath.Join(t.TempDir(), "stdin"))
+	t.Cleanup(func() { _ = f.Close() })
+	setStdin(t, f)
+}
+
+// setStdin swaps os.Stdin for the rest of the test.
+func setStdin(t *testing.T, f *os.File) {
+	t.Helper()
+	previous := os.Stdin
+	os.Stdin = f
+	t.Cleanup(func() { os.Stdin = previous })
+}
+
+// terminalStdin makes stdin look like an operator's terminal: os.DevNull is a
+// character device, which is the property rexec tests for, and it reads as EOF
+// so nothing can block on it.
+func terminalStdin(t *testing.T) {
+	t.Helper()
+	f, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatalf("open %s: %v", os.DevNull, err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	setStdin(t, f)
 }
 
 // discardDefaultLogger silences the package-level logger for helpers called
@@ -258,6 +300,13 @@ func (p *inproc) hostConfig(t *testing.T, extra string) {
 func (p *inproc) sshCommands(t *testing.T) string {
 	t.Helper()
 	return readLog(t, p.sshLog)
+}
+
+// sshArgvs returns every complete local ssh argv the fake ssh has been invoked
+// with, which is how a test asserts on client options such as -t.
+func (p *inproc) sshArgvs(t *testing.T) string {
+	t.Helper()
+	return readLog(t, p.sshArgvLog)
 }
 
 // rsyncCommands returns every rsync argv the fake rsync has seen.

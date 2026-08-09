@@ -125,6 +125,8 @@ host = "worker"
 [provision.tools]
 
 # Shared tools that must be present, each with a probe command rexec runs to test for it.
+# A probe is a command and its arguments (for example "uv --version"), not a shell
+# expression: shell metacharacters are rejected with an error rather than executed.
 # Tools are probed, never installed: if a probe fails after packages converge, setup
 # reports it so you can install the tool or declare a package that provides it.
 #[provision.tools.uv]
@@ -205,7 +207,8 @@ const repoConfigTemplate = `# rexec repository configuration (.rexec.toml), comm
 
 [provision.tools]
 
-# Tools this repository needs, each with a probe command.
+# Tools this repository needs, each with a probe command: a command and its arguments
+# (for example "uv --version"), not a shell expression — metacharacters are rejected.
 #[provision.tools.uv]
 #probe = "uv --version"
 `

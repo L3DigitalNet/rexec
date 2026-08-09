@@ -1,9 +1,11 @@
 package remote
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"reflect"
 	"strings"
 	"syscall"
@@ -404,6 +406,99 @@ func TestRunClassification(t *testing.T) {
 	}
 }
 
+// Spec §19.5 and §17.7: environment *values* must never reach a log record or
+// a diagnostic. cmd/rexec attaches a debug-level file handler on every run, so
+// anything this package logs is persisted to .rexec/last-run.log.
+func TestRunKeepsEnvironmentValuesOutOfLogsAndDiagnostics(t *testing.T) {
+	const secret = "s3cr3t"
+
+	var buf bytes.Buffer
+	prev := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+
+	rc := RemoteCommand{
+		Dir:  "/remote/ws",
+		Env:  map[string]string{"SECRET": secret, "TOKEN": secret},
+		Argv: []string{"make", "test"},
+	}
+	built, err := BuildCommand(rc)
+	if err != nil {
+		t.Fatalf("BuildCommand: %v", err)
+	}
+
+	f := &fakeRunner{responses: []response{{code: 0}}}
+	if _, err := testClient(f).Run(context.Background(), rc); err != nil {
+		t.Fatalf("Run() = %v", err)
+	}
+	// The value still has to reach the remote shell; only diagnostics are blind.
+	if got := f.lastRemoteCommand(t); !strings.Contains(got, secret) {
+		t.Fatalf("ssh invocation = %q, want the real environment value", got)
+	}
+
+	// internal/exec quotes the whole failing argv, command string included.
+	failing := &exec.StartError{Argv: testClient(nil).SSHArgs(built), Err: errors.New("not found")}
+	f = &fakeRunner{responses: []response{{code: exec.ExitStartFailure, err: failing}}}
+	_, runErr := testClient(f).Run(context.Background(), rc)
+	if runErr == nil {
+		t.Fatal("Run() = nil error, want a client failure")
+	}
+	if strings.Contains(runErr.Error(), secret) {
+		t.Errorf("error message discloses an environment value: %q", runErr.Error())
+	}
+	if !strings.Contains(runErr.Error(), "<redacted>") {
+		t.Errorf("error message = %q, want redacted assignments", runErr.Error())
+	}
+	// Redaction must not disturb classification, which unwraps to exec's types.
+	if KindOf(runErr) != ClientFailure || !exec.IsStartFailure(runErr) {
+		t.Errorf("kind = %v, IsStartFailure = %v, want ClientFailure/true", KindOf(runErr), exec.IsStartFailure(runErr))
+	}
+
+	logged := buf.String()
+	if strings.Contains(logged, secret) {
+		t.Errorf("log output discloses an environment value: %q", logged)
+	}
+	if strings.Contains(logged, built) {
+		t.Errorf("log output contains the assembled command string: %q", logged)
+	}
+	// Names are explicitly permitted, and are the useful part.
+	if !strings.Contains(logged, "SECRET") || !strings.Contains(logged, "TOKEN") {
+		t.Errorf("log output = %q, want the environment names recorded", logged)
+	}
+	if !strings.Contains(logged, "make") {
+		t.Errorf("log output = %q, want the argv recorded", logged)
+	}
+}
+
+// A request with no environment is left exactly as internal/exec reported it,
+// so the redaction path cannot alter ordinary diagnostics.
+func TestRunErrorUnchangedWithoutEnvironment(t *testing.T) {
+	t.Parallel()
+
+	cause := &exec.StartError{Argv: []string{"ssh", "worker", "cd '/ws' && make"}, Err: errors.New("not found")}
+	f := &fakeRunner{responses: []response{{code: exec.ExitStartFailure, err: cause}}}
+	_, err := testClient(f).Run(context.Background(), RemoteCommand{Dir: "/ws", Argv: []string{"make"}})
+	var re *Error
+	if !errors.As(err, &re) || re.Err.Error() != cause.Error() {
+		t.Fatalf("err = %v, want the exec error verbatim", err)
+	}
+	var redacted *redactedError
+	if errors.As(err, &redacted) {
+		t.Fatal("an env-free request must not be wrapped for redaction")
+	}
+}
+
+func TestRedactedCommandRejectsUnbuildableRequest(t *testing.T) {
+	t.Parallel()
+
+	// An invalid environment name cannot round-trip through BuildCommand; the
+	// helper must still not return anything derived from the values.
+	got := redactedCommand(RemoteCommand{Argv: []string{"make"}, Env: map[string]string{"not a name": "s3cr3t"}})
+	if got != redactedValue {
+		t.Fatalf("redactedCommand() = %q, want %q", got, redactedValue)
+	}
+}
+
 func TestRunStreamsAndForwardsStdin(t *testing.T) {
 	f := &fakeRunner{responses: []response{{stdout: "out", stderr: "err"}}}
 	var stdout, stderr strings.Builder
@@ -480,7 +575,9 @@ func TestEnsureDirsClassification(t *testing.T) {
 		want FailureKind
 	}{
 		{name: "remote failure", resp: response{code: 1, stderr: "permission denied"}, want: RemoteExit},
-		{name: "transport failure", resp: response{code: 255}, want: TransportAfterStart},
+		// A management command runs before any user command exists, so a dead
+		// transport here is a setup failure, not an unknown completion.
+		{name: "transport failure", resp: response{code: 255}, want: ControlFailure},
 		{
 			name: "client failure",
 			resp: response{code: exec.ExitStartFailure, err: &exec.StartError{Argv: []string{"ssh"}, Err: errors.New("boom")}},
@@ -561,6 +658,10 @@ func TestFailureKindExitCodes(t *testing.T) {
 		{FailureNone, 0},
 		{RemoteUnavailable, ExitRemoteUnavailable},
 		{ClientFailure, ExitClientFailure},
+		// ControlFailure deliberately shares the client-failure status: spec
+		// §27.12 reserves one code for the client/configuration case, and a
+		// failed management command is that case with a better diagnostic.
+		{ControlFailure, ExitClientFailure},
 		{SyncFailure, ExitSyncFailure},
 		{TransportAfterStart, ExitTransportAfterStart},
 		{RemoteExit, 0},
@@ -572,7 +673,7 @@ func TestFailureKindExitCodes(t *testing.T) {
 		if got := tc.kind.ExitCode(); got != tc.want {
 			t.Errorf("%v.ExitCode() = %d, want %d", tc.kind, got, tc.want)
 		}
-		if tc.want == 0 {
+		if tc.want == 0 || tc.kind == ControlFailure {
 			continue
 		}
 		// Reserved codes must be unique and must not collide with the exit
@@ -636,7 +737,7 @@ func TestPreflightTimeoutClampsBelowMinimum(t *testing.T) {
 	}
 }
 
-func TestEnsureDirsClassificationTransportAfterStartFromCancellation(t *testing.T) {
+func TestEnsureDirsClassificationControlFailureFromCancellation(t *testing.T) {
 	t.Parallel()
 
 	// runControl's generic err != nil branch (as opposed to IsStartFailure) is
@@ -646,8 +747,60 @@ func TestEnsureDirsClassificationTransportAfterStartFromCancellation(t *testing.
 		err:  &exec.CancelError{Argv: []string{"ssh"}, Err: context.Canceled},
 	}}}
 	err := testClient(f).EnsureDirs(context.Background(), "/state/ws")
-	if KindOf(err) != TransportAfterStart {
-		t.Fatalf("kind = %v (err %v), want TransportAfterStart", KindOf(err), err)
+	if KindOf(err) != ControlFailure {
+		t.Fatalf("kind = %v (err %v), want ControlFailure", KindOf(err), err)
+	}
+}
+
+// A management command that fails before any user command exists must not
+// claim the remote command's completion is unknown: no remote command was ever
+// started (spec §27.12 cases 1-2, not §18.6).
+func TestEnsureDirsFailureDoesNotClaimUnknownCompletion(t *testing.T) {
+	t.Parallel()
+
+	responses := map[string]response{
+		"ssh transport exit": {code: sshTransportExit},
+		"cancelled":          {code: exec.ExitUnknown, err: &exec.CancelError{Argv: []string{"ssh"}, Err: context.Canceled}},
+		"ssh missing":        {code: exec.ExitStartFailure, err: &exec.StartError{Argv: []string{"ssh"}, Err: errors.New("not found")}},
+		"remote exit":        {code: 1, stderr: "permission denied"},
+	}
+	for name, resp := range responses {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := &fakeRunner{responses: []response{resp}}
+			err := testClient(f).EnsureDirs(context.Background(), "/state/ws")
+			if err == nil {
+				t.Fatal("EnsureDirs() = nil, want a failure")
+			}
+			if strings.Contains(err.Error(), "completion is unknown") {
+				t.Errorf("message = %q, must not claim unknown completion", err.Error())
+			}
+			if IsTransportFailure(err) {
+				t.Errorf("kind = %v, must not be TransportAfterStart", KindOf(err))
+			}
+		})
+	}
+}
+
+// AC-13 guard: the real post-start path is untouched. A signalled or 255 ssh
+// during the user's own command still means completion is unknown.
+func TestRunTransportFailureStillClaimsUnknownCompletion(t *testing.T) {
+	t.Parallel()
+
+	responses := []response{
+		{code: sshTransportExit},
+		{code: 137, err: &exec.SignalError{Argv: []string{"ssh"}, Signal: syscall.SIGKILL, Code: 137}},
+	}
+	for _, resp := range responses {
+		f := &fakeRunner{responses: []response{resp}}
+		code, err := testClient(f).Run(context.Background(), RemoteCommand{Dir: "/ws", Argv: []string{"make"}})
+		if code != ExitTransportAfterStart || !IsTransportFailure(err) {
+			t.Fatalf("Run() = (%d, %v), want (%d, TransportAfterStart)", code, err, ExitTransportAfterStart)
+		}
+		if !strings.Contains(err.Error(), "completion is unknown") {
+			t.Errorf("message = %q, want the unknown-completion statement", err.Error())
+		}
 	}
 }
 
@@ -676,6 +829,7 @@ func TestFailureKindStringCoversEveryKind(t *testing.T) {
 		want string
 	}{
 		{FailureNone, "none"},
+		{ControlFailure, "control-failure"},
 		{RemoteExit, "remote-exit"},
 		{ArtifactFailure, "artifact-failure"},
 		{LocalFallbackExit, "local-fallback-exit"},

@@ -129,13 +129,18 @@ func TestConvergeDefaultsMaxPasses(t *testing.T) {
 	}
 }
 
-// Exit 23/24 mean files moved under rsync, which is churn to retry, not a
-// transport defect.
+// A partial transfer that comes with itemized changes (23) or that vanished
+// files explain (24) means files moved under rsync: churn to retry, not a
+// defect. Both must still converge once the tree settles.
 func TestConvergeTreatsPartialTransferAsChurn(t *testing.T) {
 	t.Parallel()
 
-	for _, code := range []int{exitPartialTransfer, exitVanishedSource} {
-		f := &fakeRunner{passes: []pass{{}, {code: code}, {}}}
+	churnPasses := map[int]pass{
+		exitPartialTransfer: {stdout: ">f.st...... src/main.go\n", code: exitPartialTransfer},
+		exitVanishedSource:  {code: exitVanishedSource},
+	}
+	for code, churn := range churnPasses {
+		f := &fakeRunner{passes: []pass{{}, churn, {}}}
 		got, err := newSyncer(f, 3).Converge(t.Context())
 		if err != nil {
 			t.Fatalf("exit %d: Converge: %v", code, err)
@@ -143,6 +148,80 @@ func TestConvergeTreatsPartialTransferAsChurn(t *testing.T) {
 		if got != 3 {
 			t.Errorf("exit %d: passes = %d, want 3", code, got)
 		}
+	}
+}
+
+// A standing local defect (an unreadable file, say) makes rsync exit 23 on
+// every pass while the tree itself never moves. That must fail as the defect it
+// is, not as ErrUnstableTree, whose message would send the developer looking
+// for an editor race that is not there (spec §18.2).
+func TestConvergePersistentPartialTransferIsADefect(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		convergent pass
+	}{
+		{
+			// Quiescent tree: nothing itemized, yet rsync still failed.
+			name:       "no itemized changes",
+			convergent: pass{code: exitPartialTransfer},
+		},
+		{
+			// Real churn alongside a standing error: 23 outlives the budget.
+			name:       "itemized changes on every pass",
+			convergent: pass{stdout: ">f.st...... a\n", code: exitPartialTransfer},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := &fakeRunner{passes: []pass{
+				{code: exitPartialTransfer},
+				tc.convergent, tc.convergent, tc.convergent,
+			}}
+			_, err := newSyncer(f, 3).Converge(t.Context())
+			if err == nil {
+				t.Fatal("Converge = nil error, want a partial-transfer defect")
+			}
+			if errors.Is(err, ErrUnstableTree) {
+				t.Fatalf("err = %v, want a defect rather than ErrUnstableTree", err)
+			}
+			code, ok := ExitCode(err)
+			if !ok || code != exitPartialTransfer {
+				t.Fatalf("ExitCode = (%d, %v), want (%d, true)", code, ok, exitPartialTransfer)
+			}
+			var re *RsyncError
+			if !errors.As(err, &re) || !re.Persistent {
+				t.Fatalf("err = %v, want *RsyncError with Persistent set", err)
+			}
+			if !strings.Contains(err.Error(), "permission") {
+				t.Errorf("message = %q, want it to name a probable filesystem/permission problem", err.Error())
+			}
+			if strings.Contains(err.Error(), "changed continuously") {
+				t.Errorf("message = %q, must not reuse the churn wording", err.Error())
+			}
+		})
+	}
+}
+
+// Transient trouble must still converge: one pass exits 23 with itemized
+// changes, the next is clean.
+func TestConvergePartialTransferThatClearsConverges(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeRunner{passes: []pass{
+		{code: exitPartialTransfer},
+		{stdout: ">f.st...... a\n", code: exitPartialTransfer},
+		{},
+	}}
+	got, err := newSyncer(f, 3).Converge(t.Context())
+	if err != nil {
+		t.Fatalf("Converge: %v", err)
+	}
+	if got != 3 {
+		t.Errorf("passes = %d, want 3", got)
 	}
 }
 

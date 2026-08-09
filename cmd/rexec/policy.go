@@ -10,6 +10,7 @@ import (
 	"github.com/L3DigitalNet/remote-execution/internal/lock"
 	"github.com/L3DigitalNet/remote-execution/internal/provision"
 	"github.com/L3DigitalNet/remote-execution/internal/remote"
+	"github.com/L3DigitalNet/remote-execution/internal/shell"
 	"github.com/L3DigitalNet/remote-execution/internal/sync"
 )
 
@@ -103,6 +104,12 @@ func failureKind(err error) string {
 	if kind := remote.KindOf(err); kind != remote.FailureNone && kind != remote.RemoteExit {
 		return kind.String()
 	}
+	// A local command that could not start is the program's own 127, exactly as
+	// the remote "command not found" that carries no failure kind either: rexec
+	// worked, the command named did not exist (spec §11.7.1, §18.5).
+	if exec.IsStartFailure(err) {
+		return ""
+	}
 	var pe *sync.PullError
 	if errors.As(err, &pe) {
 		return remote.ArtifactFailure.String()
@@ -191,12 +198,24 @@ type remotePaths struct {
 // and are joined with "path", never "path/filepath" (spec §27.11); relDir
 // arrives from workspace.Discover in the local separator form, so it is
 // converted here rather than at every use.
-func buildRemotePaths(stateRoot, cacheRoot, sourceHost, workspaceID, relDir string) remotePaths {
+//
+// relDir is required to stay inside the worktree. workspace.Discover only ever
+// produces a contained relative path, so a violation means an invariant broke
+// upstream; the guard is here because WorkDir is handed to the remote host as a
+// working directory and a "../.." would silently place the run outside the
+// mirror rather than fail. It mirrors internal/safety's stance: refuse by name
+// rather than normalize an escape away.
+func buildRemotePaths(stateRoot, cacheRoot, sourceHost, workspaceID, relDir string) (remotePaths, error) {
 	workspaceState := path.Join(stateRoot, "workspaces", sourceHost, workspaceID)
 	worktree := path.Join(workspaceState, "worktree")
 	rel := path.Clean(strings.ReplaceAll(relDir, `\`, "/"))
-	if rel == "." || rel == "" {
+	switch {
+	case rel == "." || rel == "":
 		rel = ""
+	case path.IsAbs(rel):
+		return remotePaths{}, fmt.Errorf("working directory %q is absolute, not relative to the repository root", relDir)
+	case rel == ".." || strings.HasPrefix(rel, "../"):
+		return remotePaths{}, fmt.Errorf("working directory %q escapes the repository root", relDir)
 	}
 	return remotePaths{
 		StateRoot:      stateRoot,
@@ -205,7 +224,7 @@ func buildRemotePaths(stateRoot, cacheRoot, sourceHost, workspaceID, relDir stri
 		Worktree:       worktree,
 		CacheDir:       path.Join(cacheRoot, workspaceID),
 		WorkDir:        path.Join(worktree, rel),
-	}
+	}, nil
 }
 
 // expandRemoteHome replaces a leading "~" in a remote path with home.
@@ -252,9 +271,21 @@ func xdistProbeArgv(argv []string) ([]string, bool) {
 	}
 	switch commandBase(argv[0]) {
 	case "pytest", "py.test":
-		// A bare `pytest` is whatever the remote PATH resolves, so the system
-		// interpreter is the closest available approximation of its environment.
-		return []string{"python3", "-c", "import xdist"}, true
+		// A bare `pytest` is whatever the remote PATH resolves, and its
+		// interpreter is not knowable from the argv: a `python3 -c "import
+		// xdist"` probe would answer for the system interpreter while
+		// internal/parallel injects -n into a pytest that may live in a virtual
+		// environment. Asking that exact executable whether it offers xdist's
+		// option is the only probe guaranteed to describe the environment the
+		// run will use.
+		//
+		// The plugin advertises "--numprocesses" in --help, so a grep for it is
+		// the presence test; -p no:cacheprovider keeps the probe from writing a
+		// .pytest_cache into the mirror. Anything unexpected (a broken conftest,
+		// a non-zero help, no grep) leaves the pipeline non-zero, which
+		// probeXdist reads as "unavailable" — the safe direction, since spec
+		// §11.9.3 requires pytest to run unchanged unless xdist is known present.
+		return shellArgv(shell.Quote(argv[0]) + " -p no:cacheprovider --help 2>/dev/null | grep -q -- --numprocesses"), true
 	case "python", "python3":
 		if isDashMPytest(argv, 1) {
 			return []string{argv[0], "-c", "import xdist"}, true

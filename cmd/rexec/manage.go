@@ -14,16 +14,19 @@ import (
 	"github.com/L3DigitalNet/remote-execution/internal/lock"
 	"github.com/L3DigitalNet/remote-execution/internal/provision"
 	"github.com/L3DigitalNet/remote-execution/internal/remote"
+	"github.com/L3DigitalNet/remote-execution/internal/runlog"
 	"github.com/L3DigitalNet/remote-execution/internal/sync"
 )
 
 // cmdSync populates the remote mirror without executing anything (spec §17.2).
 // It takes the same lock as a run, because it moves the same mirror.
 func cmdSync(ctx context.Context, inv invocation) (int, error) {
-	a, err := newApp()
-	if err != nil {
-		return remote.ExitClientFailure, err
-	}
+	return runRecorded(ctx, inv, runlog.ModeSync, func(ctx context.Context, a *app) (int, error) {
+		return syncWorkspace(ctx, a, inv)
+	})
+}
+
+func syncWorkspace(ctx context.Context, a *app, inv invocation) (int, error) {
 	if err := a.client.Preflight(ctx); err != nil {
 		return classify(err), err
 	}
@@ -67,7 +70,10 @@ func cmdPath(_ context.Context, _ invocation) (int, error) {
 	if err != nil {
 		return remote.ExitClientFailure, err
 	}
-	paths := buildRemotePaths(a.cfg.RemoteStateRoot, a.cfg.RemoteCacheRoot, a.sourceHost, a.id, a.ws.RelDir)
+	paths, err := buildRemotePaths(a.cfg.RemoteStateRoot, a.cfg.RemoteCacheRoot, a.sourceHost, a.id, a.ws.RelDir)
+	if err != nil {
+		return remote.ExitClientFailure, err
+	}
 
 	fmt.Println(paths.Worktree)
 	if hasTilde(paths.Worktree) {
@@ -88,10 +94,12 @@ func cmdPath(_ context.Context, _ invocation) (int, error) {
 // internal/remote.RemoveUnderRoot before any command is built, and the exact
 // path is printed before it is removed.
 func cmdClean(ctx context.Context, inv invocation) (int, error) {
-	a, err := newApp()
-	if err != nil {
-		return remote.ExitClientFailure, err
-	}
+	return runRecorded(ctx, inv, runlog.ModeClean, func(ctx context.Context, a *app) (int, error) {
+		return cleanWorkspace(ctx, a, inv)
+	})
+}
+
+func cleanWorkspace(ctx context.Context, a *app, inv invocation) (int, error) {
 	if err := a.client.Preflight(ctx); err != nil {
 		return classify(err), err
 	}
@@ -193,16 +201,28 @@ func (c *checklist) report(label string, err error, detail string) {
 // local checks run, and a failed SSH connection short-circuits every remote
 // check with an explicit [skip] line, so the report always shows why the later
 // answers are missing.
-func cmdDoctor(ctx context.Context, _ invocation) (int, error) {
+func cmdDoctor(ctx context.Context, inv invocation) (int, error) {
 	c := &checklist{out: os.Stdout}
 
 	a, err := newApp()
 	if err != nil {
+		// Nothing is logged here: the log lives at the repository root, which is
+		// exactly what could not be discovered.
 		c.fail("local workspace: %v", err)
 		c.write("\nnot ready\n")
 		return remote.ExitClientFailure, nil
 	}
 
+	rec := newManageRecorder(a, inv, runlog.ModeDoctor)
+	defer rec.close()
+	code, err := doctorChecks(ctx, a, c)
+	rec.finish(code, err)
+	return code, err
+}
+
+// doctorChecks is cmdDoctor's body, separated so the recorder wraps every exit
+// path exactly once.
+func doctorChecks(ctx context.Context, a *app, c *checklist) (int, error) {
 	for _, tool := range []string{"git", "rsync", "ssh"} {
 		if p, err := osexec.LookPath(tool); err != nil {
 			c.fail("%s available locally: %v", tool, err)
@@ -317,7 +337,7 @@ func doctorProvisioning(ctx context.Context, a *app, c *checklist) {
 		return
 	}
 
-	provider, info, err := selectProvider(ctx, a)
+	provider, info, err := selectProvider(ctx, a, false)
 	if err != nil {
 		c.fail("provisioning provider: %v", err)
 		return
@@ -368,8 +388,11 @@ func doctorProvisioning(ctx context.Context, a *app, c *checklist) {
 // mean aiming privileged commands at a host whose semantics rexec has not
 // confirmed. An unsupported distribution is refused by name rather than guessed
 // at (internal/provision.ProviderFor).
-func selectProvider(ctx context.Context, a *app) (provision.Provider, provision.OSInfo, error) {
-	runner := provision.NewSSHRunner(a.sshBase())
+// interactive is threaded down to the ssh base rather than decided here: only
+// the caller knows whether the commands it is about to run may prompt for a
+// sudo password, and doctor's read-only probes never do.
+func selectProvider(ctx context.Context, a *app, interactive bool) (provision.Provider, provision.OSInfo, error) {
+	runner := provision.NewSSHRunner(a.sshBase(interactive))
 	info, err := provision.DetectOS(ctx, runner)
 	if err != nil {
 		return nil, provision.OSInfo{}, err
@@ -412,10 +435,12 @@ func remoteFreeSpace(ctx context.Context, a *app, dir string) (string, error) {
 // provisioning is disabled. --check is strictly non-mutating (AC-26) and
 // reports drift through exitSetupDrift rather than a failure code.
 func cmdSetup(ctx context.Context, inv invocation) (int, error) {
-	a, err := newApp()
-	if err != nil {
-		return remote.ExitClientFailure, err
-	}
+	return runRecorded(ctx, inv, runlog.ModeSetup, func(ctx context.Context, a *app) (int, error) {
+		return setupHost(ctx, a, inv)
+	})
+}
+
+func setupHost(ctx context.Context, a *app, inv invocation) (int, error) {
 	if !a.cfg.Provision.Enabled {
 		return remote.ExitClientFailure, errors.New("provisioning is disabled ([provision] enabled = false); no host changes were attempted")
 	}
@@ -428,7 +453,14 @@ func cmdSetup(ctx context.Context, inv invocation) (int, error) {
 		return remote.ExitClientFailure, err
 	}
 
-	provider, _, err := selectProvider(ctx, a)
+	// --check never mutates, so it can never prompt; anything else may reach a
+	// sudo password prompt, which is answerable only when a human is attached to
+	// this process's stdin (spec §6.3.2, §27.6). The tty that -t allocates makes
+	// the remote probes report CRLF line endings, which every parser in
+	// internal/provision already tolerates by trimming each line.
+	interactive := !inv.opts.setupCheck && stdinIsTerminal()
+
+	provider, _, err := selectProvider(ctx, a, interactive)
 	if err != nil {
 		return classify(err), err
 	}
@@ -449,7 +481,7 @@ func cmdSetup(ctx context.Context, inv invocation) (int, error) {
 	}
 
 	applyErr := provider.Apply(ctx, plan, provision.ApplyOptions{
-		Interactive: true,
+		Interactive: interactive,
 		Stdout:      os.Stdout,
 		Stderr:      os.Stderr,
 	})

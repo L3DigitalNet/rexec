@@ -215,7 +215,7 @@ func TestDebianPlanComputesDelta(t *testing.T) {
 
 	host := newFakeDebianHost("rsync")
 	host.configFiles["curl"] = true
-	host.probes["command -v go"] = true
+	host.probes["go"] = true
 	req := Requirements{
 		DebianPackages: []string{"rsync", "curl", "build-essential"},
 		Tools:          []Tool{{Name: "go"}, {Name: "uv", Probe: "uv --version"}},
@@ -464,7 +464,7 @@ func TestDebianApplyIsIdempotent(t *testing.T) {
 	t.Parallel()
 
 	host := newFakeDebianHost("rsync")
-	host.probes["command -v go"] = true
+	host.probes["go"] = true
 	provider := NewDebian(host.runner())
 	req := Requirements{
 		DebianPackages: []string{"rsync", "build-essential"},
@@ -553,7 +553,7 @@ func TestDebianVerifyReportsEveryRequirement(t *testing.T) {
 	t.Parallel()
 
 	host := newFakeDebianHost("rsync")
-	host.probes["command -v go"] = true
+	host.probes["go"] = true
 	req := Requirements{
 		FedoraPackages: []string{"ninja-build"},
 		DebianPackages: []string{"rsync", "build-essential"},

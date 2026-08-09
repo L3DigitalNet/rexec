@@ -235,7 +235,12 @@ func transform(ctx context.Context, a *app, inv invocation, argv []string, jobs 
 
 	if opts.AutoParallel && jobs > 0 {
 		if probe, ok := xdistProbeArgv(argv); ok {
-			opts.PytestXdistAvailable = probeXdist(ctx, a, probe, paths)
+			// The probe runs in the command's own environment, --env forwarding
+			// included: a forwarded VIRTUAL_ENV or UV_PROJECT_ENVIRONMENT selects
+			// which interpreter answers, so probing without it could report xdist
+			// from an environment the command never uses. REXEC_JOBS is the one
+			// deliberate omission — the probe is not the parallel work.
+			opts.PytestXdistAvailable = probeXdist(ctx, a, probe, paths, buildEnv(a.cfg, paths, 0, inv.opts.env))
 		}
 	}
 
@@ -248,12 +253,12 @@ func transform(ctx context.Context, a *app, inv invocation, argv []string, jobs 
 // the pytest command itself would use. Any failure — including a broken probe
 // or a transport hiccup — is read as "unavailable", because spec §11.9.3
 // requires pytest to run unchanged unless xdist is known to be present.
-func probeXdist(ctx context.Context, a *app, probe []string, paths remotePaths) bool {
+func probeXdist(ctx context.Context, a *app, probe []string, paths remotePaths, env map[string]string) bool {
 	// Probe output is discarded rather than streamed: the caller's streams
 	// belong exclusively to the requested command (spec §11.6).
 	code, err := a.client.Run(ctx, remote.RemoteCommand{
 		Dir:    paths.WorkDir,
-		Env:    buildEnv(a.cfg, paths, 0, nil),
+		Env:    env,
 		Argv:   probe,
 		Stdout: io.Discard,
 		Stderr: io.Discard,
@@ -323,12 +328,22 @@ func runLocal(ctx context.Context, argv []string, dir string, rec *runRecorder) 
 		Stderr: os.Stderr,
 	})
 	rec.observeExec(time.Since(start))
+	switch {
 	// A local command killed by a signal is a result, not a rexec failure:
 	// there is no transport in between, so the shell's 128+N status is exactly
 	// what the caller would have seen running the command directly. Only the ssh
 	// child gets reclassified (spec §11.7).
-	if err != nil && !exec.IsSignaled(err) {
+	case err == nil, exec.IsSignaled(err):
+		return code, nil
+
+	// A command that never started because its executable is missing is the same
+	// result a shell would report: status 127, not a rexec client failure
+	// (spec §11.7.1, §18.4). Reporting 21 here would make a typo in a --local
+	// command indistinguishable from rexec's own configuration faults.
+	case exec.IsStartFailure(err):
+		return exec.ExitStartFailure, fmt.Errorf("local execution: %w", err)
+
+	default:
 		return remote.ExitClientFailure, fmt.Errorf("local execution: %w", err)
 	}
-	return code, nil
 }

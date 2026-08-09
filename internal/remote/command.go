@@ -79,6 +79,60 @@ func BuildCommand(r RemoteCommand) (string, error) {
 	return b.String(), nil
 }
 
+// redactedValue replaces every environment value in any command rendering that
+// may be printed or logged. Spec §19.5 permits names and forbids values.
+const redactedValue = "<redacted>"
+
+// redactedCommand renders r the way BuildCommand does but with every
+// environment value replaced by a placeholder, so a troubleshooting message can
+// still show the shape of the invocation (directory, assignment names, argv)
+// without disclosing a single secret.
+func redactedCommand(r RemoteCommand) string {
+	safe := r
+	safe.Env = make(map[string]string, len(r.Env))
+	for name := range r.Env {
+		safe.Env[name] = redactedValue
+	}
+	cmd, err := BuildCommand(safe)
+	if err != nil {
+		// Unreachable for a command that already built once, but a redaction
+		// helper must never fall back to the unredacted string.
+		return redactedValue
+	}
+	return cmd
+}
+
+// redactedError carries a message with environment values removed while keeping
+// the original error reachable through Unwrap, so classification with
+// errors.As/Is (exec.IsStartFailure, exec.IsSignaled, ...) is unaffected.
+type redactedError struct {
+	err error
+	msg string
+}
+
+func (e *redactedError) Error() string { return e.msg }
+
+func (e *redactedError) Unwrap() error { return e.err }
+
+// redactEnvValues rewrites err's message so the env-prefixed command string
+// remoteCmd appears only in redacted form.
+//
+// internal/exec embeds the full argv of a failing command in *StartError,
+// *CancelError and *SignalError messages, and the last argv element of an ssh
+// invocation is exactly the string BuildCommand produced. Without this, every
+// failed run with `--env` or `[env]` set would write those values into the
+// diagnostic and into .rexec/last-run.log.
+func redactEnvValues(err error, r RemoteCommand, remoteCmd string) error {
+	if err == nil || len(r.Env) == 0 {
+		return err
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, remoteCmd) {
+		return err
+	}
+	return &redactedError{err: err, msg: strings.ReplaceAll(msg, remoteCmd, redactedCommand(r))}
+}
+
 // sortedNames returns the map keys in a deterministic order so that the
 // generated command string is stable across runs (diagnostics and tests both
 // depend on it).

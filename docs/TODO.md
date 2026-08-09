@@ -12,3 +12,9 @@ Add maintainer requests here with a link to the related issue.
 - Refine the failure taxonomy so pre-command control operations (probes, `EnsureDirs`) stop reporting "completion unknown" before any user command starts.
 - Add a test that the pytest-form tables in `internal/parallel` and `cmd/rexec/policy.go` recognize the same invocations.
 - Consider strict unknown-key rejection in `config.Load` so a misspelled configuration key fails loudly (spec §27.8 SHOULD).
+
+## Post-review hardening (code review 2026-08-09)
+
+- Redact argv inside `internal/exec` error messages (defense in depth); `internal/remote` already redacts env values at its boundary, covering rexec's current leak paths.
+- Deduplicate the pytest-form recognition/probe tables in `internal/parallel` and `cmd/rexec/policy.go` into one exported decision (design; #13).
+- Read `/etc/os-release` once per provisioning command rather than in both `DetectOS` and `Provider.Detect` (design; #12).

@@ -33,7 +33,10 @@ func TestBuildRemotePaths(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			p := buildRemotePaths("/state", "/cache", "mac", "foo-abc123", tc.relDir)
+			p, err := buildRemotePaths("/state", "/cache", "mac", "foo-abc123", tc.relDir)
+			if err != nil {
+				t.Fatalf("buildRemotePaths(%q): %v", tc.relDir, err)
+			}
 
 			if p.Worktree != "/state/workspaces/mac/foo-abc123/worktree" {
 				t.Errorf("Worktree = %q", p.Worktree)
@@ -46,6 +49,34 @@ func TestBuildRemotePaths(t *testing.T) {
 			}
 			if p.WorkDir != tc.wantWorkDir {
 				t.Errorf("WorkDir = %q, want %q", p.WorkDir, tc.wantWorkDir)
+			}
+		})
+	}
+}
+
+// The remote working directory is handed to the remote shell as a `cd` target,
+// so a relative directory that leaves the repository root must be refused rather
+// than normalized into a path outside the mirror.
+func TestBuildRemotePathsRejectsEscapingRelDir(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		relDir string
+	}{
+		{name: "parent", relDir: ".."},
+		{name: "escape below", relDir: "../escape"},
+		{name: "escape after cleaning", relDir: "packages/../../escape"},
+		{name: "absolute", relDir: "/etc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p, err := buildRemotePaths("/state", "/cache", "mac", "foo-abc123", tc.relDir)
+			if err == nil {
+				t.Fatalf("buildRemotePaths(%q) = %+v, want an error", tc.relDir, p)
+			}
+			if p != (remotePaths{}) {
+				t.Errorf("buildRemotePaths(%q) returned %+v alongside its error, want the zero layout", tc.relDir, p)
 			}
 		})
 	}
@@ -163,7 +194,21 @@ func TestXdistProbeArgv(t *testing.T) {
 		want  []string
 		found bool
 	}{
-		{name: "bare pytest", argv: []string{"pytest", "tests"}, want: []string{"python3", "-c", "import xdist"}, found: true},
+		// A bare pytest has no nameable interpreter, so the probe asks that exact
+		// executable whether it offers xdist's option instead of guessing at a
+		// Python that may not be the one pytest runs under.
+		{
+			name:  "bare pytest",
+			argv:  []string{"pytest", "tests"},
+			want:  []string{"sh", "-c", "pytest -p no:cacheprovider --help 2>/dev/null | grep -q -- --numprocesses"},
+			found: true,
+		},
+		{
+			name:  "pytest by path",
+			argv:  []string{"/srv/venv/bin/py.test", "tests"},
+			want:  []string{"sh", "-c", "/srv/venv/bin/py.test -p no:cacheprovider --help 2>/dev/null | grep -q -- --numprocesses"},
+			found: true,
+		},
 		{name: "python -m pytest", argv: []string{"python", "-m", "pytest"}, want: []string{"python", "-c", "import xdist"}, found: true},
 		{name: "python3 -m pytest", argv: []string{"/usr/bin/python3", "-m", "pytest"}, want: []string{"/usr/bin/python3", "-c", "import xdist"}, found: true},
 		{name: "uv run pytest", argv: []string{"uv", "run", "pytest"}, want: []string{"uv", "run", "python", "-c", "import xdist"}, found: true},
@@ -198,7 +243,10 @@ func TestBuildEnv(t *testing.T) {
 		"REXEC_STATE":            "{remote_state}",
 		"OVERRIDDEN":             "from-config",
 	}
-	paths := buildRemotePaths("/state", "/cache", "mac", "foo-abc", "pkg")
+	paths, err := buildRemotePaths("/state", "/cache", "mac", "foo-abc", "pkg")
+	if err != nil {
+		t.Fatalf("buildRemotePaths: %v", err)
+	}
 
 	env := buildEnv(cfg, paths, 24, []string{"OVERRIDDEN=from-flag", "EXTRA=1"})
 
@@ -223,7 +271,12 @@ func TestBuildEnv(t *testing.T) {
 func TestBuildEnvOmitsJobsWhenUnknown(t *testing.T) {
 	t.Parallel()
 
-	env := buildEnv(config.Defaults(), buildRemotePaths("/state", "/cache", "mac", "foo-abc", "."), 0, nil)
+	paths, err := buildRemotePaths("/state", "/cache", "mac", "foo-abc", ".")
+	if err != nil {
+		t.Fatalf("buildRemotePaths: %v", err)
+	}
+
+	env := buildEnv(config.Defaults(), paths, 0, nil)
 	if _, ok := env["REXEC_JOBS"]; ok {
 		t.Error("REXEC_JOBS must not be exported when no job count could be established")
 	}

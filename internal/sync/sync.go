@@ -133,10 +133,22 @@ type RsyncError struct {
 
 	// Code is rsync's exit status.
 	Code int
+
+	// Persistent marks an exit 23 that the convergence loop concluded was a
+	// standing defect rather than source-tree churn (see isPersistentPartial).
+	// It only changes the diagnostic: the classification is already "rsync
+	// failed", which is what the caller acts on.
+	Persistent bool
 }
 
 func (e *RsyncError) Error() string {
-	return fmt.Sprintf("rsync exited %d: %s", e.Code, strings.Join(e.Argv, " "))
+	msg := fmt.Sprintf("rsync exited %d: %s", e.Code, strings.Join(e.Argv, " "))
+	if e.Persistent {
+		msg += " (files could not be transferred and the condition did not clear;" +
+			" this looks like a local filesystem or permission problem, such as an unreadable file," +
+			" rather than source-tree churn)"
+	}
+	return msg
 }
 
 // ExitCode returns rsync's exit status for err, and whether err was an
@@ -149,20 +161,36 @@ func ExitCode(err error) (int, bool) {
 	return 0, false
 }
 
-// Transient rsync exit statuses. 23 ("partial transfer due to error") and 24
-// ("partial transfer due to vanished source files") are what rsync reports when
-// files are created, rewritten, or removed underneath it — exactly the churn
-// the convergence loop exists to absorb. Treating them as fatal would turn a
-// developer saving a file mid-sync into a hard failure, so they count as
-// "the tree changed, run another pass" instead. Any other non-zero status is a
-// real transport or configuration defect (spec §18.2).
+// Partial-transfer rsync exit statuses. 24 ("partial transfer due to vanished
+// source files") is unambiguous churn: the only way to produce it is for a file
+// to disappear between rsync's file list and the transfer, which is exactly
+// what the convergence loop exists to absorb.
+//
+// 23 ("partial transfer due to error") is not. rsync reports it both for a file
+// that changed as it was read — churn — and for any file it could not transfer
+// at all, such as one it lacks permission to read. Treating 23 as churn
+// unconditionally made a standing local defect burn the whole pass budget and
+// then surface as ErrUnstableTree, sending the developer hunting an editor race
+// that does not exist; spec §18.2 requires local filesystem and permission
+// defects to fail as defects. See isPersistentPartial for how the two are told
+// apart.
+//
+// Any other non-zero status is a real transport or configuration defect.
 const (
 	exitPartialTransfer = 23
 	exitVanishedSource  = 24
 )
 
-func isChurnExit(code int) bool {
-	return code == exitPartialTransfer || code == exitVanishedSource
+// isPersistentPartial reports whether an exit-23 pass is a standing defect
+// rather than churn.
+//
+// The discriminator is the itemize report of that same pass: churn means rsync
+// saw the file move, so it itemizes something. A pass that itemizes nothing yet
+// still exits 23 observed a quiescent tree and failed anyway — nothing changed,
+// so nothing can be retried into success. The initial pass is exempt because it
+// is not itemized (itemize is false there) and its report says nothing.
+func isPersistentPartial(itemize bool, code, itemized int) bool {
+	return itemize && code == exitPartialTransfer && itemized == 0
 }
 
 // Converge pushes the local tree to the remote worktree and repeats until a
@@ -187,9 +215,11 @@ func isChurnExit(code int) bool {
 //
 // It returns the total number of rsync invocations performed. The returned
 // error is [ErrUnstableTree] when the budget was exhausted while the tree kept
-// changing, an *RsyncError for a genuine rsync failure, or an error from
-// internal/exec when rsync could not be started or was cancelled — three cases
-// callers must keep apart (spec §18.2 vs §18.3).
+// changing, an *RsyncError for a genuine rsync failure — including a
+// partial-transfer status that never cleared, reported with Persistent set so
+// the diagnostic does not blame a nonexistent editor race — or an error from
+// internal/exec when rsync could not be started or was cancelled: cases callers
+// must keep apart (spec §18.2 vs §18.3).
 func (s *Syncer) Converge(ctx context.Context) (int, error) {
 	passes := 0
 
@@ -206,41 +236,77 @@ func (s *Syncer) Converge(ctx context.Context) (int, error) {
 		budget = DefaultMaxPasses
 	}
 
+	// partials counts convergence passes that ended in exit 23 while still
+	// itemizing changes. Each one on its own is indistinguishable from a file
+	// being rewritten mid-read, but a run where *every* permitted pass ends
+	// that way has an error that outlives the churn, and reporting it as tree
+	// instability would hide the defect (spec §18.2).
+	partials := 0
+	var last passResult
 	for range budget {
-		changed, err := s.push(ctx, true)
+		last, err = s.push(ctx, true)
 		passes++
 		if err != nil {
 			return passes, err
 		}
-		if !changed {
+		if !last.changed {
 			return passes, nil
 		}
+		if last.code == exitPartialTransfer {
+			partials++
+		}
+	}
+	if partials == budget {
+		return passes, &RsyncError{Argv: last.argv, Code: last.code, Persistent: true}
 	}
 	return passes, ErrUnstableTree
+}
+
+// passResult reports what one rsync pass observed. code and argv are carried
+// out of push so Converge can describe the pass it gave up on.
+type passResult struct {
+	// changed is true when the pass saw the source move under it.
+	changed bool
+
+	// code is rsync's exit status for the pass.
+	code int
+
+	// argv is the invocation that produced it.
+	argv []string
 }
 
 // push performs a single rsync pass and reports whether it observed changes.
 //
 // "Changed" means either rsync itemized at least one entry or it exited with a
-// churn status; both indicate the source moved under the transfer. The
-// unitemized initial pass always reports true, since its report is empty by
-// construction and must never be mistaken for stability.
-func (s *Syncer) push(ctx context.Context, itemize bool) (bool, error) {
+// partial-transfer status that is consistent with churn; both indicate the
+// source moved under the transfer. The unitemized initial pass always reports
+// true, since its report is empty by construction and must never be mistaken
+// for stability.
+func (s *Syncer) push(ctx context.Context, itemize bool) (passResult, error) {
 	argv := BuildArgs(s.rsyncPath(), s.source(), s.destination(), s.Excludes, itemize)
 	out, code, err := s.run(ctx, exec.Cmd{Argv: argv, Stderr: s.Stderr})
 	if err != nil {
-		return false, fmt.Errorf("sync: rsync push: %w", err)
+		return passResult{}, fmt.Errorf("sync: rsync push: %w", err)
 	}
-	if isChurnExit(code) {
-		return true, nil
+
+	res := passResult{code: code, argv: argv}
+	itemized := 0
+	if itemize {
+		itemized = CountItemizedChanges(out)
 	}
-	if code != 0 {
-		return false, &RsyncError{Argv: argv, Code: code}
+	switch {
+	case isPersistentPartial(itemize, code, itemized):
+		return res, &RsyncError{Argv: argv, Code: code, Persistent: true}
+	case code == exitPartialTransfer, code == exitVanishedSource:
+		res.changed = true
+	case code != 0:
+		return res, &RsyncError{Argv: argv, Code: code}
+	case !itemize:
+		res.changed = true
+	default:
+		res.changed = itemized > 0
 	}
-	if !itemize {
-		return true, nil
-	}
-	return CountItemizedChanges(out) > 0, nil
+	return res, nil
 }
 
 // CountItemizedChanges counts the entries in an rsync --itemize-changes report.
