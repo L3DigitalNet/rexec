@@ -3,6 +3,7 @@
 package exec
 
 import (
+	"os"
 	osexec "os/exec"
 	"syscall"
 )
@@ -41,8 +42,18 @@ func terminate(cmd *osexec.Cmd) error {
 // shell's 128+N convention rather than the -1 that ProcessState.ExitCode gives
 // for signalled processes.
 func exitCode(err *osexec.ExitError) int {
-	if status, ok := err.Sys().(syscall.WaitStatus); ok && status.Signaled() {
-		return 128 + int(status.Signal())
+	if sig, ok := signalOf(err); ok {
+		if s, ok := sig.(syscall.Signal); ok {
+			return 128 + int(s)
+		}
 	}
 	return err.ExitCode()
+}
+
+// signalOf reports the signal that killed the child, if one did.
+func signalOf(err *osexec.ExitError) (os.Signal, bool) {
+	if status, ok := err.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		return status.Signal(), true
+	}
+	return nil, false
 }

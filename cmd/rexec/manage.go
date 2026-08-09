@@ -316,9 +316,28 @@ func doctorProvisioning(ctx context.Context, a *app, c *checklist) {
 		c.fail("provisioning requirements: %v", err)
 		return
 	}
-	c.ok("declared requirements: %d package(s), %d tool(s)", len(req.Packages), len(req.Tools))
 
-	plan, err := provision.NewFedora(provision.NewSSHRunner(a.sshBase())).Plan(ctx, req, provision.PlanOptions{})
+	provider, info, err := selectProvider(ctx, a)
+	if err != nil {
+		c.fail("provisioning provider: %v", err)
+		return
+	}
+	family, err := provision.FamilyFor(info)
+	if err != nil {
+		c.fail("provisioning provider: %v", err)
+		return
+	}
+
+	// The count is the family-appropriate list, not the cross-family union:
+	// Requirements.Packages exists for reporting across families, and quoting it
+	// here would tell a Debian host it needs the Fedora package names too.
+	packages, skipped := req.PackagesFor(family)
+	c.ok("declared requirements: %d package(s), %d tool(s) for %s", len(packages), len(req.Tools), family)
+	if len(skipped) > 0 {
+		c.ok("not applicable on this host family: %s", strings.Join(skipped, ", "))
+	}
+
+	plan, err := provider.Plan(ctx, req, provision.PlanOptions{})
 	if err != nil {
 		c.fail("provisioning plan: %v", err)
 		return
@@ -339,6 +358,27 @@ func doctorProvisioning(ctx context.Context, a *app, c *checklist) {
 	} else {
 		c.ok("`rexec setup` would make no changes")
 	}
+}
+
+// selectProvider detects the remote distribution and returns the provider that
+// owns it, together with the detected OS for reporting.
+//
+// Detection is a separate step from provisioning because rexec supports more
+// than one host family: choosing a package manager before knowing the OS would
+// mean aiming privileged commands at a host whose semantics rexec has not
+// confirmed. An unsupported distribution is refused by name rather than guessed
+// at (internal/provision.ProviderFor).
+func selectProvider(ctx context.Context, a *app) (provision.Provider, provision.OSInfo, error) {
+	runner := provision.NewSSHRunner(a.sshBase())
+	info, err := provision.DetectOS(ctx, runner)
+	if err != nil {
+		return nil, provision.OSInfo{}, err
+	}
+	provider, err := provision.ProviderFor(info, runner)
+	if err != nil {
+		return nil, info, fmt.Errorf("%w (detected ID=%q on %s)", err, info.ID, a.cfg.Host)
+	}
+	return provider, info, nil
 }
 
 // remoteFreeSpace reports the space available on the filesystem holding dir.
@@ -388,10 +428,12 @@ func cmdSetup(ctx context.Context, inv invocation) (int, error) {
 		return remote.ExitClientFailure, err
 	}
 
-	runner := provision.NewSSHRunner(a.sshBase())
-	fedora := provision.NewFedora(runner)
+	provider, _, err := selectProvider(ctx, a)
+	if err != nil {
+		return classify(err), err
+	}
 
-	plan, err := fedora.Plan(ctx, req, provision.PlanOptions{Upgrade: inv.opts.setupUpgrade})
+	plan, err := provider.Plan(ctx, req, provision.PlanOptions{Upgrade: inv.opts.setupUpgrade})
 	if err != nil {
 		return classify(err), err
 	}
@@ -406,7 +448,7 @@ func cmdSetup(ctx context.Context, inv invocation) (int, error) {
 		return 0, nil
 	}
 
-	applyErr := fedora.Apply(ctx, plan, provision.ApplyOptions{
+	applyErr := provider.Apply(ctx, plan, provision.ApplyOptions{
 		Interactive: true,
 		Stdout:      os.Stdout,
 		Stderr:      os.Stderr,
@@ -420,13 +462,13 @@ func cmdSetup(ctx context.Context, inv invocation) (int, error) {
 			"rexec: package convergence succeeded, but these declared tools are still absent on %s: %s\n",
 			a.cfg.Host, strings.Join(unsatisfied.Tools, ", "))
 		fmt.Fprintln(os.Stderr,
-			"rexec: install them manually, or declare a package that provides them under [provision.fedora].")
+			"rexec: install them manually, or declare a package that provides them under [provision.<family>].")
 		return exitSetupUnsatisfied, nil
 	case applyErr != nil:
 		return classify(applyErr), applyErr
 	}
 
-	results, err := fedora.Verify(ctx, req)
+	results, err := provider.Verify(ctx, req)
 	if err != nil {
 		return classify(err), err
 	}
@@ -448,7 +490,11 @@ func cmdSetup(ctx context.Context, inv invocation) (int, error) {
 
 // printPlan renders what setup would do, before it does it.
 func printPlan(w io.Writer, host string, plan provision.Plan) {
-	_, _ = fmt.Fprintf(w, "host %s: %s\n", host, plan.OS)
+	_, _ = fmt.Fprintf(w, "host %s: %s (%s family)\n", host, plan.OS, plan.Family)
+	// Declared packages belonging to another family are reported rather than
+	// dropped: a user who declared them deserves to see that this host does not
+	// need them, not to wonder why they never appear.
+	printPlanList(w, "not applicable on this host family", plan.SkippedPackages)
 	printPlanList(w, "install packages", plan.MissingPackages)
 	printPlanList(w, "upgrade packages", plan.UpgradePackages)
 	printPlanList(w, "already installed", plan.SatisfiedPackages)

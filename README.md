@@ -51,6 +51,7 @@ rexec -- uv run pytest
 - **Full remote CPU use**: `rexec` detects the remote CPU count and rewrites recognized test/build invocations to use it, unless `--no-auto-parallel` is given.
 - **Artifact pull**: `--pull PATH` copies files or directories back from the remote workspace after the command completes.
 - **`.rexecignore`**: an optional per-repository file listing extra `rsync` exclude patterns for files that should stay local.
+- **Repository-local execution log**: `<repo>/.rexec/history.jsonl` records one JSON line per invocation (mode, exit code, durations, remote CPU count) and `last-run.log` keeps the last run's debug diagnostics. The directory ignores itself and is never synchronized.
 - **`rexec doctor` / `rexec setup`**: an environment checklist and a converge step for the remote host's declared package/tool baseline, useful for unattended agent or VS Code execution.
 
 `rexec --help` prints the complete manual, and `rexec help <topic>` covers `config`, `ignore`, `parallel`, `caches`, and `exit-codes`; the binary carries its own documentation.

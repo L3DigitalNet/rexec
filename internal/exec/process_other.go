@@ -3,6 +3,7 @@
 package exec
 
 import (
+	"os"
 	osexec "os/exec"
 )
 
@@ -21,3 +22,7 @@ func terminate(cmd *osexec.Cmd) error {
 
 // exitCode reports the child's exit status.
 func exitCode(err *osexec.ExitError) int { return err.ExitCode() }
+
+// signalOf always reports "not signalled": without POSIX wait statuses there is
+// no portable way to tell a signal death from an ordinary exit.
+func signalOf(_ *osexec.ExitError) (os.Signal, bool) { return nil, false }

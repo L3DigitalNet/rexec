@@ -169,6 +169,14 @@ func (c *Client) Run(ctx context.Context, r RemoteCommand) (int, error) {
 	switch {
 	case exec.IsStartFailure(err):
 		return ExitClientFailure, &Error{Kind: ClientFailure, Op: "run", Host: c.Host, Err: err}
+	case exec.IsSignaled(err):
+		// The local ssh process was killed. Its 128+N status describes the local
+		// client's death, not the remote program's: a remote signal death would
+		// have arrived as an ordinary ssh exit code, already mapped by the remote
+		// shell. Returning that status would be indistinguishable from a remote
+		// result while the remote process is very likely still running
+		// (spec §18.6, AC-13).
+		return ExitTransportAfterStart, &Error{Kind: TransportAfterStart, Op: "run", Host: c.Host, Err: err}
 	case err != nil:
 		// Cancellation and undeterminable wait status both leave the remote
 		// side unknown: ssh was already connected, so the remote command may be

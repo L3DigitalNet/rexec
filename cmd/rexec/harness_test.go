@@ -32,8 +32,8 @@ const fakeHost = "rexec-fake-host.invalid"
 // `df`) realistic answers and lets a requested command actually run.
 //
 // Commands that would mutate a real host or read host-specific state — sudo,
-// dnf, rpm, /etc/os-release — are answered from canned data instead of being
-// executed, both for hermeticity and because running the local machine's dnf
+// dnf, apt-get, rpm, dpkg-query, /etc/os-release — are answered from canned data
+// instead of being executed, both for hermeticity and because running the local machine's dnf
 // from a test would be unacceptable. Each REXEC_TEST_* variable switches one
 // canned answer so a test can drive a specific failure path.
 //
@@ -60,6 +60,16 @@ ${REXEC_TEST_SSH_FAIL_MATCH:-@never@})
 	;;
 esac
 
+# REXEC_TEST_SSH_KILL_MATCH kills this client process for one kind of command,
+# reproducing an ssh client killed locally while the remote command is still
+# running. Unlike an exit status, the death is not something the remote side
+# reported, so rexec must not pass 128+N off as the command's own answer.
+case "$cmd" in
+${REXEC_TEST_SSH_KILL_MATCH:-@never@})
+	kill -KILL $$
+	;;
+esac
+
 case "$cmd" in
 *sudo*|*dnf*)
 	printf 'fake dnf: %s\n' "$cmd"
@@ -68,6 +78,14 @@ case "$cmd" in
 "rpm "*)
 	printf '%s' "${REXEC_TEST_RPM_OUT:-}"
 	exit 0
+	;;
+"dpkg-query "*)
+	printf '%s' "${REXEC_TEST_DPKG_OUT:-}"
+	exit 0
+	;;
+*apt-get*)
+	printf 'fake apt-get: %s\n' "$cmd"
+	exit "${REXEC_TEST_APT_EXIT:-0}"
 	;;
 *PRETTY_NAME*)
 	printf '%s' "${REXEC_TEST_OS_PRETTY:-Fedora Linux 42 (Test)}"
@@ -113,6 +131,11 @@ set -u
 printf '%s\n' "$*" >> "$REXEC_TEST_RSYNC_LOG"
 case "$*" in
 *--delete*)
+	# REXEC_TEST_RSYNC_KILL reproduces a transfer killed locally mid-flight,
+	# which reaches rexec as a signal death rather than an rsync exit status.
+	if [ -n "${REXEC_TEST_RSYNC_KILL:-}" ]; then
+		kill -KILL $$
+	fi
 	case "$*" in
 	*--itemize-changes*)
 		if [ -n "${REXEC_TEST_RSYNC_CHURN:-}" ]; then

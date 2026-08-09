@@ -1,16 +1,18 @@
 # Worker Remote Execution Specification
 
-**Date:** 2026-08-09 **Status:** Implementation specification **Target remote executor:** `worker` **Remote OS:** Fedora 44 KDE Plasma **Transport:** SSH + rsync **Primary use case:** Offload CPU-/I/O-heavy repository commands from a developer workstation while keeping the authoritative repository, editor, Git state, and coding agents local.
+**Date:** 2026-08-09 **Status:** Implementation specification (maintained; v1 implemented) **Target remote executor:** any POSIX/Linux host reachable through an SSH alias; `worker` is the default configured value and the reference deployment **Reference remote OS:** Fedora 44 KDE Plasma; the Debian/Ubuntu family is equally supported **Transport:** SSH + rsync **Primary use case:** Offload CPU-/I/O-heavy repository commands from a developer workstation while keeping the authoritative repository, editor, Git state, and coding agents local.
 
 ---
 
 ## 1. Executive Summary
 
-Implement a lightweight command-line tool, `rexec`, that executes repository-scoped development commands on the Fedora workstation reachable as:
+Implement a lightweight command-line tool, `rexec`, that executes repository-scoped development commands on a remote worker workstation reachable as:
 
 ```bash
 ssh worker
 ```
+
+The remote worker is any POSIX/Linux machine reachable through an SSH alias. `worker` is the built-in default value of `host` and the reference deployment used as the running example throughout this document; it is not an architectural assumption. Substituting another alias SHALL require no change beyond configuration.
 
 The local repository remains authoritative. Before each remote command, `rexec` checks whether `worker` is available. If it is, `rexec` synchronizes the current local working tree—including committed, modified, and untracked files—to a persistent mirror on `worker` and executes there using persistent remote caches. If `worker` is unavailable before remote execution begins, `rexec` transparently executes the same command locally from the caller's current working directory. Standard output, standard error, and the process exit status are returned directly to the invoking terminal in either mode.
 
@@ -285,23 +287,29 @@ Required:
 
 `rexec` SHALL be implemented in Go and distributed as a native executable.
 
-Recommended local installation during development:
+The canonical installation is a clone, a build, and a symlink onto `PATH`:
 
 ```bash
-go install ./cmd/rexec
+git clone git@github.com:L3DigitalNet/remote-execution.git
+cd remote-execution
+make build
+mkdir -p ~/.local/bin
+ln -sf "$PWD/bin/rexec" ~/.local/bin/rexec
 ```
 
-or, from a released module:
+`make build` SHALL write a stable-path binary at `bin/rexec` and stamp it with the version derived from `git describe`, so the symlink continues to resolve to the freshly built binary after `git pull && make build`.
 
-```bash
-go install <module-path>/cmd/rexec@latest
-```
+Releases SHALL be cut as Git tags. A tag push SHALL run the self-hosted release workflow, which executes the full Go gate, builds version-stamped static binaries for `linux-amd64` and `darwin-arm64`, publishes them with a `SHA256SUMS` file, and creates the corresponding GitHub release. A machine with neither a clone nor a Go toolchain SHALL be able to install by downloading a released binary, verifying its checksum, and installing it under the plain name `rexec`.
 
-Release builds SHOULD provide standalone binaries for the developer workstation platforms actually in use.
+`rexec --version` SHALL report the stamped version.
+
+`go install ./cmd/rexec` remains a valid from-source convenience path, but it is not the canonical distribution mechanism and does not stamp a version.
 
 The implementation SHOULD target the current stable Go toolchain selected by the repository and SHOULD minimize third-party dependencies where the standard library is sufficient.
 
-### 6.2 Worker
+### 6.2 The remote worker
+
+The reference worker is `worker`. Any host of a supported family (Fedora, or Debian/Ubuntu) satisfies these requirements identically.
 
 Bootstrap requirements:
 
@@ -358,7 +366,43 @@ rexec setup
 7. verify each installed tool through version/probe commands;
 8. report the resulting environment.
 
-For Fedora 44, the system package provisioner SHALL use `dnf`.
+#### 6.3.1 Supported host families
+
+The system package provisioner SHALL support two host families, selected from `/etc/os-release` on the remote host:
+
+| Detected OS | Family | Package manager |
+| --- | --- | --- |
+| `ID=fedora` | `fedora` | dnf5 (`dnf`) with `rpm` |
+| `ID=debian`, or `ID_LIKE` containing `debian` | `debian` | `apt-get` with `dpkg-query` |
+
+Provider dispatch SHALL refuse an OS outside these families rather than guessing a package manager, and a provider SHALL refuse a host whose detected family is not its own. Detection is read-only and SHALL precede any mutation.
+
+**Fedora family.** Convergence SHALL use exactly two privileged command shapes:
+
+```bash
+sudo dnf install -y <packages...>
+sudo dnf upgrade -y <packages...>
+```
+
+These invocations SHALL NOT include a `--` end-of-options operand separator. dnf5, which ships on the supported Fedora releases, rejects `--` with `Unknown argument "--" for command "install"` and exits 2, so the separator would break setup on every supported host. Operand safety SHALL instead come from package-name validation: every declared name is validated against the permitted character set — which excludes a leading `-` and every shell/glob metacharacter — before it can reach a command line. The unprivileged presence check uses `rpm -q --qf '%{NAME}\n' -- <packages...>`, where `--` is retained because `rpm` accepts it.
+
+**Debian family.** Convergence SHALL use exactly three privileged command shapes:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y <packages...>
+sudo apt-get install -y --only-upgrade <packages...>
+```
+
+`apt-get update` SHALL run first, and only when there is package work to do, so a converged host is not touched at all. Upgrades SHALL use `install --only-upgrade` so that only already-installed, explicitly declared packages move, and no new package is pulled in. A noninteractive apply SHALL carry `DEBIAN_FRONTEND=noninteractive` through `sudo` with `env(1)`, because sudoers resets the environment and a locally exported variable would never reach `apt-get`. The unprivileged presence check uses `dpkg-query -W -f='${Package} ${db:Status-Status}\n' <packages...>`; the status word is required because dpkg retains records for removed-but-not-purged packages. As on Fedora, operand safety comes from name validation rather than a separator.
+
+Both families share one flow: detect, plan (read-only, noninteractive), apply, verify. Package presence is checked in a single batched query; a non-zero status from that query is an expected observation of absent packages, not a failure, so the parsed output is authoritative.
+
+#### 6.3.2 Per-family package declarations
+
+Configuration SHALL declare packages per family in `[provision.fedora]` and `[provision.debian]` (Section 14). A single configuration MAY populate both, because one configuration is commonly shared across machines.
+
+A host SHALL consume only its own family's list. Packages declared for the other family SHALL be reported as not applicable to the detected family rather than silently dropped, both in the plan and in post-convergence verification. An upgrade plan SHALL cover only the declared baseline for the detected family; it SHALL never carry a package the configuration did not name.
 
 The setup operation MAY invoke `sudo` interactively. Normal `rexec -- <command>` execution SHALL remain noninteractive with respect to privilege escalation.
 
@@ -540,7 +584,10 @@ The following SHALL never be synchronized from local to remote:
 
 ```text
 .git/
+.rexec/
 ```
+
+`.rexec/` is `rexec`'s own local execution log directory (Section 19). It is local observability state about the run, is meaningless on the remote host, and would otherwise be mutated by the very invocation transferring it.
 
 The implementation SHALL also define conservative default exclusions for local machine state and common heavyweight/generated content.
 
@@ -817,6 +864,27 @@ This requirement is essential for:
 - coding agents;
 - shell scripts;
 - chained validation commands.
+
+#### 11.7.1 Reserved client exit codes
+
+Client-side conditions SHALL use a small documented set of reserved statuses that cannot masquerade as a remote program's own result. The reserved set is:
+
+| Code | Meaning                                                                      |
+| ---- | ---------------------------------------------------------------------------- |
+| `2`  | usage: the command line could not be interpreted                             |
+| `3`  | `rexec setup --check` found drift; the host was not changed                  |
+| `20` | the remote host was unavailable before the command started (`--remote-only`) |
+| `21` | local client, configuration, or workspace-lock failure                       |
+| `22` | synchronization failure; the command was not started                         |
+| `23` | transport failure after the command may have started; completion unknown     |
+| `24` | the command succeeded but `--pull` artifact retrieval failed                 |
+| `25` | setup: packages converged but declared tools remain unresolved               |
+
+`2` is the conventional usage status and sits deliberately outside the reserved block so that a caller can distinguish "rexec was invoked wrongly" from "the run failed". The `20`–`25` block sits outside the ranges programs (`0`–`2`), shells (`126`, `127`), and signal deaths (`128+N`) normally use.
+
+Every other status rexec returns is the executed program's own, unchanged — including `127` for a missing remote tool (Section 18.4) and `128+N` for a locally executed fallback command killed by a signal.
+
+The exit-code table presented by `rexec help exit-codes` SHALL be generated from the same constants the implementation classifies with, so documentation cannot drift from behavior.
 
 ### 11.8 Standard input and terminal behavior
 
@@ -1146,11 +1214,18 @@ enabled = true
 
 [provision.fedora]
 packages = [
-  # User-selected shared development packages.
+  # User-selected shared development packages (dnf names).
+]
+
+[provision.debian]
+packages = [
+  # The same baseline expressed as apt package names.
 ]
 ```
 
-The SSH host SHALL be exactly the configured SSH alias:
+Both provisioning tables MAY be populated at once. The host consumes only the list matching its detected family and reports the other as not applicable (Section 6.3.2).
+
+The SSH host SHALL be exactly the configured SSH alias, for example:
 
 ```text
 worker
@@ -1185,7 +1260,12 @@ exclude = [
 
 [provision.fedora]
 packages = [
-  # Repository-specific system development packages, if any.
+  # Repository-specific system development packages, if any (dnf names).
+]
+
+[provision.debian]
+packages = [
+  # The same repository requirements as apt package names.
 ]
 
 [provision.tools]
@@ -1212,15 +1292,30 @@ It configures remote execution behavior and declarative remote prerequisites, no
 
 Provisioning declarations SHOULD prefer typed package/tool requirements over arbitrary root shell snippets. A generic `sudo_command = "..."` escape hatch is specifically out of scope for v1.
 
+### 14.4 Scaffolding and self-documentation
+
+Both configuration files SHALL be scaffoldable from the binary itself:
+
+```bash
+rexec config init          # writes the user configuration
+rexec config init --repo   # writes <repository-root>/.rexec.toml
+```
+
+The scaffolded file SHALL contain every key with its built-in default and a one-line explanation, commented out except for the one value a fresh install must set (`host`). It SHALL refuse to overwrite an existing file unless `--force` is given, because that file may hold a carefully tuned configuration. Parent directories SHALL be created as needed, and the written path SHALL be printed.
+
+`rexec help config` SHALL print exactly the same annotated reference without writing anything. The scaffold and the help topic SHALL share one source so the generated file is trustworthy as documentation, and that source SHALL be validated against the configuration parser so a template can never produce a file `rexec` itself rejects.
+
 ---
 
 ## 15. SSH Behavior
 
-Use the existing SSH alias:
+Use the existing SSH alias, `worker` by default:
 
 ```bash
 ssh worker
 ```
+
+The configured `host` value SHALL be passed to `ssh` verbatim. `rexec` SHALL NOT interpret, resolve, or duplicate the hostname, user, port, key, or proxy settings that `~/.ssh/config` already owns, so any alias naming a reachable POSIX/Linux host works unchanged.
 
 The implementation SHALL assume key-based or otherwise noninteractive authentication is configured.
 
@@ -1304,6 +1399,31 @@ ready
 
 Doctor output SHOULD be concise and machine-readable enough to diagnose failures.
 
+### 16.1 First-class help
+
+Help is a first-class deliverable, not a usage stub. The binary is the product's only documentation once it has been copied onto a `PATH` elsewhere, so a user holding **only the binary** — no repository, no README, no network — SHALL be able to configure and drive every feature of `rexec` from its embedded help alone.
+
+Requirements:
+
+1. `rexec --help`, `rexec -h`, and `rexec help` SHALL print a comprehensive manual to **stdout** and exit **0**, so that `rexec --help | less` works and a script can distinguish help from the usage error at exit `2`.
+2. The manual SHALL cover, at minimum: synopsis, description of the execution model and the fallback guarantee, every subcommand, every option, configuration file locations and precedence, the parallelism model, the exit-code table, prerequisites, and the topic index.
+3. `rexec help <topic>` SHALL print an embedded deep dive. The topics SHALL be at least:
+
+   ```text
+   config      complete annotated reference for both configuration files
+   ignore      .rexecignore syntax, and what exclusion does not remove
+   parallel    REXEC_JOBS, automatic parallelism, and its precedence rules
+   caches      remote workspace layout and the [env] cache placeholders
+   exit-codes  every exit status rexec can produce
+   ```
+
+4. `rexec <subcommand> --help` SHALL print that subcommand's own help, repeating its usage line and flags so each page stands alone.
+5. An unknown topic SHALL be rejected with a usage error listing the valid topics rather than silently printing the overview.
+6. Generated sections — at minimum the exit-code table and the configuration reference — SHALL be produced from the same constants and template strings the program itself uses, so help cannot describe behavior the binary does not have.
+7. Any option added to the CLI SHALL be documented in the manual in the same change; this SHOULD be enforced by a test.
+
+Help output carries no markup and SHOULD stay within 100 columns so that no default terminal wraps it.
+
 ---
 
 ## 17. Additional Management Commands
@@ -1359,7 +1479,30 @@ rexec clean --all
 
 Destructive operations SHALL clearly print what remote path is being removed.
 
-### 17.5 Verbose mode
+### 17.5 Scaffold configuration
+
+```bash
+rexec config init
+rexec config init --repo
+rexec config init --force
+```
+
+Write the annotated starter configuration defined in Section 14.4: the user configuration by default, or `<repository-root>/.rexec.toml` with `--repo`. `--repo` requires the current directory to be inside a Git repository; the user-level file deliberately does not, because writing it is the first thing done with a freshly installed binary.
+
+An existing file SHALL NOT be overwritten without `--force`.
+
+### 17.6 Help
+
+```bash
+rexec --help
+rexec help
+rexec help <topic>
+rexec <subcommand> --help
+```
+
+See Section 16.1.
+
+### 17.7 Verbose mode
 
 ```bash
 rexec -v -- ...
@@ -1430,9 +1573,24 @@ Do not classify a test failure as a transport failure.
 
 Return a distinct transport failure status rather than reporting the command as successful.
 
-The message SHOULD state that remote process completion is unknown.
+The condition SHALL be classified as transport-after-start and SHALL exit `23`. The accompanying stderr diagnostic SHALL state that remote command completion is unknown.
 
-Do not automatically fall back locally because the remote command may already have produced side effects.
+`rexec` SHALL NOT fall back locally, re-run the command, or pull artifacts after this classification: the remote command may already have produced side effects, and a partially written output copied back would look authoritative.
+
+Transport-after-start SHALL be recognized in each of the following cases:
+
+1. the local `ssh` child exits `255`, the OpenSSH client's own transport status;
+2. the local `ssh` child is terminated by a signal, when `rexec` did not cancel it itself;
+3. the `ssh` invocation is cancelled or its wait status cannot be determined after the connection was established.
+
+Case 2 is the substantive rule. A signalled local `ssh` child would otherwise carry the shell's `128+N` convention, but that status describes the death of the local client, not of the remote program: a remote signal death arrives as an ordinary `ssh` exit code already mapped by the remote shell. Returning `128+N` would be indistinguishable from a remote result while the remote process is most likely still running. The reclassification is therefore confined to the `ssh` child.
+
+Two adjacent cases SHALL NOT be reclassified:
+
+- A **local fallback command** killed by a signal keeps the normal `128+N` passthrough. There is no transport in between, so the status is exactly what the caller would have seen running the command directly.
+- A **signalled `rsync`** during synchronization is a synchronization failure and SHALL exit `22`, not `21` and not `23`. The transfer was killed mid-flight; nothing remote was started.
+
+An interruption that arrives during the availability preflight, before any remote command exists, is a cancelled client invocation rather than an unavailable host: it SHALL be reported as such and SHALL NOT announce a local fallback onto an already-cancelled context.
 
 ### 18.7 Artifact-copy failure
 
@@ -1444,36 +1602,101 @@ Do not silently discard requested artifacts.
 
 ## 19. Logging and Observability
 
-V1 does not require a daemon.
+V1 does not require a daemon. Execution logging is nevertheless a required capability, not an optional extra: it is how run cost, remote core availability, and remote-versus-local benefit become measurable rather than anecdotal.
 
-The client SHOULD optionally write lightweight execution metadata under:
+`rexec` SHALL maintain execution logs inside the local repository, under:
 
 ```text
-~/.local/state/rexec/history/
+<repository-root>/.rexec/
 ```
 
-A record MAY include:
+The repository root is the natural scope because a workspace is one repository checkout, and it keeps a project's execution history with the project.
+
+### 19.1 `history.jsonl`
+
+`rexec` SHALL append one JSON record per invocation to:
+
+```text
+<repository-root>/.rexec/history.jsonl
+```
+
+The file is append-only JSON Lines: one self-contained JSON object per line, so a truncated or concurrently appended file remains parseable line by line.
+
+Each record SHALL capture at minimum:
 
 ```text
 timestamp
+rexec_version
 workspace_id
 host
+mode                      # remote | local-fallback | local
+command                   # argv as executed
 relative_working_directory
-command
+sync_passes
 sync_duration
+detected_remote_cpus
+effective_jobs
+parallelism_injected      # whether argv was rewritten
 execution_duration
 exit_code
-transport_status
+failure_classification    # the Section 27.12 kind, or none
 artifact_paths
+artifact_pull_duration
 ```
 
-Do not log:
+The purpose is twofold: performance tracking across runs — elapsed time, available remote cores, and how much parallelism was actually applied — and the evidence base for the automatic local-versus-remote routing anticipated in Section 29.1.
 
-- environment secrets;
-- file contents;
-- SSH credentials.
+### 19.2 `last-run.log`
 
-This history is optional but useful for later deciding whether automatic local/remote routing is worthwhile.
+`rexec` SHALL write debug-level diagnostics for the current invocation to:
+
+```text
+<repository-root>/.rexec/last-run.log
+```
+
+This file SHALL be overwritten on each invocation. It exists so that a failure can be diagnosed from the run that already happened, rather than by reproducing it under `-vv` — which is frequently impossible for an intermittent transport failure or a race in synchronization.
+
+Terminal diagnostic verbosity remains governed by `-v`/`-vv`; `last-run.log` SHALL record debug-level detail regardless of the verbosity selected for the terminal.
+
+### 19.3 Directory hygiene
+
+The `.rexec/` directory SHALL be self-ignoring: `rexec` SHALL create `.rexec/.gitignore` containing:
+
+```text
+*
+```
+
+so the logs never appear in `git status` and cannot be committed by accident, without requiring every consuming repository to edit its own `.gitignore`.
+
+`.rexec/` SHALL also be a mandatory synchronization exclusion alongside `.git/` (Section 9.3).
+
+### 19.4 Best-effort semantics
+
+Logging SHALL be best-effort. A failure to create the directory, append a record, or write the diagnostics file SHALL NOT fail the invocation, alter its exit status, or delay the requested command. Such a failure MAY be reported as a warning at `-v`.
+
+The rationale is that observability must never become a new failure mode for the primitive it observes: a read-only repository checkout, a full disk, or a permissions problem must still be able to run commands.
+
+### 19.5 Content prohibitions
+
+The prohibition in this section is explicit and applies to both files:
+
+- no environment variable values, whether forwarded with `--env` or configured under `[env]`;
+- no file contents;
+- no SSH or other credentials.
+
+Environment variable **names** MAY be recorded; their values SHALL NOT be.
+
+### 19.6 Configuration
+
+A `[logging]` configuration section MAY be provided to disable logging or bound the history file's size, for example:
+
+```toml
+[logging]
+enabled = true
+max_history_bytes = 5_000_000
+```
+
+Size bounding SHOULD use simple size-capped rotation rather than a retention policy engine.
 
 ---
 
@@ -1612,9 +1835,9 @@ Do not introduce `distcc`, Bazel remote execution, or another distributed compil
 
 ## 24. Security Model
 
-Assumptions:
+Assumptions (stated for `worker`, and applying equally to any configured remote worker):
 
-- `worker` is a trusted personal workstation on the user's LAN;
+- the remote worker is a trusted personal workstation on the user's LAN;
 - the machine is single-user for this development purpose;
 - direct installation of development tools and system development packages is acceptable;
 - SSH authentication and host-key validation are already configured;
@@ -1685,6 +1908,8 @@ Poor candidates:
 
 The implementation is complete for v1 when all of the following pass.
 
+Each criterion carries a one-line verification status. "Verified live on worker" means the criterion was exercised against the real host in the end-to-end pass on the stated date; anything else states exactly what has and has not been demonstrated. The statuses are maintained with the implementation and are deliberately conservative: an unverified criterion is recorded as unverified rather than assumed.
+
 ### AC-01 — Dirty working tree
 
 Given:
@@ -1700,15 +1925,21 @@ rexec -- <verification-command>
 
 then the remote command observes both files without any Git commit or push.
 
+**Status:** Verified live on the worker 2026-08-09.
+
 ### AC-02 — Local deletion
 
 Delete a local file that exists in the remote mirror.
 
 After the next sync, the file no longer exists remotely.
 
+**Status:** Verified live on the worker 2026-08-09.
+
 ### AC-03 — `.git` isolation
 
 The remote worktree does not contain a synchronized `.git/` directory.
+
+**Status:** Verified live on the worker 2026-08-09.
 
 ### AC-04 — Working-directory preservation
 
@@ -1716,29 +1947,43 @@ Run `rexec` from a repository subdirectory.
 
 The remote process starts in the corresponding remote subdirectory.
 
+**Status:** Verified live on the worker 2026-08-09.
+
 ### AC-05 — Exit status
 
 A remote command exiting `37` causes `rexec` to exit `37`.
+
+**Status:** Verified live on the worker 2026-08-09.
 
 ### AC-06 — Output streaming
 
 A command producing output over time is visible locally incrementally rather than only after completion.
 
+**Status:** Verified live on the worker 2026-08-09.
+
 ### AC-07 — Persistent Python environment
 
 Two consecutive Python/uv executions reuse the same configured remote uv cache/environment.
+
+**Status:** Verified live on the worker 2026-08-09.
 
 ### AC-08 — Incremental synchronization
 
 After initial population, modifying one small file does not retransmit the complete repository.
 
+**Status:** Verified live on the worker 2026-08-09.
+
 ### AC-09 — Remote delete protection
 
 `rexec clean` may only delete paths beneath the configured rexec remote state/cache roots.
 
+**Status:** Verified live on the worker 2026-08-09.
+
 ### AC-10 — Concurrency
 
 Two simultaneous invocations targeting the same local checkout do not mutate the shared mirror while one command is running.
+
+**Status:** Verified live on the worker 2026-08-09.
 
 ### AC-11 — Graceful offline fallback
 
@@ -1752,6 +1997,8 @@ rexec -- <verification-command>
 
 `rexec` emits a concise fallback diagnostic, executes the command locally from the caller's original working directory, and returns the local command's exit status.
 
+**Status:** Verified live on the worker 2026-08-09.
+
 ### AC-12 — Remote-only behavior
 
 Make `worker` unavailable.
@@ -1764,27 +2011,41 @@ rexec --remote-only -- <verification-command>
 
 `rexec` fails non-zero and does not execute the requested command locally.
 
+**Status:** Verified live on the worker 2026-08-09.
+
 ### AC-13 — No duplicate execution after remote start
 
-Start a remote command and then interrupt SSH connectivity after remote execution may have begun.
+Start a remote command and then interrupt the transport after remote execution may have begun — by dropping connectivity, or by killing the local `ssh` child with a signal that `rexec` did not send itself.
 
-`rexec` reports an indeterminate/transport failure and does not automatically execute the command locally.
+`rexec` exits `23`, prints a stderr diagnostic stating that remote command completion is unknown, does not re-run the command locally, and does not pull artifacts.
+
+A local fallback command killed by a signal still returns `128+N`, and an `rsync` killed by a signal during synchronization still returns `22`.
+
+**Status:** Verified in automated tests after the exit-23 fix; not yet re-verified live on the worker.
 
 ### AC-14 — Artifact retrieval
 
 A command generating a declared artifact can copy that artifact back to the requested local path.
 
+**Status:** Verified live on the worker 2026-08-09.
+
 ### AC-15 — Secret exclusion
 
 A file excluded through `.rexecignore` is absent from the remote worktree.
+
+**Status:** Verified live on the worker 2026-08-09.
 
 ### AC-16 — Sync convergence
 
 If a file changes during the first synchronization pass but then stabilizes, execution starts only after a subsequent no-change pass.
 
+**Status:** Verified live on the worker 2026-08-09.
+
 ### AC-17 — Unstable-tree failure
 
 If the source tree changes continuously beyond the configured convergence limit, the remote command is not started.
+
+**Status:** Verified live on the worker 2026-08-09.
 
 ### AC-18 — Remote command failure does not fallback
 
@@ -1792,9 +2053,13 @@ With `worker` available, execute a remote command that exits non-zero.
 
 `rexec` returns that remote exit status and does not re-run the command locally.
 
+**Status:** Verified live on the worker 2026-08-09.
+
 ### AC-19 — Remote CPU discovery
 
 With `worker` available, `rexec` obtains a positive logical CPU count from the remote host and exports the same value as `REXEC_JOBS`.
+
+**Status:** Verified live on the worker 2026-08-09.
 
 ### AC-20 — Make uses all detected remote CPUs
 
@@ -1806,6 +2071,8 @@ rexec -- make
 
 with no explicit jobs option, the effective remote Make invocation uses `REXEC_JOBS` as its job count.
 
+**Status:** Verified live on the worker 2026-08-09.
+
 ### AC-21 — Explicit concurrency is preserved
 
 Given:
@@ -1816,11 +2083,15 @@ rexec -- make -j4
 
 `rexec` does not replace, supplement, or otherwise override `-j4`.
 
+**Status:** Verified live on the worker 2026-08-09.
+
 ### AC-22 — Pytest xdist is conditional
 
 When xdist is available remotely and no worker count is supplied, a recognized pytest invocation receives `-n <REXEC_JOBS>`.
 
 When xdist is unavailable, the pytest argv is unchanged.
+
+**Status:** Verified live on the worker 2026-08-09.
 
 ### AC-23 — Local fallback is not parallelism-rewritten
 
@@ -1832,9 +2103,15 @@ rexec -- make
 
 falls back to the original local `make` command rather than injecting the remote job count.
 
+**Status:** Verified live on the worker 2026-08-09.
+
 ### AC-24 — Fresh-host setup
 
-Given a reachable Fedora 44 `worker` with only the documented bootstrap requirements, `rexec setup` converges the machine to the configured remote-execution baseline.
+Given a reachable host of a supported family — Fedora (the reference `worker`) or Debian/Ubuntu — with only the documented bootstrap requirements, `rexec setup` detects the family, selects the matching provider, and converges the machine to the configured remote-execution baseline for that family.
+
+Given a host outside both families, `rexec setup` refuses with an unsupported-OS error and changes nothing.
+
+**Status:** Not yet live-verified.
 
 ### AC-25 — Setup is idempotent
 
@@ -1847,7 +2124,9 @@ rexec setup
 
 with no configuration changes between runs.
 
-The second run performs no unnecessary reinstallations and leaves the host in the same declared state.
+The second run issues no privileged command at all — on either family — and leaves the host in the same declared state.
+
+**Status:** Not yet live-verified.
 
 ### AC-26 — Check mode is non-mutating
 
@@ -1857,7 +2136,9 @@ Given missing declared requirements:
 rexec setup --check
 ```
 
-reports the drift and exits according to the documented check-mode contract without installing or changing packages.
+reports the drift, exits `3`, and installs or changes nothing on either family.
+
+**Status:** Not yet live-verified.
 
 ### AC-27 — Ordinary execution never provisions implicitly
 
@@ -1867,15 +2148,74 @@ Given `worker` is online but a declared remote tool is missing:
 rexec -- <command-requiring-tool>
 ```
 
-does not invoke `sudo`, `dnf`, or a tool installer. It fails with a clear provisioning diagnostic.
+does not invoke `sudo`, `dnf`, `apt-get`, or a tool installer. It returns the shell's `127` and adds a clear provisioning diagnostic.
+
+**Status:** Not yet live-verified.
 
 ### AC-28 — Repository provisioning extends baseline
 
-A repository-specific package/tool declaration is included by `rexec setup` for that repository without removing unrelated user-baseline requirements.
+A repository-specific package/tool declaration is included by `rexec setup` for that repository without removing unrelated user-baseline requirements. Merging is per family: `[provision.fedora]` and `[provision.debian]` extend their own baselines independently.
+
+**Status:** Not yet live-verified.
 
 ### AC-29 — Project dependency isolation remains intact
 
 Provisioning a shared Python/uv host baseline does not install a repository's Python dependency graph globally; project dependencies remain in the configured uv project environment.
+
+**Status:** Not yet live-verified.
+
+### AC-30 — Help is self-sufficient
+
+Given only the `rexec` binary — no repository checkout, no README, and no network:
+
+```bash
+rexec --help
+rexec help config
+rexec help ignore
+rexec help parallel
+rexec help caches
+rexec help exit-codes
+rexec setup --help
+```
+
+each prints to stdout and exits `0`, and together they describe every subcommand, every option, both configuration files with every key, the parallelism rules, and every exit status, sufficiently for the user to configure and operate all functionality. An unknown topic exits `2` and lists the valid topics.
+
+**Status:** Covered by automated tests; not yet live-verified.
+
+### AC-31 — Configuration scaffolding
+
+```bash
+rexec config init
+rexec config init --repo
+```
+
+write the annotated user and repository configuration files respectively, creating parent directories as needed and printing the path written. Re-running either against an existing file changes nothing and fails; with `--force` it overwrites. The written content is accepted by `rexec`'s own configuration parser and matches what `rexec help config` prints.
+
+**Status:** Covered by automated tests; not yet live-verified.
+
+### AC-32 — Debian provisioning parity
+
+On a Debian or Ubuntu host, `rexec setup` performs the same convergence as on Fedora using `apt-get`: `apt-get update` followed by `install -y` for missing packages and `install -y --only-upgrade` under `--upgrade`, with `DEBIAN_FRONTEND=noninteractive` on a noninteractive apply.
+
+Packages declared only under `[provision.fedora]` are reported as not applicable to the `debian` family rather than being installed or silently dropped, and the reciprocal holds on Fedora.
+
+**Status:** Not yet live-verified; the reference deployment has no Debian host.
+
+### AC-33 — dnf5 compatibility
+
+The Fedora provider's privileged commands contain no `--` operand separator, so `rexec setup` succeeds on a dnf5 host instead of failing with `Unknown argument "--"` and exit 2. Operand safety is demonstrated instead by package-name validation rejecting a name beginning with `-` or containing a shell or glob metacharacter.
+
+**Status:** Regression found during live setup on the worker 2026-08-09; fixed and covered by automated tests.
+
+### AC-34 — Execution logging
+
+After one remote run and one local-fallback run in a repository, `<repository-root>/.rexec/history.jsonl` contains one record per invocation, each carrying at minimum the execution mode, the durations, and the exit code, and `.rexec/.gitignore` contains `*`.
+
+The remote mirror contains no `.rexec/` directory.
+
+Making `.rexec/` unwritable does not change either command's behavior or exit status.
+
+**Status:** Not yet implemented or verified.
 
 ---
 
@@ -1918,11 +2258,16 @@ rexec [rexec-options] -- <command> [args...]
 Subcommands SHALL include:
 
 ```text
+setup
 doctor
 sync
 path
 clean
+config
+help
 ```
+
+`-h`/`--help` SHALL be intercepted before the standard `flag` package can report them as errors, so that help reaches stdout with status `0` rather than stderr with status `2`. `--help` SHALL be accepted after a subcommand as well as before one.
 
 The parser SHALL reject ambiguous invocations rather than guessing.
 
@@ -1981,20 +2326,30 @@ The Go layer is responsible for:
 
 Provisioning SHALL use a typed provider interface rather than arbitrary root shell scripts.
 
-For v1, implement a Fedora provider that:
+Implement one provider per supported host family — Fedora and Debian (Section 6.3.1) — each of which:
 
-- verifies the remote distribution before mutation;
-- computes the declared package/tool delta;
+- verifies the remote distribution before mutation, and refuses a host of another family;
+- computes the declared package/tool delta for its own family;
 - invokes the remote system package manager through SSH;
 - supports interactive `sudo` for explicit setup;
 - supports non-mutating check mode;
 - verifies installed commands/versions after convergence.
 
-System package installation SHOULD be modeled as structured package names passed as arguments, not interpolated shell fragments.
+The two providers SHALL share the family-agnostic detect/plan/apply/verify flow and differ only in a small package-manager component that supplies the presence-query argv, its parser, and the ordered privileged command sequence. Those component methods SHOULD be pure, so the exact privileged command shapes are data that tests can assert without SSH.
+
+Provider selection SHALL be a separate step from provisioning: detect the OS from `/etc/os-release`, then select the provider. Selection SHALL fail with an explicit unsupported-OS error rather than defaulting to a package manager.
+
+The privileged surface SHALL be an allow-list: compile-time constant verbs and flags, with every appended operand a validated package name. `sudo` SHALL be reached through a single chokepoint that adds `-n` whenever stdin is not interactive, so a host that would prompt for a password fails immediately instead of blocking an unattended run forever.
+
+System package installation SHOULD be modeled as structured package names passed as arguments, not interpolated shell fragments. Where the package manager rejects a `--` operand separator (dnf5), operand safety SHALL come from name validation alone; the separator SHALL NOT be added back.
+
+Applying a plan SHALL be idempotent by construction: a plan computed against a converged host lists no package work, so the command sequence is empty and no privileged command is issued at all. A plan not produced by the planner SHALL be rejected rather than applied, since only planning establishes the host's family.
+
+Tools SHALL be re-probed after package convergence rather than trusted from the plan, because a tool may be provided by a package just installed. Tools that remain absent have no typed install recipe and SHALL be reported as an unresolved-tools condition (exit `25`), never papered over with root shell.
 
 The provisioner SHALL separate:
 
-1. Fedora system package convergence;
+1. system package convergence for the detected family;
 2. shared user-level tool installation;
 3. project dependency synchronization.
 
@@ -2086,7 +2441,9 @@ A normal non-zero exit from the requested remote program is not a transport fail
 
 Where the OpenSSH client makes remote command exit status available, return it unchanged.
 
-Client-side failures SHOULD use a small documented set of reserved non-command exit codes that do not masquerade as successful remote execution.
+Client-side failures SHALL use the reserved exit codes enumerated in Section 11.7.1, which do not masquerade as successful remote execution. Classification SHALL happen in exactly one place, so that no call site invents a status of its own, and callers SHALL decide policy from the classification rather than from message text.
+
+The signal cases require care, and the rules of Section 18.6 apply: a signalled `ssh` child is transport-after-start (`23`); a signalled `rsync` is a synchronization failure (`22`); a signalled local fallback command keeps `128+N`. Only the synchronization and transport call sites may reinterpret a signal error, because the same error from a local command is a legitimate result.
 
 ### 27.13 Signals and cancellation
 
@@ -2096,9 +2453,11 @@ On cancellation:
 
 - stop local rsync/ssh child processes;
 - release the local workspace lock;
-- report that remote completion may be unknown if the SSH connection was interrupted after command start.
+- report that remote completion may be unknown if the SSH connection was interrupted after command start, exiting `23`.
 
 Do not falsely report a remote command as failed or successful when its final state cannot be established.
+
+An interruption arriving before a remote command exists SHALL be distinguished from an unavailable host. The availability preflight classifies every failure as remote-unavailable, so cancellation SHALL be detected by consulting the context separately; otherwise `rexec` would announce a fallback and then start the local command on an already-cancelled context.
 
 ### 27.14 Logging
 
@@ -2124,7 +2483,9 @@ The Go implementation SHALL include unit tests for at least:
 - make/ninja/CMake argv transformation;
 - pytest-xdist conditional transformation;
 - provisioning config merge/precedence;
-- Fedora package argument construction;
+- OS detection and provider dispatch, including refusal of an unsupported OS;
+- Fedora and Debian package argument construction, including the absence of a `--` separator;
+- per-family package selection and not-applicable reporting;
 - setup/check idempotence planning;
 - rejection of unsafe/arbitrary privileged command declarations;
 - `.rexecignore` handling;
@@ -2167,13 +2528,27 @@ A normal development build SHALL be possible with:
 go build ./cmd/rexec
 ```
 
-Release builds SHOULD set version metadata using linker flags or an equivalent simple mechanism.
+The canonical local install builds a stable-path binary:
 
-The binary SHOULD expose:
+```bash
+make build      # bin/rexec, version-stamped from `git describe`
+```
+
+Release builds SHALL set version metadata through linker flags (`-X main.version=...`) and SHALL be statically linked (`CGO_ENABLED=0`) and reproducible-path (`-trimpath`). The release target SHALL produce the `linux-amd64` and `darwin-arm64` binaries plus a `SHA256SUMS` file:
+
+```bash
+make go-release-build VERSION=<tag>
+```
+
+Publication SHALL be driven by a Git tag through the self-hosted release workflow, which runs the full Go gate before building and then creates the GitHub release from the built artifacts.
+
+The binary SHALL expose:
 
 ```bash
 rexec --version
 ```
+
+reporting the stamped version.
 
 No Go runtime installation SHALL be required on machines consuming a released binary.
 
@@ -2186,7 +2561,7 @@ No Go runtime installation SHALL be required on machines consuming a released bi
 Implement:
 
 - Go module and `cmd/rexec`;
-- Fedora provisioning provider;
+- provisioning providers for the supported families (Fedora, Debian);
 - `rexec setup` / `setup --check`;
 - CLI parsing;
 - repository discovery;
@@ -2234,8 +2609,10 @@ Add:
 
 - `--pull`;
 - structured verbose diagnostics with `log/slog`;
-- optional history metadata;
-- `--version`;
+- repository-local execution logging (`.rexec/history.jsonl`, `.rexec/last-run.log`);
+- the embedded manual and `help <topic>` deep dives;
+- `config init`;
+- `--version` stamped from the release build;
 - VS Code task examples.
 
 Do not implement scheduler/distributed-build features during these phases.

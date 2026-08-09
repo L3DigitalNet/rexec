@@ -8,12 +8,14 @@ import (
 	"log/slog"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/L3DigitalNet/remote-execution/internal/config"
 	"github.com/L3DigitalNet/remote-execution/internal/exec"
 	"github.com/L3DigitalNet/remote-execution/internal/lock"
 	"github.com/L3DigitalNet/remote-execution/internal/parallel"
 	"github.com/L3DigitalNet/remote-execution/internal/remote"
+	"github.com/L3DigitalNet/remote-execution/internal/runlog"
 	"github.com/L3DigitalNet/remote-execution/internal/sync"
 )
 
@@ -42,10 +44,25 @@ func cmdRun(ctx context.Context, inv invocation) (int, error) {
 
 	argv := commandArgv(inv)
 
+	rec := newRunRecorder(a, inv, argv)
+	defer rec.close()
+	// Restated after the recorder attaches, so last-run.log opens with the run's
+	// identity even though workspace discovery necessarily preceded it.
+	slog.Debug("run", "host", a.cfg.Host, "workspace_id", a.id, "repo_root", a.ws.Root, "argv", argv)
+
+	code, err := runPipeline(ctx, a, inv, argv, rec)
+	rec.finish(code, err)
+	return code, err
+}
+
+// runPipeline is cmdRun's body, separated so that every exit path passes through
+// the recorder exactly once.
+func runPipeline(ctx context.Context, a *app, inv invocation, argv []string, rec *runRecorder) (int, error) {
 	// --local bypasses ssh, synchronization and locking entirely (spec §11.1.1)
 	// and therefore must not consult the remote host for anything.
 	if inv.opts.local {
-		return runLocal(ctx, argv, a.cwd)
+		rec.setMode(runlog.ModeLocal)
+		return runLocal(ctx, argv, a.cwd, rec)
 	}
 
 	if err := a.client.Preflight(ctx); err != nil {
@@ -57,16 +74,16 @@ func cmdRun(ctx context.Context, inv invocation) (int, error) {
 		if cancelErr := cancellationError(ctx.Err(), a.cfg.Host, "preflight"); cancelErr != nil {
 			return remote.ExitClientFailure, cancelErr
 		}
-		return handleUnavailable(ctx, a, inv, argv, err)
+		return handleUnavailable(ctx, a, inv, argv, err, rec)
 	}
 
-	return runRemote(ctx, a, inv, argv)
+	return runRemote(ctx, a, inv, argv, rec)
 }
 
 // handleUnavailable applies the guarded fallback policy of spec §18.1: fail
 // under --remote-only or when fallback is disabled, otherwise print the
 // diagnostic and run the original command locally.
-func handleUnavailable(ctx context.Context, a *app, inv invocation, argv []string, cause error) (int, error) {
+func handleUnavailable(ctx context.Context, a *app, inv invocation, argv []string, cause error, rec *runRecorder) (int, error) {
 	switch {
 	case inv.opts.remoteOnly:
 		return remote.ExitRemoteUnavailable, fmt.Errorf("%s is unavailable and --remote-only was requested: %w", a.cfg.Host, cause)
@@ -76,11 +93,12 @@ func handleUnavailable(ctx context.Context, a *app, inv invocation, argv []strin
 	slog.Info("remote preflight failed", "host", a.cfg.Host, "error", cause)
 	// The wording is fixed by spec §18.1 and asserted by AC-11.
 	fmt.Fprintf(os.Stderr, "rexec: %s unavailable; running locally\n", a.cfg.Host)
-	return runLocal(ctx, argv, a.cwd)
+	rec.setMode(runlog.ModeLocalFallback)
+	return runLocal(ctx, argv, a.cwd, rec)
 }
 
 // runRemote carries out an invocation once the host has passed preflight.
-func runRemote(ctx context.Context, a *app, inv invocation, argv []string) (int, error) {
+func runRemote(ctx context.Context, a *app, inv invocation, argv []string, rec *runRecorder) (int, error) {
 	lockFile, err := a.lockPath()
 	if err != nil {
 		return remote.ExitClientFailure, err
@@ -116,7 +134,9 @@ func runRemote(ctx context.Context, a *app, inv invocation, argv []string) (int,
 		return remote.ExitClientFailure, err
 	}
 	syncer.Stderr = os.Stderr
+	syncStart := time.Now()
 	passes, err := syncer.Converge(ctx)
+	rec.observeSync(passes, time.Since(syncStart))
 	if err != nil {
 		slog.Info("synchronization failed", "passes", passes, "error", err)
 		if cancelErr := cancellationError(ctx.Err(), a.cfg.Host, "synchronization"); cancelErr != nil {
@@ -129,18 +149,21 @@ func runRemote(ctx context.Context, a *app, inv invocation, argv []string) (int,
 			// safe to call twice, so the deferred release stays in place.
 			releaseLock()
 			fmt.Fprintf(os.Stderr, "rexec: %s unavailable; running locally\n", a.cfg.Host)
-			return runLocal(ctx, argv, a.cwd)
+			rec.setMode(runlog.ModeLocalFallback)
+			return runLocal(ctx, argv, a.cwd, rec)
 		}
-		return classify(err), fmt.Errorf("synchronization failed after %d pass(es): %w", passes, err)
+		return syncExitCode(err), fmt.Errorf("synchronization failed after %d pass(es): %w", passes, err)
 	}
 	slog.Info("synchronized", "passes", passes, "worktree", paths.Worktree)
 
-	jobs := effectiveJobs(ctx, a, inv)
-	final := transform(ctx, a, inv, argv, jobs, paths)
+	detected, jobs := effectiveJobs(ctx, a, inv)
+	final, injected := transform(ctx, a, inv, argv, jobs, paths)
+	rec.observeParallel(detected, jobs, injected)
 
 	env := buildEnv(a.cfg, paths, jobs, inv.opts.env)
 	slog.Info("executing remotely", "host", a.cfg.Host, "dir", paths.WorkDir, "argv", final, "jobs", jobs)
 
+	execStart := time.Now()
 	code, runErr := a.client.Run(ctx, remote.RemoteCommand{
 		Dir:    paths.WorkDir,
 		Env:    env,
@@ -149,6 +172,7 @@ func runRemote(ctx context.Context, a *app, inv invocation, argv []string) (int,
 		Stdout: os.Stdout,
 		Stderr: os.Stderr,
 	})
+	rec.observeExec(time.Since(execStart))
 	if runErr != nil {
 		// Completion is unknown after a transport failure, so artifacts are not
 		// pulled: a partially written output copied back would look authoritative
@@ -159,7 +183,7 @@ func runRemote(ctx context.Context, a *app, inv invocation, argv []string) (int,
 		reportMissingTool(a.cfg, final)
 	}
 
-	return pullArtifacts(ctx, syncer, a, inv, code)
+	return pullArtifacts(ctx, syncer, a, inv, code, rec)
 }
 
 // exitCommandNotFound is the POSIX shell status for an executable that could
@@ -184,7 +208,9 @@ func reportMissingTool(cfg config.Config, argv []string) {
 // effectiveJobs resolves the remote job count. A failed CPU probe is not fatal:
 // the run continues with automatic parallelism disabled and the reason logged
 // (spec §11.9.1).
-func effectiveJobs(ctx context.Context, a *app, inv invocation) int {
+// It reports the detected count alongside the effective one, because the history
+// record distinguishes "the host has 24 CPUs" from "--jobs said 4".
+func effectiveJobs(ctx context.Context, a *app, inv invocation) (detected, jobs int) {
 	detected, err := a.client.DetectCPUs(ctx)
 	if err != nil {
 		slog.Info("remote CPU detection failed; automatic parallelism disabled", "host", a.cfg.Host, "error", err)
@@ -192,19 +218,19 @@ func effectiveJobs(ctx context.Context, a *app, inv invocation) int {
 	} else {
 		slog.Info("remote CPUs detected", "host", a.cfg.Host, "cpus", detected)
 	}
-	return parallel.EffectiveJobs(detected, inv.opts.jobs, a.cfg.Execution.Jobs)
+	return detected, parallel.EffectiveJobs(detected, inv.opts.jobs, a.cfg.Execution.Jobs)
 }
 
 // transform applies command-aware parallelism, probing for pytest-xdist only
 // when the command is a recognized pytest form (spec §11.9.3).
-func transform(ctx context.Context, a *app, inv invocation, argv []string, jobs int, paths remotePaths) []string {
+func transform(ctx context.Context, a *app, inv invocation, argv []string, jobs int, paths remotePaths) (final []string, injected bool) {
 	opts := parallel.Options{AutoParallel: inv.opts.autoParallel(a.cfg.Execution.AutoParallel)}
 
 	// Shell expressions are never rewritten: rexec does not parse shell syntax,
 	// so it cannot know what command the expression will run (spec §11.5).
 	if inv.opts.shellSet {
 		slog.Info("parallelism", "decision", "shell mode: argv not rewritten")
-		return argv
+		return argv, false
 	}
 
 	if opts.AutoParallel && jobs > 0 {
@@ -215,7 +241,7 @@ func transform(ctx context.Context, a *app, inv invocation, argv []string, jobs 
 
 	decision := parallel.Transform(argv, jobs, opts)
 	slog.Info("parallelism", "decision", decision.Reason, "injected", decision.Injected)
-	return decision.Argv
+	return decision.Argv, decision.Injected
 }
 
 // probeXdist reports whether pytest-xdist can be imported in the environment
@@ -264,12 +290,15 @@ func buildEnv(cfg config.Config, paths remotePaths, jobs int, forwarded []string
 // since reporting 0 would claim outputs the caller does not have. After a failed
 // command the command's own status is kept, because that is the failure the
 // caller needs to see first; both conditions are reported.
-func pullArtifacts(ctx context.Context, syncer *sync.Syncer, a *app, inv invocation, code int) (int, error) {
+func pullArtifacts(ctx context.Context, syncer *sync.Syncer, a *app, inv invocation, code int, rec *runRecorder) (int, error) {
 	if len(inv.opts.pull) == 0 {
 		return code, nil
 	}
 	slog.Info("pulling artifacts", "paths", inv.opts.pull, "dest", a.ws.Root)
-	if err := syncer.Pull(ctx, inv.opts.pull, a.ws.Root); err != nil {
+	pullStart := time.Now()
+	err := syncer.Pull(ctx, inv.opts.pull, a.ws.Root)
+	rec.observePull(time.Since(pullStart))
+	if err != nil {
 		if code == 0 {
 			return remote.ExitArtifactFailure, fmt.Errorf("the remote command succeeded but artifact retrieval failed: %w", err)
 		}
@@ -284,7 +313,8 @@ func pullArtifacts(ctx context.Context, syncer *sync.Syncer, a *app, inv invocat
 // No REXEC_JOBS is synthesized and no parallelism is injected: a fallback
 // changes only where the command runs, never how much of the local machine it
 // consumes (spec §11.9.5, AC-23).
-func runLocal(ctx context.Context, argv []string, dir string) (int, error) {
+func runLocal(ctx context.Context, argv []string, dir string, rec *runRecorder) (int, error) {
+	start := time.Now()
 	code, err := exec.Run(ctx, exec.Cmd{
 		Argv:   argv,
 		Dir:    dir,
@@ -292,7 +322,12 @@ func runLocal(ctx context.Context, argv []string, dir string) (int, error) {
 		Stdout: os.Stdout,
 		Stderr: os.Stderr,
 	})
-	if err != nil {
+	rec.observeExec(time.Since(start))
+	// A local command killed by a signal is a result, not a rexec failure:
+	// there is no transport in between, so the shell's 128+N status is exactly
+	// what the caller would have seen running the command directly. Only the ssh
+	// child gets reclassified (spec §11.7).
+	if err != nil && !exec.IsSignaled(err) {
 		return remote.ExitClientFailure, fmt.Errorf("local execution: %w", err)
 	}
 	return code, nil

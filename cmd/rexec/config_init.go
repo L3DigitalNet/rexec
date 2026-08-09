@@ -91,6 +91,18 @@ host = "worker"
 # on the remote host. --jobs N overrides this for one invocation.
 #jobs = 24
 
+[logging]
+
+# enabled: write the repository-local execution log under <repo>/.rexec: history.jsonl,
+# one JSON record per invocation, and last-run.log, the last run's debug diagnostics.
+# The directory ignores itself and is never synchronized to the remote host. Records
+# hold no environment values, command output or file contents.
+#enabled = true
+
+# history_max_bytes: rotate history.jsonl to history.jsonl.1 once it grows past this
+# size. Exactly one previous generation is kept.
+#history_max_bytes = 5242880
+
 [provision]
 
 # enabled: allow "rexec setup" to converge this host. When false, setup refuses to run
@@ -99,9 +111,16 @@ host = "worker"
 
 [provision.fedora]
 
-# packages: system packages "rexec setup" installs with dnf. This is the baseline every
-# repository can rely on; a repository may add to it, never remove from it.
+# packages: system packages "rexec setup" installs with dnf on Fedora hosts. This is the
+# baseline every repository can rely on; a repository may add to it, never remove from it.
 #packages = ["rsync", "git", "make", "gcc", "gcc-c++"]
+
+[provision.debian]
+
+# packages: the same baseline for Debian, Ubuntu and other Debian derivatives, installed
+# with apt-get. rexec detects the remote distribution and uses only the matching list;
+# packages declared for the other family are reported as not applicable, never installed.
+#packages = ["rsync", "git", "make", "build-essential"]
 
 [provision.tools]
 
@@ -165,9 +184,23 @@ const repoConfigTemplate = `# rexec repository configuration (.rexec.toml), comm
 # auto_parallel = true
 # jobs = 24
 
+[logging]
+
+# Turn the repository-local execution log off for everyone working in this repository,
+# or give it a different rotation threshold.
+#enabled = true
+#history_max_bytes = 5242880
+
 [provision.fedora]
 
-# packages: system packages this repository needs, added to the user baseline.
+# packages: Fedora packages this repository needs, added to the user baseline.
+#packages = ["cmake", "ninja-build"]
+
+[provision.debian]
+
+# packages: the same requirement spelled for Debian and its derivatives. Declare both
+# when the repository must build on either family; only the detected family's list is
+# installed.
 #packages = ["cmake", "ninja-build"]
 
 [provision.tools]

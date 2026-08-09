@@ -324,7 +324,7 @@ func TestNewAssemblesExcludesFromConfig(t *testing.T) {
 	if s.Host != cfg.Host || s.MaxPasses != cfg.MaxSyncPasses {
 		t.Errorf("New did not carry host/passes: %+v", s)
 	}
-	want := append([]string{MandatoryExclude}, DefaultExcludes()...)
+	want := append(MandatoryExcludes(), DefaultExcludes()...)
 	want = append(want, "datasets/", "scratch/")
 	if !slices.Equal(s.Excludes, want) {
 		t.Errorf("Excludes\n got %q\nwant %q", s.Excludes, want)

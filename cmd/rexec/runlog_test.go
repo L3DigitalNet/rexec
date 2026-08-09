@@ -1,0 +1,259 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/L3DigitalNet/remote-execution/internal/runlog"
+)
+
+// readHistory decodes every record the sandbox repository's history holds.
+func readHistory(t *testing.T, p *inproc) []runlog.Record {
+	t.Helper()
+
+	path := filepath.Join(p.repo, runlog.DirName, runlog.HistoryName)
+	data, err := os.ReadFile(path) // #nosec G304 -- the path is inside the test sandbox.
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+
+	var records []runlog.Record
+	for i, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec runlog.Record
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("decode history line %d (%q): %v", i, line, err)
+		}
+		records = append(records, rec)
+	}
+	return records
+}
+
+// A remote run and a fallback run must both be recorded, and each must say where
+// it actually ran: the log's whole value is telling those two apart after the
+// fact, when the terminal output is long gone.
+func TestHistoryRecordsRemoteAndFallbackRuns(t *testing.T) {
+	p := newInproc(t)
+
+	if code := run([]string{"--", "sh", "-c", "exit 3"}); code != 3 {
+		t.Fatalf("remote run exit status = %d, want 3", code)
+	}
+
+	// The same command with the host removed falls back locally.
+	t.Setenv("REXEC_TEST_SSH_FAIL", "1")
+	if code := run([]string{"--", "sh", "-c", "exit 4"}); code != 4 {
+		t.Fatalf("fallback run exit status = %d, want 4", code)
+	}
+
+	records := readHistory(t, p)
+	if len(records) != 2 {
+		t.Fatalf("history holds %d records, want 2: %+v", len(records), records)
+	}
+
+	remoteRec, fallbackRec := records[0], records[1]
+	if remoteRec.Mode != runlog.ModeRemote {
+		t.Errorf("first record mode = %q, want %q", remoteRec.Mode, runlog.ModeRemote)
+	}
+	if remoteRec.ExitCode != 3 {
+		t.Errorf("first record exit_code = %d, want 3", remoteRec.ExitCode)
+	}
+	if remoteRec.FailureKind != "" {
+		t.Errorf("first record failure_kind = %q, want empty for a command that merely exited non-zero", remoteRec.FailureKind)
+	}
+	if remoteRec.CPUsDetected <= 0 {
+		t.Errorf("first record cpus_detected = %d, want the detected remote count", remoteRec.CPUsDetected)
+	}
+	if remoteRec.JobsEffective <= 0 {
+		t.Errorf("first record jobs_effective = %d, want a positive count", remoteRec.JobsEffective)
+	}
+	if remoteRec.SyncPasses <= 0 {
+		t.Errorf("first record sync_passes = %d, want the convergence count", remoteRec.SyncPasses)
+	}
+	if remoteRec.Host != fakeHost {
+		t.Errorf("first record host = %q, want %q", remoteRec.Host, fakeHost)
+	}
+
+	if fallbackRec.Mode != runlog.ModeLocalFallback {
+		t.Errorf("second record mode = %q, want %q", fallbackRec.Mode, runlog.ModeLocalFallback)
+	}
+	if fallbackRec.ExitCode != 4 {
+		t.Errorf("second record exit_code = %d, want 4", fallbackRec.ExitCode)
+	}
+	if fallbackRec.CPUsDetected != 0 {
+		t.Errorf("second record cpus_detected = %d, want 0: no host was reachable", fallbackRec.CPUsDetected)
+	}
+
+	for i, rec := range records {
+		if rec.WorkspaceID == "" || rec.Timestamp == "" || rec.Version == "" {
+			t.Errorf("record %d is missing identity fields: %+v", i, rec)
+		}
+		if len(rec.Argv) == 0 {
+			t.Errorf("record %d has no argv", i)
+		}
+	}
+}
+
+// The log directory ignores itself, so enabling logging never dirties a
+// developer's `git status`.
+func TestRunLogDirectoryIsSelfIgnoring(t *testing.T) {
+	p := newInproc(t)
+
+	if code := run([]string{"--local", "--", "true"}); code != 0 {
+		t.Fatalf("exit status = %d, want 0", code)
+	}
+
+	data, err := os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.GitignoreName)) // #nosec G304 -- test sandbox path.
+	if err != nil {
+		t.Fatalf("read .gitignore: %v", err)
+	}
+	if strings.TrimSpace(string(data)) != "*" {
+		t.Errorf(".gitignore = %q, want the self-ignoring rule", data)
+	}
+}
+
+// A --local run is recorded too, and names no host because it never chose one.
+func TestHistoryRecordsLocalMode(t *testing.T) {
+	p := newInproc(t)
+
+	if code := run([]string{"--local", "--", "sh", "-c", "exit 5"}); code != 5 {
+		t.Fatalf("exit status = %d, want 5", code)
+	}
+
+	records := readHistory(t, p)
+	if len(records) != 1 {
+		t.Fatalf("history holds %d records, want 1", len(records))
+	}
+	rec := records[0]
+	if rec.Mode != runlog.ModeLocal {
+		t.Errorf("mode = %q, want %q", rec.Mode, runlog.ModeLocal)
+	}
+	if rec.Host != "" {
+		t.Errorf("host = %q, want empty for a --local run", rec.Host)
+	}
+	if rec.SyncPasses != 0 || rec.CPUsDetected != 0 {
+		t.Errorf("record = %+v, want no remote phases recorded", rec)
+	}
+}
+
+// A rexec-level failure is classified in the record, unlike a command that
+// simply exited non-zero.
+func TestHistoryRecordsFailureKind(t *testing.T) {
+	p := newInproc(t)
+	t.Setenv("REXEC_TEST_SSH_FAIL", "1")
+
+	if code := run([]string{"--remote-only", "--", "true"}); code == 0 {
+		t.Fatal("--remote-only against an unavailable host succeeded")
+	}
+
+	records := readHistory(t, p)
+	if len(records) != 1 {
+		t.Fatalf("history holds %d records, want 1", len(records))
+	}
+	if got := records[0].FailureKind; got != "remote-unavailable" {
+		t.Errorf("failure_kind = %q, want %q", got, "remote-unavailable")
+	}
+}
+
+// last-run.log always captures debug detail, whatever verbosity the terminal
+// was given: re-running with -vv is not an option once the run is over.
+func TestLastRunLogCapturesDebugDiagnostics(t *testing.T) {
+	p := newInproc(t)
+
+	if code := run([]string{"--", "sh", "-c", "true"}); code != 0 {
+		t.Fatalf("exit status = %d, want 0", code)
+	}
+
+	data, err := os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.LastRunName)) // #nosec G304 -- test sandbox path.
+	if err != nil {
+		t.Fatalf("read last-run.log: %v", err)
+	}
+	got := string(data)
+	for _, want := range []string{"level=DEBUG", "msg=run", "remote command"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("last-run.log = %q, want it to contain %q", got, want)
+		}
+	}
+
+	// The terminal stays at its own level; debug detail must not leak into it.
+	_, stderr := p.output()
+	if strings.Contains(stderr, "level=DEBUG") {
+		t.Errorf("stderr = %q, want no debug records at the default verbosity", stderr)
+	}
+
+	// A second run replaces the file rather than appending to it.
+	if code := run([]string{"--local", "--", "true"}); code != 0 {
+		t.Fatalf("second run exit status = %d, want 0", code)
+	}
+	data, err = os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.LastRunName)) // #nosec G304 -- test sandbox path.
+	if err != nil {
+		t.Fatalf("re-read last-run.log: %v", err)
+	}
+	if strings.Contains(string(data), "remote command") {
+		t.Errorf("last-run.log = %q, want only the most recent run", data)
+	}
+}
+
+func TestLoggingDisabledWritesNothing(t *testing.T) {
+	p := newInproc(t)
+	p.hostConfig(t, "\n[logging]\nenabled = false\n")
+
+	if code := run([]string{"--local", "--", "true"}); code != 0 {
+		t.Fatalf("exit status = %d, want 0", code)
+	}
+
+	if _, err := os.Stat(filepath.Join(p.repo, runlog.DirName)); !os.IsNotExist(err) {
+		t.Errorf("stat %s = %v, want the directory never to be created", runlog.DirName, err)
+	}
+}
+
+// Logging is best-effort: a log that cannot be written must cost the user
+// nothing but a -v diagnostic.
+func TestLoggingFailureDoesNotAffectTheCommand(t *testing.T) {
+	p := newInproc(t)
+
+	// A regular file where the log directory belongs makes every runlog
+	// operation fail.
+	if err := os.WriteFile(filepath.Join(p.repo, runlog.DirName), []byte("blocked"), 0o600); err != nil {
+		t.Fatalf("seed blocker: %v", err)
+	}
+
+	if code := run([]string{"-v", "--local", "--", "sh", "-c", "echo ran; exit 6"}); code != 6 {
+		t.Fatalf("exit status = %d, want the command's 6", code)
+	}
+	stdout, stderr := p.output()
+	if !strings.Contains(stdout, "ran") {
+		t.Errorf("stdout = %q, want the command's output", stdout)
+	}
+	if !strings.Contains(stderr, "execution log unavailable") {
+		t.Errorf("stderr = %q, want the -v diagnostic naming the unusable log", stderr)
+	}
+}
+
+// The log is local state: it must never be pushed to the remote worktree, and no
+// configuration can drop the rule that keeps it out.
+func TestRunLogNeverReachesTheMirror(t *testing.T) {
+	p := newInproc(t)
+	p.hostConfig(t, "\n[sync]\nexclude = [\"custom/\"]\n")
+
+	if code := run([]string{"--", "sh", "-c", "true"}); code != 0 {
+		t.Fatalf("exit status = %d, want 0", code)
+	}
+
+	rsync := p.rsyncCommands(t)
+	if rsync == "" {
+		t.Fatal("no rsync invocation was recorded")
+	}
+	for _, line := range strings.Split(strings.TrimSpace(rsync), "\n") {
+		if !strings.Contains(line, "--delete") {
+			continue // a pull, which carries no exclude rules
+		}
+		if !strings.Contains(line, "--exclude=.rexec/") {
+			t.Errorf("push argv %q does not exclude the run log directory", line)
+		}
+	}
+}

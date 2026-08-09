@@ -52,7 +52,34 @@ type Config struct {
 	SyncExclude []string
 
 	Provision ProvisionConfig
+
+	// Logging controls the repository-local execution log written under
+	// <repo>/.rexec (internal/runlog).
+	Logging LoggingConfig
 }
+
+// LoggingConfig controls rexec's repository-local execution log.
+//
+// The log records what rexec did, never what it saw: no environment values,
+// command output or file contents. It is on by default because its value is
+// mostly retrospective — the run whose history you want is always one that
+// has already happened — and it is repository-local, self-ignoring and
+// bounded, so enabling it by default costs a developer nothing.
+type LoggingConfig struct {
+	// Enabled selects whether <repo>/.rexec is created and written at all.
+	// When false, rexec touches nothing.
+	Enabled bool
+
+	// HistoryMaxBytes is the size at which history.jsonl is rotated to
+	// history.jsonl.1. A non-positive value selects the built-in default.
+	HistoryMaxBytes int64
+}
+
+// DefaultHistoryMaxBytes is the built-in rotation threshold for
+// history.jsonl, mirrored by runlog.DefaultHistoryMaxBytes. It lives here
+// too so that Defaults() is complete on its own and configuration does not
+// depend on the package that consumes it.
+const DefaultHistoryMaxBytes int64 = 5 << 20
 
 // SSHConfig controls the OpenSSH client options rexec applies to every
 // remote invocation (spec §14.1, §27 SSH behavior).
@@ -84,15 +111,31 @@ type ProvisionConfig struct {
 	// at all.
 	Enabled bool
 
+	// Fedora and Debian declare system packages per host family. Both may be
+	// populated at once: a configuration shared across machines names the
+	// packages for each family, and the provisioner selects the list matching
+	// the detected remote OS rather than failing on the other one.
 	Fedora FedoraProvision
+	Debian DebianProvision
 
 	// Tools declares shared tool requirements keyed by tool name.
 	Tools map[string]ToolRequirement
 }
 
 // FedoraProvision declares Fedora system packages required on the remote
-// host.
+// host, from the [provision.fedora] table.
 type FedoraProvision struct {
+	// Packages is the union of user- and repo-declared packages, in
+	// first-seen order (repo extends the user baseline; it never removes
+	// packages the user declared).
+	Packages []string
+}
+
+// DebianProvision declares Debian/Ubuntu system packages required on the
+// remote host, from the [provision.debian] table. Package names are apt
+// package names; they are merged with the same ordered-union semantics as
+// [FedoraProvision.Packages].
+type DebianProvision struct {
 	// Packages is the union of user- and repo-declared packages, in
 	// first-seen order (repo extends the user baseline; it never removes
 	// packages the user declared).
@@ -133,6 +176,10 @@ func Defaults() Config {
 		},
 		Provision: ProvisionConfig{
 			Enabled: true,
+		},
+		Logging: LoggingConfig{
+			Enabled:         true,
+			HistoryMaxBytes: DefaultHistoryMaxBytes,
 		},
 	}
 }

@@ -3,9 +3,11 @@ package exec_test
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -189,6 +191,12 @@ func TestRunCancellationTerminatesChild(t *testing.T) {
 		if exec.IsStartFailure(got.err) {
 			t.Fatalf("IsStartFailure(%v) = true, want false", got.err)
 		}
+		// Cancellation kills the child too, but it stays a *CancelError: the
+		// caller already knows why the process died, and the transport layer
+		// treats the two cases differently.
+		if exec.IsSignaled(got.err) {
+			t.Fatalf("IsSignaled(%v) = true, want false", got.err)
+		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("Run() did not return after cancellation")
 	}
@@ -333,21 +341,72 @@ func TestErrorMessagesIncludeArgvAndCause(t *testing.T) {
 // TestRunSignalExitMapsTo128PlusN exercises exitCode's signal branch: a child
 // that kills itself must be reported via the shell's 128+N convention, not
 // the -1 that ProcessState.ExitCode gives for signalled processes.
+//
+// The 128+N status is accompanied by a *SignalError, because a status the
+// process never chose must not be readable as its own answer: internal/remote
+// depends on that distinction to tell a killed ssh client from a remote result
+// (spec §18.6).
 func TestRunSignalExitMapsTo128PlusN(t *testing.T) {
 	t.Parallel()
 
-	var out strings.Builder
-	code, err := exec.Run(context.Background(), exec.Cmd{
-		Argv:   []string{"sh", "-c", "kill -TERM $$"},
-		Stdout: &out,
-		Stderr: &out,
-	})
-	if err != nil {
-		t.Fatalf("Run() error = %v, want nil for a command that ran (even if signalled)", err)
+	tests := []struct {
+		name     string
+		script   string
+		wantCode int
+		wantSig  os.Signal
+	}{
+		{name: "SIGTERM", script: "kill -TERM $$", wantCode: 128 + 15, wantSig: syscall.SIGTERM},
+		{name: "SIGKILL", script: "kill -KILL $$", wantCode: 128 + 9, wantSig: syscall.SIGKILL},
 	}
-	const wantSIGTERM = 128 + 15
-	if code != wantSIGTERM {
-		t.Fatalf("Run() code = %d, want %d (128+SIGTERM)", code, wantSIGTERM)
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var out strings.Builder
+			code, err := exec.Run(context.Background(), exec.Cmd{
+				Argv:   []string{"sh", "-c", tc.script},
+				Stdout: &out,
+				Stderr: &out,
+			})
+			if code != tc.wantCode {
+				t.Fatalf("Run() code = %d, want %d (128+N)", code, tc.wantCode)
+			}
+			if !exec.IsSignaled(err) {
+				t.Fatalf("Run() error = %v, want a *SignalError", err)
+			}
+			if exec.IsCancel(err) || exec.IsStartFailure(err) {
+				t.Fatalf("Run() error = %v, want it classified only as signalled", err)
+			}
+			var se *exec.SignalError
+			if !errors.As(err, &se) {
+				t.Fatalf("errors.As(%v, *SignalError) = false", err)
+			}
+			if se.Signal != tc.wantSig {
+				t.Errorf("SignalError.Signal = %v, want %v", se.Signal, tc.wantSig)
+			}
+			if se.Code != tc.wantCode {
+				t.Errorf("SignalError.Code = %d, want %d", se.Code, tc.wantCode)
+			}
+			if got := se.Error(); !strings.Contains(got, "sh -c "+tc.script) || !strings.Contains(got, "signal") {
+				t.Errorf("SignalError.Error() = %q, want it to name the argv and the signal", got)
+			}
+		})
+	}
+}
+
+// A command that exits on its own — even non-zero, even with 137 — is not
+// signalled: only a real signal death carries a *SignalError, so callers cannot
+// be fooled by a program that merely chooses a 128+N status.
+func TestRunOrdinaryExitIsNotSignaled(t *testing.T) {
+	t.Parallel()
+
+	code, err := exec.Run(context.Background(), exec.Cmd{Argv: []string{"sh", "-c", "exit 137"}})
+	if code != 137 || err != nil {
+		t.Fatalf("Run() = (%d, %v), want (137, nil)", code, err)
+	}
+	if exec.IsSignaled(err) {
+		t.Error("IsSignaled(nil) = true")
 	}
 }
 

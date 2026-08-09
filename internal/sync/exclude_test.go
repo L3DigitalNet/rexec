@@ -15,7 +15,7 @@ func TestBuildExcludesOrderWithoutIgnoreFile(t *testing.T) {
 		t.Fatalf("BuildExcludes: %v", err)
 	}
 
-	want := append([]string{MandatoryExclude}, DefaultExcludes()...)
+	want := append(MandatoryExcludes(), DefaultExcludes()...)
 	want = append(want, "secrets/", "tmp/")
 	if !slices.Equal(got, want) {
 		t.Errorf("BuildExcludes\n got %q\nwant %q", got, want)
@@ -77,7 +77,7 @@ func TestBuildExcludesReadsIgnoreFile(t *testing.T) {
 		t.Fatalf("BuildExcludes: %v", err)
 	}
 
-	want := append([]string{MandatoryExclude}, DefaultExcludes()...)
+	want := append(MandatoryExcludes(), DefaultExcludes()...)
 	want = append(want, "cfg/", ".env", ".env.*", "secrets/", "datasets/local/")
 	if !slices.Equal(got, want) {
 		t.Errorf("BuildExcludes\n got %q\nwant %q", got, want)
@@ -117,5 +117,25 @@ func writeFile(t *testing.T, path, content string) {
 	}
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+// rexec's own log directory must never reach the remote worktree, and no
+// configuration may remove it.
+func TestBuildExcludesAlwaysExcludesRunLog(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, IgnoreFileName), []byte("!.rexec/\n"), 0o600); err != nil {
+		t.Fatalf("write ignore file: %v", err)
+	}
+
+	got, err := BuildExcludes(dir, []string{"custom/"})
+	if err != nil {
+		t.Fatalf("BuildExcludes: %v", err)
+	}
+	if len(got) < 2 || got[0] != MandatoryExclude || got[1] != RunLogExclude {
+		t.Fatalf("excludes = %q, want the mandatory rules first", got)
+	}
+	if !slices.Contains(got, RunLogExclude) {
+		t.Errorf("excludes = %q, want %q", got, RunLogExclude)
 	}
 }

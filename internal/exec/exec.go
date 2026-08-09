@@ -122,15 +122,47 @@ func IsCancel(err error) bool {
 	return errors.As(err, &ce)
 }
 
+// SignalError reports that a command was killed by a signal instead of exiting
+// on its own. It accompanies the conventional 128+N code rather than replacing
+// it, so callers that only propagate a status keep shell-compatible behaviour.
+//
+// The distinction matters for transports: a status a process never chose cannot
+// be read as that process's answer. For the ssh child specifically, a remote
+// program's own signal death arrives as a normal ssh exit code (the remote shell
+// has already applied 128+N), so a *locally* signalled ssh always means the
+// transport died with the remote side's completion unknown (spec §18.6).
+type SignalError struct {
+	Argv []string
+
+	// Signal is the signal that killed the process.
+	Signal os.Signal
+
+	// Code is the 128+N status reported alongside this error.
+	Code int
+}
+
+func (e *SignalError) Error() string {
+	return fmt.Sprintf("exec: %s was terminated by signal %v", strings.Join(e.Argv, " "), e.Signal)
+}
+
+// IsSignaled reports whether err indicates the command was killed by a signal.
+// Context cancellation is reported as a *CancelError instead, even though it
+// also kills the child, because there the caller already knows why.
+func IsSignaled(err error) bool {
+	var se *SignalError
+	return errors.As(err, &se)
+}
+
 // Run starts the command and waits for it to finish, streaming its output to
 // the configured writers as it is produced.
 //
-// If the child ran to completion, Run returns its exit code and a nil error —
+// If the child exited on its own, Run returns its exit code and a nil error —
 // including for non-zero exits, which are command results and not failures of
-// this package. A non-nil error means either the child never started
-// (*StartError, with code ExitStartFailure) or it was killed by context
-// cancellation (*CancelError), or its status could not be determined
-// (code ExitUnknown).
+// this package. A non-nil error means the child never started (*StartError,
+// with code ExitStartFailure), was killed by context cancellation
+// (*CancelError, code ExitUnknown), was killed by some other signal
+// (*SignalError, alongside the 128+N code), or its status could not be
+// determined (code ExitUnknown).
 //
 // On cancellation the child's whole process group is signalled where the
 // platform allows it, so that ssh's own children die with it.
@@ -157,7 +189,11 @@ func Run(ctx context.Context, c Cmd) (int, error) {
 
 	var exitErr *osexec.ExitError
 	if errors.As(waitErr, &exitErr) {
-		return exitCode(exitErr), nil
+		code := exitCode(exitErr)
+		if sig, ok := signalOf(exitErr); ok {
+			return code, &SignalError{Argv: c.argvCopy(), Signal: sig, Code: code}
+		}
+		return code, nil
 	}
 	return ExitUnknown, fmt.Errorf("exec: %s: %w", strings.Join(c.Argv, " "), waitErr)
 }

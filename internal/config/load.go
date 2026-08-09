@@ -40,13 +40,21 @@ type rawSync struct {
 	Exclude []string `toml:"exclude"`
 }
 
-type rawFedora struct {
+// rawPackages is the decode target for a per-family package table
+// ([provision.fedora], [provision.debian]); both tables have the same shape.
+type rawPackages struct {
 	Packages []string `toml:"packages"`
+}
+
+type rawLogging struct {
+	Enabled         *bool  `toml:"enabled"`
+	HistoryMaxBytes *int64 `toml:"history_max_bytes"`
 }
 
 type rawProvision struct {
 	Enabled *bool                      `toml:"enabled"`
-	Fedora  *rawFedora                 `toml:"fedora"`
+	Fedora  *rawPackages               `toml:"fedora"`
+	Debian  *rawPackages               `toml:"debian"`
 	Tools   map[string]ToolRequirement `toml:"tools"`
 }
 
@@ -64,6 +72,7 @@ type rawConfig struct {
 	Execution *rawExecution     `toml:"execution"`
 	Env       map[string]string `toml:"env"`
 	Sync      *rawSync          `toml:"sync"`
+	Logging   *rawLogging       `toml:"logging"`
 	Provision *rawProvision     `toml:"provision"`
 }
 
@@ -163,12 +172,24 @@ func mergeInto(dst *Config, raw rawConfig) {
 		dst.SyncExclude = unionStrings(dst.SyncExclude, raw.Sync.Exclude)
 	}
 
+	if raw.Logging != nil {
+		if raw.Logging.Enabled != nil {
+			dst.Logging.Enabled = *raw.Logging.Enabled
+		}
+		if raw.Logging.HistoryMaxBytes != nil {
+			dst.Logging.HistoryMaxBytes = *raw.Logging.HistoryMaxBytes
+		}
+	}
+
 	if raw.Provision != nil {
 		if raw.Provision.Enabled != nil {
 			dst.Provision.Enabled = *raw.Provision.Enabled
 		}
 		if raw.Provision.Fedora != nil && len(raw.Provision.Fedora.Packages) > 0 {
 			dst.Provision.Fedora.Packages = unionStrings(dst.Provision.Fedora.Packages, raw.Provision.Fedora.Packages)
+		}
+		if raw.Provision.Debian != nil && len(raw.Provision.Debian.Packages) > 0 {
+			dst.Provision.Debian.Packages = unionStrings(dst.Provision.Debian.Packages, raw.Provision.Debian.Packages)
 		}
 		if len(raw.Provision.Tools) > 0 {
 			if dst.Provision.Tools == nil {
@@ -208,7 +229,8 @@ func mergeSection(dst *Config, sec *rawSection) {
 
 // unionStrings appends elements of add to base that are not already
 // present in base, preserving first-seen order. Used for sync excludes
-// and Fedora packages, which extend across layers rather than replace.
+// and per-family provisioning packages, which extend across layers rather
+// than replace.
 func unionStrings(base, add []string) []string {
 	seen := make(map[string]struct{}, len(base)+len(add))
 	for _, v := range base {

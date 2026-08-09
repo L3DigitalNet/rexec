@@ -448,6 +448,59 @@ func TestTransportFailureDuringExecutionSkipsArtifacts(t *testing.T) {
 	}
 }
 
+// Killing the local ssh client while the command runs is a transport failure,
+// not a remote result. Reporting the shell's 128+N status would be
+// indistinguishable from the remote program itself dying of a signal, while the
+// remote process very likely keeps running (spec §18.6, §27.12, AC-13).
+func TestLocallyKilledSSHIsReportedAsTransportFailure(t *testing.T) {
+	p := newInproc(t)
+	t.Setenv("REXEC_TEST_SSH_KILL_MATCH", "cd *")
+
+	code := run([]string{"--pull", "reports/cov.xml", "--", "true"})
+	if code != remote.ExitTransportAfterStart {
+		t.Errorf("exit status = %d, want %d (ExitTransportAfterStart)", code, remote.ExitTransportAfterStart)
+	}
+	_, stderr := p.output()
+	if !strings.Contains(stderr, "completion is unknown") {
+		t.Errorf("stderr = %q, want a diagnostic stating that remote completion is unknown", stderr)
+	}
+	if strings.Contains(stderr, "running locally") {
+		t.Errorf("stderr = %q, want no local re-run once the command may have started", stderr)
+	}
+	if strings.Contains(p.rsyncCommands(t), "cov.xml") {
+		t.Errorf("artifacts were pulled after an unknown completion: %q", p.rsyncCommands(t))
+	}
+}
+
+// The reclassification is confined to the ssh child: a local command killed by
+// a signal reports the shell's own 128+N status, exactly as running it without
+// rexec would (spec §11.7).
+func TestLocalExecutionKilledBySignalKeepsItsStatus(t *testing.T) {
+	newInproc(t)
+
+	const wantSIGKILL = 128 + 9
+	if code := run([]string{"--local", "--", "sh", "-c", "kill -KILL $$"}); code != wantSIGKILL {
+		t.Errorf("exit status = %d, want %d (128+SIGKILL passthrough)", code, wantSIGKILL)
+	}
+}
+
+// A synchronization killed mid-flight is a synchronization failure, not an
+// unclassified client fault: nothing has started on the host, but the mirror is
+// in an unknown state, so the run stops rather than falling back (spec §18.2).
+func TestKilledSynchronizationReportsSyncFailure(t *testing.T) {
+	p := newInproc(t)
+	t.Setenv("REXEC_TEST_RSYNC_KILL", "1")
+
+	code := run([]string{"--", "true"})
+	if code != remote.ExitSyncFailure {
+		t.Errorf("exit status = %d, want %d (ExitSyncFailure)", code, remote.ExitSyncFailure)
+	}
+	_, stderr := p.output()
+	if strings.Contains(stderr, "running locally") {
+		t.Errorf("stderr = %q, want no local fallback for a killed transfer", stderr)
+	}
+}
+
 // Without a resolvable configuration directory there is no way to know which
 // configuration applies, so the invocation fails rather than guessing.
 func TestNewAppRequiresAResolvableConfigDirectory(t *testing.T) {

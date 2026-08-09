@@ -18,6 +18,22 @@ import (
 // history that only the local repository is authoritative for (D1, D3).
 const MandatoryExclude = ".git/"
 
+// RunLogExclude keeps rexec's own repository-local execution log out of the
+// mirror.
+//
+// <repo>/.rexec holds history.jsonl and last-run.log (see internal/runlog),
+// which are local records of what rexec did. Sending them would put a growing,
+// constantly rewritten file into every transfer, and — because the remote side
+// never writes it — the deletion pass would fight the local writer. It is
+// mandatory rather than a default so that no configuration can turn it off.
+const RunLogExclude = ".rexec/"
+
+// MandatoryExcludes returns the patterns rexec always applies first, in order.
+// They are not configurable and cannot be dropped.
+func MandatoryExcludes() []string {
+	return []string{MandatoryExclude, RunLogExclude}
+}
+
 // IgnoreFileName is the optional repository-root file holding project-specific
 // rsync exclude patterns (spec §9.4).
 const IgnoreFileName = ".rexecignore"
@@ -47,7 +63,8 @@ func DefaultExcludes() []string {
 // BuildExcludes assembles the full ordered exclude list for a repository.
 //
 // Order is the policy, because rsync applies the first matching rule: the
-// mandatory `.git/` rule comes first and can never be overridden, then the
+// mandatory rules (`.git/`, `.rexec/`) come first and can never be overridden,
+// then the
 // spec §9.3 defaults, then configured patterns, then `.rexecignore` from the
 // repository root — most general to most project-specific.
 //
@@ -58,7 +75,7 @@ func DefaultExcludes() []string {
 func BuildExcludes(repoRoot string, cfgExcludes []string) ([]string, error) {
 	defaults := DefaultExcludes()
 	excludes := make([]string, 0, len(defaults)+len(cfgExcludes)+8)
-	excludes = append(excludes, MandatoryExclude)
+	excludes = append(excludes, MandatoryExcludes()...)
 	excludes = append(excludes, defaults...)
 
 	for _, pattern := range cfgExcludes {

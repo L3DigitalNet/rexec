@@ -399,3 +399,130 @@ func TestExpandRemote(t *testing.T) {
 		})
 	}
 }
+
+// TestLoad_ProvisionDebianPackagesUnion mirrors the Fedora package merge: the
+// repository extends the user baseline in first-seen order and never removes a
+// package the user declared (spec §6.4, AC-28).
+func TestLoad_ProvisionDebianPackagesUnion(t *testing.T) {
+	dir := t.TempDir()
+	userPath := writeFile(t, dir, "config.toml", `
+[provision.debian]
+packages = ["build-essential", "rsync"]
+`)
+	writeFile(t, dir, ".rexec.toml", `
+[provision.debian]
+packages = ["rsync", "libssl-dev"]
+`)
+
+	got, err := Load(userPath, dir)
+	if err != nil {
+		t.Fatalf("Load: unexpected error: %v", err)
+	}
+
+	want := []string{"build-essential", "rsync", "libssl-dev"}
+	if !reflect.DeepEqual(got.Provision.Debian.Packages, want) {
+		t.Errorf("Provision.Debian.Packages = %v, want %v", got.Provision.Debian.Packages, want)
+	}
+}
+
+// TestLoad_ProvisionFamiliesAreIndependent pins that declaring one family's
+// packages never disturbs the other: a config shared across machines carries
+// both lists, and the provisioner picks by detected OS.
+func TestLoad_ProvisionFamiliesAreIndependent(t *testing.T) {
+	dir := t.TempDir()
+	userPath := writeFile(t, dir, "config.toml", `
+[provision.fedora]
+packages = ["gcc", "make"]
+
+[provision.debian]
+packages = ["build-essential"]
+`)
+	writeFile(t, dir, ".rexec.toml", `
+[provision.fedora]
+packages = ["ninja-build"]
+`)
+
+	got, err := Load(userPath, dir)
+	if err != nil {
+		t.Fatalf("Load: unexpected error: %v", err)
+	}
+
+	wantFedora := []string{"gcc", "make", "ninja-build"}
+	if !reflect.DeepEqual(got.Provision.Fedora.Packages, wantFedora) {
+		t.Errorf("Provision.Fedora.Packages = %v, want %v", got.Provision.Fedora.Packages, wantFedora)
+	}
+	wantDebian := []string{"build-essential"}
+	if !reflect.DeepEqual(got.Provision.Debian.Packages, wantDebian) {
+		t.Errorf("Provision.Debian.Packages = %v, want %v", got.Provision.Debian.Packages, wantDebian)
+	}
+}
+
+// TestLoad_ProvisionDebianRepoOnly covers a repository declaring Debian
+// packages with no user-level baseline at all.
+func TestLoad_ProvisionDebianRepoOnly(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, ".rexec.toml", `
+[provision.debian]
+packages = ["pkg-config"]
+`)
+
+	got, err := Load(filepath.Join(dir, "missing-user.toml"), dir)
+	if err != nil {
+		t.Fatalf("Load: unexpected error: %v", err)
+	}
+	if !reflect.DeepEqual(got.Provision.Debian.Packages, []string{"pkg-config"}) {
+		t.Errorf("Provision.Debian.Packages = %v, want [pkg-config]", got.Provision.Debian.Packages)
+	}
+	if len(got.Provision.Fedora.Packages) != 0 {
+		t.Errorf("Provision.Fedora.Packages = %v, want empty", got.Provision.Fedora.Packages)
+	}
+}
+
+func TestLoad_LoggingDefaults(t *testing.T) {
+	dir := t.TempDir()
+	got, err := Load(filepath.Join(dir, "missing.toml"), dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !got.Logging.Enabled {
+		t.Error("Logging.Enabled = false, want the execution log on by default")
+	}
+	if got.Logging.HistoryMaxBytes != DefaultHistoryMaxBytes {
+		t.Errorf("Logging.HistoryMaxBytes = %d, want %d", got.Logging.HistoryMaxBytes, DefaultHistoryMaxBytes)
+	}
+}
+
+func TestLoad_LoggingOverrides(t *testing.T) {
+	dir := t.TempDir()
+	user := writeFile(t, dir, "config.toml", "[logging]\nenabled = false\nhistory_max_bytes = 1024\n")
+
+	got, err := Load(user, dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got.Logging.Enabled {
+		t.Error("Logging.Enabled = true, want the user's false")
+	}
+	if got.Logging.HistoryMaxBytes != 1024 {
+		t.Errorf("Logging.HistoryMaxBytes = %d, want 1024", got.Logging.HistoryMaxBytes)
+	}
+}
+
+// A repository may re-enable logging its user config turned off, and a key the
+// repository leaves out must not fall back to the built-in default.
+func TestLoad_LoggingRepoOverridesUser(t *testing.T) {
+	dir := t.TempDir()
+	user := writeFile(t, dir, "config.toml", "[logging]\nenabled = false\nhistory_max_bytes = 4096\n")
+	writeFile(t, dir, ".rexec.toml", "[logging]\nenabled = true\n")
+
+	got, err := Load(user, dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !got.Logging.Enabled {
+		t.Error("Logging.Enabled = false, want the repository's true")
+	}
+	if got.Logging.HistoryMaxBytes != 4096 {
+		t.Errorf("Logging.HistoryMaxBytes = %d, want the user value the repo left alone", got.Logging.HistoryMaxBytes)
+	}
+}

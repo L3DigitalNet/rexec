@@ -6,6 +6,7 @@ import (
 	"io"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/L3DigitalNet/remote-execution/internal/config"
@@ -351,6 +352,18 @@ func TestRunClassification(t *testing.T) {
 		{
 			name:     "ssh 255 is transport failure",
 			resp:     response{code: 255},
+			wantCode: ExitTransportAfterStart,
+			wantKind: TransportAfterStart,
+		},
+		{
+			// A locally killed ssh client can never be a remote result: the
+			// remote shell would already have mapped a remote signal death onto
+			// an ordinary exit code (spec §18.6, AC-13).
+			name: "locally signalled ssh is a transport failure",
+			resp: response{
+				code: 137,
+				err:  &exec.SignalError{Argv: []string{"ssh"}, Signal: syscall.SIGKILL, Code: 137},
+			},
 			wantCode: ExitTransportAfterStart,
 			wantKind: TransportAfterStart,
 		},

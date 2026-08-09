@@ -6,6 +6,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/L3DigitalNet/remote-execution/internal/exec"
 	"github.com/L3DigitalNet/remote-execution/internal/lock"
 	"github.com/L3DigitalNet/remote-execution/internal/provision"
 	"github.com/L3DigitalNet/remote-execution/internal/remote"
@@ -70,6 +71,47 @@ func classify(err error) int {
 		return remote.ExitClientFailure
 	}
 	return remote.ExitClientFailure
+}
+
+// syncExitCode maps a synchronization failure onto an exit status.
+//
+// It exists because rsync killed by a signal reaches this package as a bare
+// *exec.SignalError rather than a *sync.RsyncError, and classify's fallback —
+// "unrecognized means client failure" — would then report a transfer that was
+// killed mid-flight as a configuration fault. Only the synchronization call
+// site may make this substitution: the same error from a local fallback command
+// is a legitimate 128+N result.
+func syncExitCode(err error) int {
+	if exec.IsSignaled(err) {
+		return remote.ExitSyncFailure
+	}
+	return classify(err)
+}
+
+// failureKind names the rexec-level failure an invocation ended with, for the
+// history record. It is empty when nothing rexec owns went wrong — including
+// when the command itself exited non-zero, which is a result and not a failure
+// (spec §18.5).
+//
+// It mirrors classify's taxonomy rather than deriving from the exit code,
+// because two different conditions can share a status while meaning different
+// things to whoever reads the log.
+func failureKind(err error) string {
+	if err == nil {
+		return ""
+	}
+	if kind := remote.KindOf(err); kind != remote.FailureNone && kind != remote.RemoteExit {
+		return kind.String()
+	}
+	var pe *sync.PullError
+	if errors.As(err, &pe) {
+		return remote.ArtifactFailure.String()
+	}
+	var rse *sync.RsyncError
+	if errors.As(err, &rse) || errors.Is(err, sync.ErrUnstableTree) {
+		return remote.SyncFailure.String()
+	}
+	return remote.ClientFailure.String()
 }
 
 // rsync exit statuses that mean the remote end became unreachable rather than

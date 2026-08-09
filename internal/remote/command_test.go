@@ -229,3 +229,44 @@ func TestEnsureDirsAndRemoveThroughRealShell(t *testing.T) {
 		t.Errorf("parent directory %q was removed", root+"/ws")
 	}
 }
+
+// killedRunner stands in for an ssh client that is killed locally mid-run: it
+// discards the remote command and dies of SIGKILL instead, exercising the real
+// internal/exec signal path rather than a canned response.
+type killedRunner struct{}
+
+func (killedRunner) Run(ctx context.Context, c iexec.Cmd) (int, error) {
+	c.Argv = []string{"sh", "-c", "kill -KILL $$"}
+	return iexec.Run(ctx, c)
+}
+
+func (killedRunner) Output(ctx context.Context, c iexec.Cmd) (string, int, error) {
+	c.Argv = []string{"sh", "-c", "kill -KILL $$"}
+	return iexec.Output(ctx, c)
+}
+
+// Killing the local ssh process must not be reported as the remote program
+// exiting 137: the remote side is still running and its completion is unknown
+// (spec §18.6, AC-13).
+func TestRunReportsLocallyKilledSSHAsTransportFailure(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no POSIX shell available")
+	}
+
+	code, err := testClient(killedRunner{}).Run(context.Background(), RemoteCommand{
+		Dir:  "/remote/ws",
+		Argv: []string{"make", "test"},
+	})
+	if code != ExitTransportAfterStart {
+		t.Errorf("code = %d, want %d (ExitTransportAfterStart)", code, ExitTransportAfterStart)
+	}
+	if !IsTransportFailure(err) {
+		t.Fatalf("err = %v (kind %v), want TransportAfterStart", err, KindOf(err))
+	}
+	if !strings.Contains(err.Error(), "completion is unknown") {
+		t.Errorf("message = %q, want it to state that completion is unknown", err.Error())
+	}
+	if !iexec.IsSignaled(err) {
+		t.Errorf("err = %v, want it to wrap the signal cause", err)
+	}
+}

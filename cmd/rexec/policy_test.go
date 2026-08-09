@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/L3DigitalNet/remote-execution/internal/config"
+	"github.com/L3DigitalNet/remote-execution/internal/exec"
 	"github.com/L3DigitalNet/remote-execution/internal/lock"
 	"github.com/L3DigitalNet/remote-execution/internal/provision"
 	"github.com/L3DigitalNet/remote-execution/internal/remote"
@@ -264,5 +266,30 @@ func TestCancellationError(t *testing.T) {
 		if strings.Contains(err.Error(), "unavailable") {
 			t.Errorf("cancellation diagnostic %q must not claim the host is unavailable", err)
 		}
+	}
+}
+
+// A killed rsync reaches cmd/rexec as a bare *exec.SignalError, which classify
+// alone would read as a client fault. The synchronization call site keeps it a
+// synchronization failure; every other error still classifies normally.
+func TestSyncExitCode(t *testing.T) {
+	signaled := &exec.SignalError{Argv: []string{"rsync"}, Signal: syscall.SIGKILL, Code: 137}
+
+	tests := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"signalled rsync", fmt.Errorf("sync: rsync push: %w", signaled), remote.ExitSyncFailure},
+		{"rsync exit status", &sync.RsyncError{Argv: []string{"rsync"}, Code: 23}, remote.ExitSyncFailure},
+		{"unstable tree", sync.ErrUnstableTree, remote.ExitSyncFailure},
+		{"unrecognized", errors.New("boom"), remote.ExitClientFailure},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := syncExitCode(tc.err); got != tc.want {
+				t.Errorf("syncExitCode(%v) = %d, want %d", tc.err, got, tc.want)
+			}
+		})
 	}
 }

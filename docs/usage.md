@@ -209,6 +209,53 @@ Each `--pull` path is validated against traversal before it reaches the remote s
 
 Codes `20`-`24` are the reserved transport/client range; `rexec` never reuses them for a remote program's own exit status.
 
+## LOGGING
+
+`rexec` keeps a repository-local record of what it did, under `<repository-root>/.rexec/`:
+
+| File | Contents |
+| --- | --- |
+| `history.jsonl` | One JSON record appended per invocation. |
+| `history.jsonl.1` | The previous generation, kept after rotation. |
+| `last-run.log` | The most recent run's debug-level diagnostics, truncated at the start of every run. |
+| `.gitignore` | `*`, written on first use, so the directory ignores itself. |
+
+The directory is created on the first run and never leaves the machine: `.rexec/` is a mandatory `rsync` exclusion alongside `.git/`, so it is never synchronized to the remote host and no configuration can drop the rule. Because the directory ignores itself, adding it never dirties `git status`.
+
+Each `history.jsonl` record carries these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `ts` | Completion time, RFC 3339. |
+| `version` | The `rexec` build that produced the record. |
+| `workspace_id` | Stable per-checkout workspace identifier. |
+| `host` | The configured ssh alias; empty for a `--local` run, which selects no host. |
+| `mode` | `remote`, `local-fallback`, or `local`. |
+| `argv` | The command as supplied, before any parallelism rewriting. |
+| `rel_dir` | The caller's directory relative to the repository root. |
+| `sync_passes`, `sync_ms` | Convergence passes and their wall-clock duration. |
+| `cpus_detected` | Remote logical CPU count, `0` when detection did not run or failed. |
+| `jobs_effective` | The value exported as `REXEC_JOBS`, `0` when none was. |
+| `parallel_injected` | Whether the argv was rewritten with a concurrency option. |
+| `exec_ms` | Command wall-clock duration. |
+| `exit_code` | The status `rexec` returned. |
+| `failure_kind` | Classification of a `rexec`-level failure; empty when the invocation completed normally, including when the command itself exited non-zero. |
+| `artifacts`, `pull_ms` | Requested `--pull` paths and the retrieval duration. |
+
+Records deliberately contain no environment values, command output, file contents, or credentials.
+
+Logging is on by default and configured in either TOML file:
+
+```toml
+[logging]
+enabled = true
+history_max_bytes = 5242880
+```
+
+With `enabled = false`, nothing is written and the `.rexec/` directory is never created. `history.jsonl` is rotated to `history.jsonl.1` once it passes `history_max_bytes` (5 MiB by default), and exactly one previous generation is kept.
+
+Logging is best-effort: if the log cannot be written — an unwritable repository, a full disk — the run proceeds unaffected and the reason is reported only under `-v`.
+
 ## VS CODE INTEGRATION
 
 `rexec` needs no VS Code extension because it is an ordinary shell command. Example `.vscode/tasks.json`:

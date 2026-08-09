@@ -1,6 +1,11 @@
 // Package provision converges the remote host to rexec's declared baseline:
-// Fedora system packages, shared developer tools, and the rexec state/cache
-// roots (spec §6.3, §6.4, §27.6).
+// system packages, shared developer tools, and the rexec state/cache roots
+// (spec §6.3, §6.4, §27.6).
+//
+// Two host families are supported, selected from the detected OS by
+// [ProviderFor]: Fedora (dnf/rpm) and Debian (apt-get/dpkg). Configuration
+// declares packages per family, so one shared config can provision both, and a
+// host of an unrecognized family is refused rather than guessed at.
 //
 // This is the only rexec code path permitted to run privileged commands on the
 // remote host, so its central invariant is that no repository-provided string
@@ -10,9 +15,10 @@
 //  1. Every package and tool name is validated against the RPM name charset
 //     before it is used, so a value carrying whitespace or shell metacharacters
 //     is rejected with a diagnostic naming it — never quoted and executed.
-//  2. Privileged commands are built from a fixed argv allow-list
-//     (`sudo dnf install -y --`, `sudo dnf upgrade -y --`) with validated names
-//     appended as separate argv words. There is deliberately no generic
+//  2. Privileged commands are built from a fixed per-family argv allow-list —
+//     `sudo dnf {install,upgrade} -y` on Fedora; `sudo apt-get update` and
+//     `sudo apt-get install -y [--only-upgrade]` on Debian — with validated
+//     names appended as separate argv words. There is deliberately no generic
 //     `sudo_command` escape hatch (spec §14.3), and configured tool probes run
 //     unprivileged only.
 //
@@ -25,6 +31,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 
@@ -38,8 +45,9 @@ var (
 	// name. It is the defense-in-depth check that runs before shell quoting.
 	ErrInvalidName = errors.New("provision: invalid requirement name")
 
-	// ErrUnsupportedOS reports a remote host that is not Fedora. The Fedora
-	// provider refuses to mutate such a host.
+	// ErrUnsupportedOS reports a remote host belonging to no supported family,
+	// or one handed to a provider of a different family. Providers refuse to
+	// mutate such a host.
 	ErrUnsupportedOS = errors.New("provision: unsupported remote OS")
 
 	// ErrOSReleaseUnreadable reports that /etc/os-release could not be read or
@@ -59,6 +67,45 @@ var (
 // FedoraID is the /etc/os-release ID value the Fedora provider requires.
 const FedoraID = "fedora"
 
+// DebianID is the /etc/os-release ID value of Debian proper. Derivatives such
+// as Ubuntu carry their own ID and declare ID_LIKE=debian instead.
+const DebianID = "debian"
+
+// Family is the host family a provider knows how to provision. It is derived
+// from the detected OS, never configured: a user cannot assert that a host is
+// Debian and thereby aim apt-get at it.
+type Family string
+
+const (
+	// FamilyFedora is provisioned with dnf and rpm.
+	FamilyFedora Family = "fedora"
+
+	// FamilyDebian is provisioned with apt-get and dpkg-query.
+	FamilyDebian Family = "debian"
+)
+
+// FamilyFor maps a detected OS onto the provider family that owns it.
+//
+// Debian derivatives are recognized through ID_LIKE, which is how Ubuntu, Linux
+// Mint and Raspberry Pi OS identify themselves; matching on ID alone would
+// refuse hosts whose package manager rexec fully understands. An OS matching
+// neither family yields ErrUnsupportedOS.
+func FamilyFor(info OSInfo) (Family, error) {
+	switch info.ID {
+	case FedoraID:
+		return FamilyFedora, nil
+	case DebianID:
+		return FamilyDebian, nil
+	}
+	if slices.Contains(info.IDLike, DebianID) {
+		return FamilyDebian, nil
+	}
+	if slices.Contains(info.IDLike, FedoraID) {
+		return FamilyFedora, nil
+	}
+	return "", fmt.Errorf("%w: %s", ErrUnsupportedOS, info)
+}
+
 // OSInfo describes the remote distribution as reported by /etc/os-release.
 type OSInfo struct {
 	// ID is the machine-readable distribution id (e.g. "fedora").
@@ -67,6 +114,11 @@ type OSInfo struct {
 	// VersionID is the machine-readable release (e.g. "44"). It may be empty
 	// on rolling distributions.
 	VersionID string
+
+	// IDLike lists the distributions this one is derived from, from the
+	// ID_LIKE field (e.g. ["debian"] on Ubuntu). It is how derivatives are
+	// matched to a provider family.
+	IDLike []string
 
 	// PrettyName is the human-readable name used in reports.
 	PrettyName string
@@ -102,8 +154,18 @@ type Tool struct {
 // user and repository provisioning configuration (spec §6.4) plus the rexec
 // directory roots that setup must create.
 type Requirements struct {
-	// Packages are Fedora system package names, in declaration order.
+	// Packages is every declared package across all families, in first-seen
+	// order. It exists for reporting ("N package(s) declared") and is NOT what
+	// planning consumes: use PackagesFor, which selects the list matching the
+	// detected host family. RequirementsFrom derives it; a hand-built
+	// Requirements may leave it nil.
 	Packages []string
+
+	// FedoraPackages are dnf package names, in declaration order.
+	FedoraPackages []string
+
+	// DebianPackages are apt package names, in declaration order.
+	DebianPackages []string
 
 	// Tools are shared CLI requirements, ordered by name.
 	Tools []Tool
@@ -123,12 +185,17 @@ type Requirements struct {
 // to the RPM-name charset.
 func RequirementsFrom(cfg config.ProvisionConfig, dirs ...string) (Requirements, error) {
 	req := Requirements{
-		Packages:    append([]string(nil), cfg.Fedora.Packages...),
-		Directories: append([]string(nil), dirs...),
+		FedoraPackages: slices.Clone(cfg.Fedora.Packages),
+		DebianPackages: slices.Clone(cfg.Debian.Packages),
+		Directories:    slices.Clone(dirs),
 	}
-	if err := ValidateNames(req.Packages); err != nil {
+	if err := ValidateNames(req.FedoraPackages); err != nil {
 		return Requirements{}, err
 	}
+	if err := ValidateNames(req.DebianPackages); err != nil {
+		return Requirements{}, err
+	}
+	req.Packages = unionPackages(req.FedoraPackages, req.DebianPackages)
 
 	// Tool order follows the sorted key set: the configuration is a map, and
 	// unstable ordering would make plans, reports and tests nondeterministic.
@@ -144,6 +211,40 @@ func RequirementsFrom(cfg config.ProvisionConfig, dirs ...string) (Requirements,
 		req.Tools = append(req.Tools, Tool{Name: name, Probe: cfg.Tools[name].Probe})
 	}
 	return req, nil
+}
+
+// PackagesFor selects the package list that applies to family, and reports the
+// declared packages belonging to the other families.
+//
+// Skipped packages are returned rather than dropped so that callers can report
+// them: a configuration shared between a Fedora and a Debian host declares both
+// lists, and silently ignoring half of it would hide a typo in the unused half.
+func (r Requirements) PackagesFor(family Family) (selected, skipped []string) {
+	switch family {
+	case FamilyFedora:
+		return slices.Clone(r.FedoraPackages), slices.Clone(r.DebianPackages)
+	case FamilyDebian:
+		return slices.Clone(r.DebianPackages), slices.Clone(r.FedoraPackages)
+	default:
+		return nil, unionPackages(r.FedoraPackages, r.DebianPackages)
+	}
+}
+
+// unionPackages concatenates package lists, preserving first-seen order and
+// dropping duplicates that families declare in common (e.g. "rsync").
+func unionPackages(lists ...[]string) []string {
+	var out []string
+	seen := map[string]struct{}{}
+	for _, list := range lists {
+		for _, pkg := range list {
+			if _, ok := seen[pkg]; ok {
+				continue
+			}
+			seen[pkg] = struct{}{}
+			out = append(out, pkg)
+		}
+	}
+	return out
 }
 
 // ValidateName reports whether name is usable as a package or tool name.
@@ -192,8 +293,16 @@ func isNameByte(c byte) bool {
 // is what --check reports (spec §6.3, AC-26).
 type Plan struct {
 	// OS is the distribution observed during planning. Apply refuses a Plan
-	// whose OS is not Fedora.
+	// whose OS does not belong to the applying provider's family.
 	OS OSInfo
+
+	// Family is the provider family that produced this plan.
+	Family Family
+
+	// SkippedPackages are declared packages belonging to another family, which
+	// this host neither needs nor can install. They are reported, never
+	// silently dropped.
+	SkippedPackages []string
 
 	// MissingPackages are declared packages that `rpm -q` did not find.
 	MissingPackages []string
@@ -253,7 +362,7 @@ type ApplyOptions struct {
 type CheckKind string
 
 const (
-	// CheckPackage is a Fedora system package requirement.
+	// CheckPackage is a system package requirement.
 	CheckPackage CheckKind = "package"
 
 	// CheckTool is a shared developer CLI requirement.
@@ -310,6 +419,9 @@ func ParseOSRelease(content string) (OSInfo, error) {
 			info.ID = value
 		case "VERSION_ID":
 			info.VersionID = value
+		case "ID_LIKE":
+			// ID_LIKE is a space-separated list, ordered most-similar first.
+			info.IDLike = strings.Fields(value)
 		case "PRETTY_NAME":
 			info.PrettyName = value
 		}
@@ -327,7 +439,7 @@ func unquoteOSReleaseValue(v string) string {
 	return v
 }
 
-// ParsePackageQuery interprets the stdout of
+// ParseRPMQuery interprets the stdout of
 // `rpm -q --qf '%{NAME}\n' -- <packages...>` and splits requested into the
 // installed and missing sets, preserving request order.
 //
@@ -335,7 +447,7 @@ func unquoteOSReleaseValue(v string) string {
 // name as the only token on a line, while rpm's failure line for an absent
 // package ("package foo is not installed") contains spaces and therefore never
 // matches a requested name.
-func ParsePackageQuery(out string, requested []string) (satisfied, missing []string) {
+func ParseRPMQuery(out string, requested []string) (satisfied, missing []string) {
 	present := make(map[string]bool, len(requested))
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
@@ -343,6 +455,37 @@ func ParsePackageQuery(out string, requested []string) (satisfied, missing []str
 			continue
 		}
 		present[line] = true
+	}
+	for _, pkg := range requested {
+		if present[pkg] {
+			satisfied = append(satisfied, pkg)
+			continue
+		}
+		missing = append(missing, pkg)
+	}
+	return satisfied, missing
+}
+
+// ParseDpkgQuery interprets the stdout of
+// `dpkg-query -W -f='${Package} ${db:Status-Status}\n' <packages...>` and
+// splits requested into the installed and missing sets, preserving request
+// order.
+//
+// The contract mirrors ParseRPMQuery, with one Debian-specific trap handled
+// explicitly: dpkg keeps a record for a package that was removed but not
+// purged, and `-W` still lists it. Only the status word "installed" counts as
+// present; "config-files", "half-installed" and the rest are drift that must be
+// reinstalled. Lines for unknown packages go to stderr and never reach this
+// parser, and dpkg-query's non-zero exit for them is an expected observation
+// rather than a failure.
+func ParseDpkgQuery(out string, requested []string) (satisfied, missing []string) {
+	present := make(map[string]bool, len(requested))
+	for _, line := range strings.Split(out, "\n") {
+		name, status, ok := strings.Cut(strings.TrimSpace(line), " ")
+		if !ok {
+			continue
+		}
+		present[name] = strings.TrimSpace(status) == "installed"
 	}
 	for _, pkg := range requested {
 		if present[pkg] {

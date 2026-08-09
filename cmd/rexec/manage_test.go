@@ -310,18 +310,45 @@ func TestCmdDoctorReportsAConvergedProvisioningPlan(t *testing.T) {
 	}
 }
 
-// A plan that cannot be computed is reported as one failed check rather than
-// aborting the whole report.
-func TestCmdDoctorReportsAnUnplannableHost(t *testing.T) {
+// An unsupported distribution is reported as one failed check rather than
+// aborting the whole report, and it names what was detected.
+func TestCmdDoctorReportsAnUnsupportedHost(t *testing.T) {
 	p := newInproc(t)
-	t.Setenv("REXEC_TEST_OS_ID", "debian")
+	t.Setenv("REXEC_TEST_OS_ID", "arch")
 
 	if code := run([]string{"doctor"}); code != remote.ExitClientFailure {
 		t.Errorf("exit status = %d, want %d (ExitClientFailure)", code, remote.ExitClientFailure)
 	}
 	stdout, _ := p.output()
-	if !strings.Contains(stdout, "[fail] provisioning plan") {
-		t.Errorf("doctor report = %q, want the plan failure", stdout)
+	if !strings.Contains(stdout, "[fail] provisioning provider") {
+		t.Errorf("doctor report = %q, want the provider failure", stdout)
+	}
+	if !strings.Contains(stdout, `arch`) {
+		t.Errorf("doctor report = %q, want the detected distribution named", stdout)
+	}
+}
+
+// A Debian host must be dispatched to the Debian provider, and the declared
+// requirement count must be the family's own list rather than the cross-family
+// union.
+func TestCmdDoctorUsesTheDetectedFamily(t *testing.T) {
+	p := newInproc(t)
+	t.Setenv("REXEC_TEST_OS_ID", "debian")
+	t.Setenv("REXEC_TEST_DPKG_OUT", "build-essential installed\n")
+	p.hostConfig(t, "\n[provision.fedora]\npackages = [\"gcc-c++\"]\n\n[provision.debian]\npackages = [\"build-essential\"]\n")
+
+	if code := run([]string{"doctor"}); code != 0 {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	stdout, _ := p.output()
+	for _, want := range []string{
+		"declared requirements: 1 package(s), 0 tool(s) for debian",
+		"not applicable on this host family: gcc-c++",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("doctor report = %q, want a line containing %q", stdout, want)
+		}
 	}
 }
 
@@ -530,12 +557,36 @@ func TestCmdSetupRequiresAReachableHost(t *testing.T) {
 	}
 }
 
-func TestCmdSetupReportsAnUnplannableHost(t *testing.T) {
-	newInproc(t)
-	t.Setenv("REXEC_TEST_OS_ID", "debian")
+func TestCmdSetupRefusesAnUnsupportedHost(t *testing.T) {
+	p := newInproc(t)
+	t.Setenv("REXEC_TEST_OS_ID", "arch")
 
 	if code := run([]string{"setup"}); code != remote.ExitClientFailure {
 		t.Errorf("exit status = %d, want %d (ExitClientFailure)", code, remote.ExitClientFailure)
+	}
+	_, stderr := p.output()
+	if !strings.Contains(stderr, "arch") {
+		t.Errorf("stderr = %q, want the detected distribution named", stderr)
+	}
+}
+
+// Setup on a Debian host plans with the Debian provider, and packages declared
+// for another family are reported as skipped rather than silently dropped.
+func TestCmdSetupUsesTheDetectedFamily(t *testing.T) {
+	p := newInproc(t)
+	t.Setenv("REXEC_TEST_OS_ID", "debian")
+	t.Setenv("REXEC_TEST_DPKG_OUT", "build-essential installed\n")
+	p.hostConfig(t, "\n[provision.fedora]\npackages = [\"gcc-c++\"]\n\n[provision.debian]\npackages = [\"build-essential\"]\n")
+
+	if code := run([]string{"setup", "--check"}); code != 0 {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0 (converged)\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	stdout, _ := p.output()
+	for _, want := range []string{"debian family", "not applicable on this host family: gcc-c++", "converged"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("setup report = %q, want a line containing %q", stdout, want)
+		}
 	}
 }
 

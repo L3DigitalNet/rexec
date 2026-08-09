@@ -195,6 +195,7 @@ CONFIGURATION
                      ($XDG_CONFIG_HOME/rexec/config.toml when that variable is set)
   repository config  <repository-root>/.rexec.toml
   exclude rules      <repository-root>/.rexecignore
+  execution log      <repository-root>/.rexec/ (history.jsonl, last-run.log)
   precedence         built-in defaults < user config < repository config < command line
 
   rexec config init writes an annotated starter file with every key and its default.
@@ -361,6 +362,12 @@ project need remotely", and is meant to be committed. Write either one with:
 
 The user config spells the top table [default] and the repository config spells it
 [remote]; both files accept either spelling.
+
+System packages are declared per host family, in [provision.fedora] and
+[provision.debian]. rexec detects the remote distribution (Fedora, or Debian and its
+derivatives such as Ubuntu) and installs only the matching list; packages declared for
+the other family are reported as not applicable rather than installed or silently
+dropped. Declare both lists when a repository must build on either family.
 
 ----------------------------------------------------------------------------------------
 USER CONFIG: ~/.config/rexec/config.toml
