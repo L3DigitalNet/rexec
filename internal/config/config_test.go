@@ -206,6 +206,122 @@ func indexOf(haystack, needle string) int {
 	return -1
 }
 
+// TestLoad_AllFieldsSet exercises every remaining raw-config field that
+// TestLoad_UserOnly/RepoOnly/Precedence do not touch: the rest of [ssh]
+// and [execution], remote_state_root/remote_cache_root/fallback_to_local
+// in [default], and provision.enabled/provision.tools. Without this,
+// mergeInto and mergeSection each leave several "sec.Field != nil" true
+// branches unexercised since the other tests only ever set a subset.
+func TestLoad_AllFieldsSet(t *testing.T) {
+	dir := t.TempDir()
+	userPath := writeFile(t, dir, "config.toml", `
+[default]
+remote_state_root = "/custom/state"
+remote_cache_root = "/custom/cache"
+fallback_to_local = false
+
+[ssh]
+batch_mode = false
+server_alive_interval_seconds = 30
+server_alive_count_max = 6
+
+[execution]
+auto_parallel = false
+
+[provision]
+enabled = false
+
+[provision.tools]
+uv = { probe = "uv --version" }
+`)
+
+	got, err := Load(userPath, dir)
+	if err != nil {
+		t.Fatalf("Load: unexpected error: %v", err)
+	}
+
+	if got.RemoteStateRoot != "/custom/state" {
+		t.Errorf("RemoteStateRoot = %q, want /custom/state", got.RemoteStateRoot)
+	}
+	if got.RemoteCacheRoot != "/custom/cache" {
+		t.Errorf("RemoteCacheRoot = %q, want /custom/cache", got.RemoteCacheRoot)
+	}
+	if got.FallbackToLocal != false {
+		t.Errorf("FallbackToLocal = %v, want false", got.FallbackToLocal)
+	}
+	if got.SSH.BatchMode != false {
+		t.Errorf("SSH.BatchMode = %v, want false", got.SSH.BatchMode)
+	}
+	if got.SSH.ServerAliveIntervalSeconds != 30 {
+		t.Errorf("SSH.ServerAliveIntervalSeconds = %d, want 30", got.SSH.ServerAliveIntervalSeconds)
+	}
+	if got.SSH.ServerAliveCountMax != 6 {
+		t.Errorf("SSH.ServerAliveCountMax = %d, want 6", got.SSH.ServerAliveCountMax)
+	}
+	if got.Execution.AutoParallel != false {
+		t.Errorf("Execution.AutoParallel = %v, want false", got.Execution.AutoParallel)
+	}
+	if got.Provision.Enabled != false {
+		t.Errorf("Provision.Enabled = %v, want false", got.Provision.Enabled)
+	}
+	want := ToolRequirement{Probe: "uv --version"}
+	if got.Provision.Tools["uv"] != want {
+		t.Errorf("Provision.Tools[uv] = %+v, want %+v", got.Provision.Tools["uv"], want)
+	}
+}
+
+// TestLoad_ProvisionToolsMergeIntoExisting exercises the branch of
+// mergeInto's provision.tools merge where dst.Provision.Tools is already
+// non-nil (set by Defaults() or an earlier layer), so the map is updated
+// in place rather than allocated.
+func TestLoad_ProvisionToolsMergeIntoExisting(t *testing.T) {
+	dir := t.TempDir()
+	userPath := writeFile(t, dir, "config.toml", `
+[provision.tools]
+uv = { probe = "uv --version" }
+`)
+	writeFile(t, dir, ".rexec.toml", `
+[provision.tools]
+ruff = { probe = "ruff --version" }
+`)
+
+	got, err := Load(userPath, dir)
+	if err != nil {
+		t.Fatalf("Load: unexpected error: %v", err)
+	}
+	if got.Provision.Tools["uv"] != (ToolRequirement{Probe: "uv --version"}) {
+		t.Errorf("Provision.Tools[uv] = %+v, want probe uv --version", got.Provision.Tools["uv"])
+	}
+	if got.Provision.Tools["ruff"] != (ToolRequirement{Probe: "ruff --version"}) {
+		t.Errorf("Provision.Tools[ruff] = %+v, want probe ruff --version", got.Provision.Tools["ruff"])
+	}
+}
+
+// TestLoad_UnreadableFile covers decodeFile's read-error branch that is
+// not os.ErrNotExist (line 111): a file that exists but cannot be opened
+// for reading. Skipped when running as root, since root bypasses Unix
+// permission bits and the read would unexpectedly succeed.
+func TestLoad_UnreadableFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: permission bits do not block reads")
+	}
+	dir := t.TempDir()
+	userPath := writeFile(t, dir, "config.toml", `[default]
+host = "x"`)
+	if err := os.Chmod(userPath, 0o000); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	defer func() { _ = os.Chmod(userPath, 0o600) }() // allow t.TempDir() cleanup to remove it
+
+	_, err := Load(userPath, dir)
+	if err == nil {
+		t.Fatal("Load: expected error for unreadable file, got nil")
+	}
+	if got := err.Error(); !contains(got, userPath) {
+		t.Errorf("Load error %q does not name the unreadable file %q", got, userPath)
+	}
+}
+
 func TestDefaults(t *testing.T) {
 	d := Defaults()
 	if d.Host != "worker" {

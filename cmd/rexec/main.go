@@ -18,6 +18,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -39,6 +40,12 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "rexec: %v\n", err)
 		fmt.Fprint(os.Stderr, usageText)
 		return exitUsage
+	}
+	// Help is a request, not an error: it goes to stdout and exits 0, so that
+	// `rexec --help | less` works and a script can tell it from a usage mistake.
+	if inv.opts.help {
+		printHelpFor(os.Stdout, inv)
+		return 0
 	}
 	if inv.opts.version {
 		fmt.Println("rexec " + version)
@@ -81,10 +88,29 @@ func dispatch(ctx context.Context, inv invocation) (int, error) {
 		return cmdPath(ctx, inv)
 	case "clean":
 		return cmdClean(ctx, inv)
+	case "config":
+		return cmdConfigInit(ctx, inv)
+	case "help":
+		printHelpFor(os.Stdout, inv)
+		return 0, nil
 	default:
 		// parse rejects unknown subcommands; reaching here is a routing defect.
 		return exitUsage, usagef("unknown subcommand %q", inv.sub)
 	}
+}
+
+// printHelpFor renders the help an invocation asked for: one topic, one
+// subcommand's own page, or the overview.
+func printHelpFor(w io.Writer, inv invocation) {
+	if inv.sub == "help" || inv.sub == "" {
+		if topic, ok := lookupTopic(inv.topic); ok {
+			printTopic(w, topic)
+			return
+		}
+		printHelp(w)
+		return
+	}
+	printSubcommandHelp(w, inv.sub)
 }
 
 // newLogHandler builds the diagnostic handler. Diagnostics go to stderr and are

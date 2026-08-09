@@ -3,6 +3,7 @@ package lock
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -69,6 +70,53 @@ func TestAcquire_ReleaseThenReacquire(t *testing.T) {
 	}
 	if err := second.Release(); err != nil {
 		t.Errorf("Release() error: %v", err)
+	}
+}
+
+// TestAcquire_MkdirAllFails covers the "create lock directory" error path:
+// the lock directory does not exist yet and its parent lacks write
+// permission, so os.MkdirAll cannot create it. Skipped when running as
+// root, since root bypasses Unix permission bits.
+func TestAcquire_MkdirAllFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: permission bits do not block directory creation")
+	}
+	parent := t.TempDir()
+	readonlyParent := filepath.Join(parent, "ro")
+	if err := os.Mkdir(readonlyParent, 0o500); err != nil { // #nosec G302 -- deliberately read-only+exec, no write bit, to force MkdirAll to fail.
+		t.Fatalf("Mkdir: %v", err)
+	}
+	defer func() { _ = os.Chmod(readonlyParent, 0o700) }() // #nosec G302 -- restoring the write bit for t.TempDir() cleanup, not a production permission.
+
+	// The lock's directory ("ro/sub") does not exist yet, and readonlyParent
+	// lacks the write bit, so MkdirAll fails creating "sub" inside it.
+	path := filepath.Join(readonlyParent, "sub", "workspace.lock")
+
+	_, err := Acquire(context.Background(), path, false)
+	if err == nil {
+		t.Fatal("Acquire() with an unwritable lock-directory parent: expected error, got nil")
+	}
+}
+
+// TestAcquire_TryLockOpenFails covers TryLock's own error path (distinct
+// from the MkdirAll path above): the lock directory already exists, so
+// MkdirAll is a no-op, but the directory lacks write permission, so flock
+// cannot create/open the lock file itself. Skipped when running as root.
+func TestAcquire_TryLockOpenFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: permission bits do not block file creation")
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o500); err != nil { // #nosec G302 -- deliberately read-only+exec, no write bit, to force flock's file-create to fail.
+		t.Fatalf("Chmod: %v", err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o700) }() // #nosec G302 -- restoring the write bit for t.TempDir() cleanup, not a production permission.
+
+	path := filepath.Join(dir, "workspace.lock")
+
+	_, err := Acquire(context.Background(), path, false)
+	if err == nil {
+		t.Fatal("Acquire() with an unwritable lock directory: expected error, got nil")
 	}
 }
 

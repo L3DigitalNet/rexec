@@ -18,15 +18,23 @@ rexec <subcommand> [options]
 
 ## INSTALLATION
 
-```bash
-go install ./cmd/rexec
-```
-
-This installs `rexec` into `$(go env GOBIN)` (or `$(go env GOPATH)/bin`); make sure that directory is on `PATH`. Building directly is also supported:
+Clone the repository, build, and symlink the binary onto `PATH`:
 
 ```bash
-go build ./cmd/rexec
+git clone git@github.com:L3DigitalNet/remote-execution.git
+cd remote-execution
+make build
+mkdir -p ~/.local/bin
+ln -sf "$PWD/bin/rexec" ~/.local/bin/rexec
 ```
+
+Make sure `~/.local/bin` is on `PATH`. Update with `git pull && make build`; `rexec --version` reports the release version. Machines without a clone or a Go toolchain can instead download a versioned binary (linux-amd64, darwin-arm64) with a checksum from GitHub Releases and install it under the plain `rexec` name:
+
+```bash
+install -m 0755 rexec-v0.1.0-linux-amd64 ~/.local/bin/rexec
+```
+
+`go install ./cmd/rexec` also remains available as a from-source path.
 
 ## CONFIGURATION
 
@@ -35,6 +43,8 @@ go build ./cmd/rexec
 ```text
 built-in defaults < user config (~/.config/rexec/config.toml) < repository config (.rexec.toml) < CLI arguments
 ```
+
+`rexec config init` writes an annotated starter file with every key, its default, and a one-line explanation; `rexec config init --repo` writes the repository file. `rexec help config` prints that same complete reference without writing anything, so a copied binary carries the configuration documentation with it.
 
 ### User configuration — `~/.config/rexec/config.toml`
 
@@ -139,6 +149,7 @@ Because a remote `rexec` invocation is still just an ordinary shell command with
 | `--no-wait` | Fail immediately when the workspace lock is held instead of waiting. |
 | `-v`, `-vv` | Info- and debug-level diagnostics on stderr. |
 | `--version` | Print the rexec version and exit. |
+| `-h`, `--help` | Print the built-in manual on stdout and exit `0`; also valid after a subcommand. |
 
 `--remote-only` and `--local` are mutually exclusive.
 
@@ -163,6 +174,14 @@ Prints the remote workspace path for the current repository.
 ### `rexec clean [--cache|--all]`
 
 Removes remote workspace state. `--cache` clears cached artifacts only; `--all` removes the full remote workspace for this repository.
+
+### `rexec config init [--repo] [--force]`
+
+Writes an annotated starter configuration file and prints the path written. Without `--repo` the target is `~/.config/rexec/config.toml` (or the equivalent under `XDG_CONFIG_HOME`), created with its parent directories as needed; with `--repo` it is `.rexec.toml` at the discovered repository root, which requires the current directory to be inside a Git repository. An existing file is never replaced unless `--force` is given. Every key appears with its built-in default and a one-line explanation, and only `host` is active, so the file doubles as the reference.
+
+### `rexec help [topic]`
+
+Prints the built-in manual on stdout. `rexec --help` and `rexec -h` print the same overview, and `rexec <subcommand> --help` prints that subcommand's own page. Deep-dive topics are `config`, `ignore`, `parallel`, `caches`, and `exit-codes` — for example `rexec help parallel` for the automatic-parallelism rules. The manual is embedded in the binary, so it works with no repository, no network, and no documentation checkout.
 
 ## ARTIFACT PULL
 
@@ -216,4 +235,4 @@ Codes `20`-`24` are the reserved transport/client range; `rexec` never reuses th
 
 ## SEE ALSO
 
-`docs/remote-execution.md` (full specification), `docs/handoff/architecture.md` (package structure).
+`rexec --help` and `rexec help <topic>` (the manual embedded in the binary), `docs/remote-execution.md` (full specification), `docs/handoff/architecture.md` (package structure).

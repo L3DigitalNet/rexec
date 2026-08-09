@@ -584,6 +584,107 @@ func TestTransportErrorMessageStatesUnknownCompletion(t *testing.T) {
 	}
 }
 
+// TestClientDefaultsToExecRunner exercises runner()'s nil-Runner branch and
+// execRunner's Run/Output methods, which every other test bypasses by
+// injecting a fakeRunner. It runs a real, harmless local command rather than
+// contacting ssh, since execRunner just forwards to internal/exec.
+func TestClientDefaultsToExecRunner(t *testing.T) {
+	t.Parallel()
+
+	c := &Client{Host: "unused"}
+	r := c.runner()
+	if _, ok := r.(execRunner); !ok {
+		t.Fatalf("runner() = %T, want execRunner (nil Client.Runner)", r)
+	}
+
+	code, err := r.Run(context.Background(), exec.Cmd{Argv: []string{"sh", "-c", "exit 0"}})
+	if err != nil || code != 0 {
+		t.Fatalf("execRunner.Run() = (%d, %v), want (0, nil)", code, err)
+	}
+
+	out, code, err := r.Output(context.Background(), exec.Cmd{Argv: []string{"sh", "-c", "echo hi"}})
+	if err != nil || code != 0 {
+		t.Fatalf("execRunner.Output() = (%q, %d, %v), want (_, 0, nil)", out, code, err)
+	}
+	if strings.TrimSpace(out) != "hi" {
+		t.Fatalf("execRunner.Output() stdout = %q, want %q", out, "hi")
+	}
+}
+
+func TestPreflightTimeoutClampsBelowMinimum(t *testing.T) {
+	t.Parallel()
+
+	// ConnectTimeoutSeconds is not clamped to non-negative by this type, so a
+	// negative value (unreachable through normal config validation, but not
+	// forbidden by the struct itself) drives the grace sum below the floor.
+	c := &Client{Host: "h", SSH: config.SSHConfig{ConnectTimeoutSeconds: -10}}
+	if got := c.preflightTimeout(); got != preflightMinTimeout {
+		t.Fatalf("preflightTimeout() = %v, want the %v floor", got, preflightMinTimeout)
+	}
+}
+
+func TestEnsureDirsClassificationTransportAfterStartFromCancellation(t *testing.T) {
+	t.Parallel()
+
+	// runControl's generic err != nil branch (as opposed to IsStartFailure) is
+	// only reachable via a non-StartError failure such as cancellation.
+	f := &fakeRunner{responses: []response{{
+		code: exec.ExitUnknown,
+		err:  &exec.CancelError{Argv: []string{"ssh"}, Err: context.Canceled},
+	}}}
+	err := testClient(f).EnsureDirs(context.Background(), "/state/ws")
+	if KindOf(err) != TransportAfterStart {
+		t.Fatalf("kind = %v (err %v), want TransportAfterStart", KindOf(err), err)
+	}
+}
+
+func TestEnsureDirsClassificationOmitsDetailWhenStderrEmpty(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeRunner{responses: []response{{code: 1}}} // no stderr text
+	err := testClient(f).EnsureDirs(context.Background(), "/state/ws")
+	if KindOf(err) != RemoteExit {
+		t.Fatalf("kind = %v, want RemoteExit", KindOf(err))
+	}
+	var re *Error
+	if !errors.As(err, &re) {
+		t.Fatalf("err = %v, want *Error", err)
+	}
+	if got := re.Err.Error(); got != "remote command exited 1" {
+		t.Fatalf("message = %q, want %q (no detail suffix for empty stderr)", got, "remote command exited 1")
+	}
+}
+
+func TestFailureKindStringCoversEveryKind(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		kind FailureKind
+		want string
+	}{
+		{FailureNone, "none"},
+		{RemoteExit, "remote-exit"},
+		{ArtifactFailure, "artifact-failure"},
+		{LocalFallbackExit, "local-fallback-exit"},
+		{FailureKind(999), "unknown(999)"},
+	}
+	for _, tc := range tests {
+		if got := tc.kind.String(); got != tc.want {
+			t.Errorf("FailureKind(%d).String() = %q, want %q", int(tc.kind), got, tc.want)
+		}
+	}
+}
+
+func TestErrorMessageIncludesWrappedCause(t *testing.T) {
+	t.Parallel()
+
+	err := &Error{Kind: ClientFailure, Op: "run", Host: "worker", Err: errors.New("boom")}
+	got := err.Error()
+	if !strings.Contains(got, "boom") {
+		t.Fatalf("Error() = %q, want it to include the wrapped cause", got)
+	}
+}
+
 func TestErrorUnwrap(t *testing.T) {
 	cause := errors.New("cause")
 	err := &Error{Kind: ClientFailure, Op: "run", Host: "h", Err: cause}

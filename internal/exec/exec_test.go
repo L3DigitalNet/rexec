@@ -306,6 +306,117 @@ func TestDirSetsWorkingDirectory(t *testing.T) {
 	}
 }
 
+// TestErrorMessagesIncludeArgvAndCause exercises the Error() formatting for
+// both wrapper types directly, since Run's error paths only ever surface
+// *StartError/*CancelError through errors.As and never call Error() itself.
+func TestErrorMessagesIncludeArgvAndCause(t *testing.T) {
+	t.Parallel()
+
+	startErr := &exec.StartError{Argv: []string{"nope", "-x"}, Err: errors.New("boom")}
+	if got := startErr.Error(); !strings.Contains(got, "nope -x") || !strings.Contains(got, "boom") {
+		t.Fatalf("StartError.Error() = %q, want it to contain argv and cause", got)
+	}
+	if !errors.Is(startErr.Unwrap(), startErr.Err) {
+		t.Fatalf("StartError.Unwrap() = %v, want %v", startErr.Unwrap(), startErr.Err)
+	}
+
+	cancelErr := &exec.CancelError{Argv: []string{"sleep", "5"}}
+	cancelErr.Err = context.Canceled
+	if got := cancelErr.Error(); !strings.Contains(got, "sleep 5") || !strings.Contains(got, "context canceled") {
+		t.Fatalf("CancelError.Error() = %q, want it to contain argv and cause", got)
+	}
+	if !errors.Is(cancelErr.Unwrap(), context.Canceled) {
+		t.Fatalf("CancelError.Unwrap() = %v, want context.Canceled", cancelErr.Unwrap())
+	}
+}
+
+// TestRunSignalExitMapsTo128PlusN exercises exitCode's signal branch: a child
+// that kills itself must be reported via the shell's 128+N convention, not
+// the -1 that ProcessState.ExitCode gives for signalled processes.
+func TestRunSignalExitMapsTo128PlusN(t *testing.T) {
+	t.Parallel()
+
+	var out strings.Builder
+	code, err := exec.Run(context.Background(), exec.Cmd{
+		Argv:   []string{"sh", "-c", "kill -TERM $$"},
+		Stdout: &out,
+		Stderr: &out,
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil for a command that ran (even if signalled)", err)
+	}
+	const wantSIGTERM = 128 + 15
+	if code != wantSIGTERM {
+		t.Fatalf("Run() code = %d, want %d (128+SIGTERM)", code, wantSIGTERM)
+	}
+}
+
+// TestRunDefaultsOutputToOSStreams exercises command()'s nil-Stdout branch (the
+// nil-Stderr branch happens to already be covered by other tests' zero
+// values), by leaving both writers unset and relying on a silent command so
+// the test's own output stays clean.
+func TestRunDefaultsOutputToOSStreams(t *testing.T) {
+	t.Parallel()
+
+	code, err := exec.Run(context.Background(), exec.Cmd{
+		Argv: []string{"sh", "-c", "exit 0"},
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("Run() = (%d, %v), want (0, nil)", code, err)
+	}
+}
+
+// TestRunCancellationWithStdinSignalsProcessOnly exercises terminate's
+// non-group branch: when Stdin is wired the child stays in the caller's
+// process group (so background jobs don't raise SIGTTIN on tty reads), so
+// cancellation must signal the process directly rather than the group.
+func TestRunCancellationWithStdinSignalsProcessOnly(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	out := newLineWriter()
+	type result struct {
+		code int
+		err  error
+	}
+	results := make(chan result, 1)
+	go func() {
+		code, err := exec.Run(ctx, exec.Cmd{
+			// A non-nil, already-exhausted Stdin lets the input-copy goroutine
+			// finish immediately (EOF) while the child itself blocks in sleep,
+			// so Wait() isn't held up waiting on stdin plumbing.
+			Argv:   []string{"sh", "-c", "echo started; sleep 300"},
+			Stdin:  strings.NewReader(""),
+			Stdout: out,
+			Stderr: out,
+		})
+		results <- result{code, err}
+	}()
+
+	select {
+	case <-out.writes:
+	case <-time.After(10 * time.Second):
+		t.Fatal("child never reported that it started")
+	}
+
+	start := time.Now()
+	cancel()
+
+	select {
+	case got := <-results:
+		if elapsed := time.Since(start); elapsed > 10*time.Second {
+			t.Fatalf("Run() returned %v after cancellation, want prompt termination", elapsed)
+		}
+		if !exec.IsCancel(got.err) {
+			t.Fatalf("Run() error = %v, want a cancellation error", got.err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("Run() did not return after cancellation")
+	}
+}
+
 func TestRunInvalidDirIsStartFailure(t *testing.T) {
 	t.Parallel()
 

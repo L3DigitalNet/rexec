@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -10,11 +11,14 @@ import (
 	"github.com/L3DigitalNet/remote-execution/internal/safety"
 )
 
-// usageText is printed after any command-line error and by `rexec help`.
+// usageText is the short reminder printed to stderr after a command-line error.
+// The full manual lives in help.go and is reached with --help, which prints to
+// stdout and exits 0; this text exists only to orient someone who mistyped.
 const usageText = `usage:
   rexec [options] -- <command> [args...]
   rexec [options] --shell '<expression>'
   rexec <subcommand> [options]
+  rexec help [topic]
 
 subcommands:
   setup [--check|--upgrade]   converge the remote host to the declared baseline
@@ -22,6 +26,8 @@ subcommands:
   sync                        synchronize the workspace without executing
   path                        print the remote workspace path
   clean [--cache|--all]       remove remote workspace state
+  config init [--repo]        write an annotated starter configuration file
+  help [topic]                print the full manual, or one topic
 
 options:
   --remote-only        require remote execution; never fall back locally
@@ -34,6 +40,9 @@ options:
   --no-wait            fail immediately when the workspace lock is held
   -v, -vv              info- and debug-level diagnostics on stderr
   --version            print the rexec version
+  -h, --help           print the full manual (also valid after a subcommand)
+
+Run "rexec --help" for the complete reference.
 `
 
 // usageError marks a command line that could not be interpreted. It is the one
@@ -75,10 +84,14 @@ type options struct {
 	veryVerbose    bool
 	version        bool
 
+	help bool
+
 	setupCheck   bool
 	setupUpgrade bool
 	cleanCache   bool
 	cleanAll     bool
+	configRepo   bool
+	configForce  bool
 }
 
 // logLevel maps -v/-vv onto slog levels. The default is Warn so that an
@@ -106,13 +119,21 @@ type invocation struct {
 	sub  string
 	argv []string
 	opts options
+
+	// action is the word following a subcommand that takes one, such as the
+	// "init" in `rexec config init`. Only `config` requires it.
+	action string
+
+	// topic is the optional argument of `rexec help <topic>`, validated at parse
+	// time against the topic index.
+	topic string
 }
 
 // isRun reports whether this invocation executes a user command.
 func (inv invocation) isRun() bool { return inv.sub == "" }
 
-// subcommands that take no positional arguments, listed for error messages.
-var subcommands = []string{"setup", "doctor", "sync", "path", "clean"}
+// subcommands recognized by parse, in help order and used for error messages.
+var subcommands = []string{"setup", "doctor", "sync", "path", "clean", "config", "help"}
 
 // parse interprets a raw argument list. It performs no I/O, so every ambiguity
 // rule below is unit-testable.
@@ -127,20 +148,17 @@ func parse(args []string) (invocation, error) {
 	var inv invocation
 	o := &inv.opts
 
-	fs := flag.NewFlagSet("rexec", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	registerCommon(fs, o)
-	fs.BoolVar(&o.remoteOnly, "remote-only", false, "require remote execution")
-	fs.BoolVar(&o.local, "local", false, "execute locally")
-	fs.IntVar(&o.jobs, "jobs", 0, "remote job count")
-	fs.BoolVar(&o.noAutoParallel, "no-auto-parallel", false, "do not rewrite argv")
-	fs.Var((*stringList)(&o.env), "env", "forward NAME=value remotely")
-	fs.StringVar(&o.shell, "shell", "", "remote shell expression")
-	fs.Var((*stringList)(&o.pull), "pull", "artifact to copy back")
-	fs.BoolVar(&o.noWait, "no-wait", false, "fail when the workspace is busy")
-	fs.BoolVar(&o.version, "version", false, "print the rexec version")
+	fs := newGlobalFlagSet(o)
 
 	if err := fs.Parse(args); err != nil {
+		// -h/--help are not registered anywhere: the flag package reports them
+		// as ErrHelp, which is the one "error" that is really a request. Routing
+		// it here keeps help on stdout with status 0 instead of the stderr-and-2
+		// path every genuine usage error takes.
+		if errors.Is(err, flag.ErrHelp) {
+			o.help = true
+			return inv, nil
+		}
 		return invocation{}, usagef("%v", err)
 	}
 
@@ -171,12 +189,18 @@ func parse(args []string) (invocation, error) {
 		if err := parseSubcommand(&inv, rest[1:], set); err != nil {
 			return invocation{}, err
 		}
+		if inv.sub == "help" {
+			inv.opts.help = true
+		}
 	case o.shellSet:
 		// The shell expression itself is the command; nothing follows it.
 	default:
 		return invocation{}, usagef("missing `--` before the command (try `rexec -- <command> [args...]`)")
 	}
 
+	if inv.opts.help {
+		return inv, nil
+	}
 	if err := validate(inv, hasSeparator); err != nil {
 		return invocation{}, err
 	}
@@ -188,6 +212,52 @@ func parse(args []string) (invocation, error) {
 func registerCommon(fs *flag.FlagSet, o *options) {
 	fs.BoolVar(&o.verbose, "v", false, "info-level diagnostics")
 	fs.BoolVar(&o.veryVerbose, "vv", false, "debug-level diagnostics")
+}
+
+// newGlobalFlagSet builds the top-level flag set. It is a function rather than
+// inline code in parse so that the help drift guard can enumerate the registered
+// flags and prove each one is documented.
+func newGlobalFlagSet(o *options) *flag.FlagSet {
+	fs := flag.NewFlagSet("rexec", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	registerCommon(fs, o)
+	fs.BoolVar(&o.remoteOnly, "remote-only", false, "require remote execution")
+	fs.BoolVar(&o.local, "local", false, "execute locally")
+	fs.IntVar(&o.jobs, "jobs", 0, "remote job count")
+	fs.BoolVar(&o.noAutoParallel, "no-auto-parallel", false, "do not rewrite argv")
+	fs.Var((*stringList)(&o.env), "env", "forward NAME=value remotely")
+	fs.StringVar(&o.shell, "shell", "", "remote shell expression")
+	fs.Var((*stringList)(&o.pull), "pull", "artifact to copy back")
+	fs.BoolVar(&o.noWait, "no-wait", false, "fail when the workspace is busy")
+	fs.BoolVar(&o.version, "version", false, "print the rexec version")
+	return fs
+}
+
+// newSubcommandFlagSet builds the flag set for one subcommand, reporting false
+// for a name that is not a subcommand at all.
+func newSubcommandFlagSet(sub string, o *options) (*flag.FlagSet, bool) {
+	fs := flag.NewFlagSet("rexec "+sub, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	registerCommon(fs, o)
+
+	switch sub {
+	case "setup":
+		fs.BoolVar(&o.setupCheck, "check", false, "report drift without changing the host")
+		fs.BoolVar(&o.setupUpgrade, "upgrade", false, "upgrade the declared packages")
+	case "clean":
+		fs.BoolVar(&o.cleanCache, "cache", false, "remove the workspace cache directory")
+		fs.BoolVar(&o.cleanAll, "all", false, "remove both worktree and cache")
+		fs.BoolVar(&o.noWait, "no-wait", false, "fail when the workspace is busy")
+	case "sync":
+		fs.BoolVar(&o.noWait, "no-wait", false, "fail when the workspace is busy")
+	case "config":
+		fs.BoolVar(&o.configRepo, "repo", false, "write the repository configuration file")
+		fs.BoolVar(&o.configForce, "force", false, "overwrite an existing file")
+	case "doctor", "path", "help":
+	default:
+		return nil, false
+	}
+	return fs, true
 }
 
 // parseSubcommand parses the arguments that follow a subcommand name, and
@@ -213,26 +283,21 @@ func parseSubcommand(inv *invocation, args []string, globalSet map[string]bool) 
 	// The pre-subcommand values are therefore folded back in after parsing.
 	before := *o
 
-	fs := flag.NewFlagSet("rexec "+inv.sub, flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	registerCommon(fs, o)
+	// `config init` and `help <topic>` take one positional word. It is peeled off
+	// before parsing because the flag package stops at the first non-flag
+	// argument, which would leave the flags that follow it unparsed.
+	args = peelAction(inv, args)
 
-	switch inv.sub {
-	case "setup":
-		fs.BoolVar(&o.setupCheck, "check", false, "report drift without changing the host")
-		fs.BoolVar(&o.setupUpgrade, "upgrade", false, "upgrade the declared packages")
-	case "clean":
-		fs.BoolVar(&o.cleanCache, "cache", false, "remove the workspace cache directory")
-		fs.BoolVar(&o.cleanAll, "all", false, "remove both worktree and cache")
-		fs.BoolVar(&o.noWait, "no-wait", false, "fail when the workspace is busy")
-	case "sync":
-		fs.BoolVar(&o.noWait, "no-wait", false, "fail when the workspace is busy")
-	case "doctor", "path":
-	default:
+	fs, ok := newSubcommandFlagSet(inv.sub, o)
+	if !ok {
 		return usagef("unknown subcommand %q (expected one of: %s)", inv.sub, strings.Join(subcommands, ", "))
 	}
 
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			o.help = true
+			return nil
+		}
 		return usagef("%v", err)
 	}
 	o.verbose = o.verbose || before.verbose
@@ -240,6 +305,55 @@ func parseSubcommand(inv *invocation, args []string, globalSet map[string]bool) 
 	o.noWait = o.noWait || before.noWait
 	if fs.NArg() > 0 {
 		return usagef("subcommand %q takes no positional arguments (got %q)", inv.sub, fs.Arg(0))
+	}
+	return validateSubcommand(inv)
+}
+
+// peelAction removes the leading positional word of a subcommand that takes one,
+// recording it on inv. Subcommands without one are left untouched, so their
+// positional arguments still reach the "takes no positional arguments" check.
+func peelAction(inv *invocation, args []string) []string {
+	switch inv.sub {
+	case "config", "help":
+	default:
+		return args
+	}
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return args
+	}
+	switch inv.sub {
+	case "config":
+		inv.action = args[0]
+	case "help":
+		inv.topic = args[0]
+	}
+	return args[1:]
+}
+
+// validateSubcommand checks the positional word each subcommand requires. It runs
+// after flag parsing so that `rexec config --help` reports help rather than a
+// missing action.
+func validateSubcommand(inv *invocation) error {
+	if inv.opts.help {
+		return nil
+	}
+	switch inv.sub {
+	case "config":
+		switch inv.action {
+		case "init":
+		case "":
+			return usagef("`rexec config` requires an action (try `rexec config init`)")
+		default:
+			return usagef("unknown config action %q (expected: init)", inv.action)
+		}
+	case "help":
+		// `rexec help` with no topic prints the overview.
+		if inv.topic == "" {
+			return nil
+		}
+		if _, ok := lookupTopic(inv.topic); !ok {
+			return usagef("unknown help topic %q (expected one of: %s)", inv.topic, strings.Join(topicNames(), ", "))
+		}
 	}
 	return nil
 }

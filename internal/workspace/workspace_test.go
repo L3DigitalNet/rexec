@@ -112,6 +112,57 @@ func TestDiscover_FromSubdirectory(t *testing.T) {
 	}
 }
 
+// TestDiscover_AbsFails covers Discover's filepath.Abs error branch: Abs
+// falls back to os.Getwd for a relative path, and Getwd fails when the
+// process's current directory has been removed out from under it.
+func TestDiscover_AbsFails(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "gone")
+	if err := os.Mkdir(sub, 0o750); err != nil {
+		t.Fatalf("Mkdir(%q): %v", sub, err)
+	}
+	t.Chdir(sub)
+	if err := os.Remove(sub); err != nil {
+		t.Fatalf("Remove(%q): %v", sub, err)
+	}
+
+	_, err := Discover(".")
+	if err == nil {
+		t.Fatal("Discover(\".\") from a removed working directory: expected error, got nil")
+	}
+}
+
+// TestCanonicalize_AbsFails exercises canonicalize's own filepath.Abs error
+// branch directly (same mechanism as TestDiscover_AbsFails), since within
+// Discover both calls to canonicalize always receive already-absolute
+// input and so cannot themselves observe an Abs failure.
+func TestCanonicalize_AbsFails(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "gone")
+	if err := os.Mkdir(sub, 0o750); err != nil {
+		t.Fatalf("Mkdir(%q): %v", sub, err)
+	}
+	t.Chdir(sub)
+	if err := os.Remove(sub); err != nil {
+		t.Fatalf("Remove(%q): %v", sub, err)
+	}
+
+	if _, err := canonicalize("."); err == nil {
+		t.Fatal("canonicalize(\".\") from a removed working directory: expected error, got nil")
+	}
+}
+
+// TestCanonicalize_EvalSymlinksFails covers canonicalize's EvalSymlinks
+// error branch: a path that does not exist on disk.
+func TestCanonicalize_EvalSymlinksFails(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "does-not-exist")
+
+	if _, err := canonicalize(missing); err == nil {
+		t.Fatalf("canonicalize(%q): expected error for nonexistent path, got nil", missing)
+	}
+}
+
 func TestDiscover_OutsideGitRepo(t *testing.T) {
 	// A bare temp directory with no git init anywhere in its ancestry
 	// (t.TempDir() lives under the OS temp root, not inside this repo).

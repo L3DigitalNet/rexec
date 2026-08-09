@@ -2,8 +2,10 @@ GO_FILES := $(shell find . -type f -name '*.go' -not -path './vendor/*' -not -pa
 GO_PACKAGES := $(shell go list ./... 2>/dev/null)
 GOLANGCI_LINT := .tools/bin/golangci-lint
 GOLANGCI_LINT_VERSION := v2.12.2
+VERSION ?= $(shell git describe --tags --always --dirty)
+RELEASE_PLATFORMS := linux/amd64 darwin/arm64
 
-.PHONY: go-tools go-format go-format-check go-vet go-lint go-test go-build go-audit go-mod-check go-check
+.PHONY: go-tools go-format go-format-check go-vet go-lint go-test go-build go-audit go-mod-check go-check go-release-build build
 
 go-tools:
 	mkdir -p .tools/bin
@@ -43,3 +45,22 @@ go-mod-check:
 	go mod verify
 
 go-check: go-format-check go-mod-check go-vet go-lint go-test go-build go-audit
+
+go-release-build:
+	@mkdir -p dist
+	@for platform in $(RELEASE_PLATFORMS); do \
+		goos="$${platform%/*}"; \
+		goarch="$${platform#*/}"; \
+		echo "Building $$goos/$$goarch..."; \
+		CGO_ENABLED=0 GOOS="$$goos" GOARCH="$$goarch" \
+			go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" \
+			-o "dist/rexec-$(VERSION)-$$goos-$$goarch" ./cmd/rexec || exit 1; \
+	done
+	cd dist && sha256sum rexec-$(VERSION)-* > SHA256SUMS
+
+# build produces a stable-path binary (bin/rexec) for local installs, e.g.
+# symlinking into ~/.local/bin; use go-release-build for versioned,
+# multi-platform release artifacts.
+build:
+	@mkdir -p bin
+	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/rexec ./cmd/rexec

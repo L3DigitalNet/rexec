@@ -36,3 +36,9 @@ go.work.sum
 
 # Orchestration scratch directory.
 .workflow/
+
+# Distributable binaries produced by `make go-release-build`.
+dist/
+
+# Local stable-path binary produced by `make build`.
+bin/
