@@ -462,20 +462,40 @@ func TestCmdSetupCheckReportsConvergence(t *testing.T) {
 }
 
 func TestCmdSetupCheckReportsDrift(t *testing.T) {
-	p := newInproc(t)
-	p.hostConfig(t, "\n[provision.fedora]\npackages = [\"absent-package\"]\n")
+	for _, tc := range []struct {
+		name    string
+		extra   string
+		wantOut string
+	}{
+		{
+			name:    "missing package",
+			extra:   "\n[provision.fedora]\npackages = [\"absent-package\"]\n",
+			wantOut: "install packages: absent-package",
+		},
+		{
+			name:    "missing tool with installed packages",
+			extra:   "\n[provision.fedora]\npackages = [\"make\"]\n\n[provision.tools.absent-tool]\nprobe = \"false\"\n",
+			wantOut: "missing tools: absent-tool",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newInproc(t)
+			p.hostConfig(t, tc.extra)
+			t.Setenv("REXEC_TEST_RPM_OUT", "make\n")
 
-	if code := run([]string{"setup", "--check"}); code != exitSetupDrift {
-		t.Errorf("exit status = %d, want %d (exitSetupDrift)", code, exitSetupDrift)
-	}
-	stdout, _ := p.output()
-	for _, want := range []string{"install packages: absent-package", "drift: `rexec setup` would change this host"} {
-		if !strings.Contains(stdout, want) {
-			t.Errorf("setup output = %q, want it to contain %q", stdout, want)
-		}
-	}
-	if strings.Contains(p.sshCommands(t), "sudo") {
-		t.Errorf("--check attempted a privileged command: %q", p.sshCommands(t))
+			if code := run([]string{"setup", "--check"}); code != exitSetupDrift {
+				t.Errorf("exit status = %d, want %d (exitSetupDrift)", code, exitSetupDrift)
+			}
+			stdout, _ := p.output()
+			for _, want := range []string{tc.wantOut, "drift: `rexec setup` would change this host"} {
+				if !strings.Contains(stdout, want) {
+					t.Errorf("setup output = %q, want it to contain %q", stdout, want)
+				}
+			}
+			if strings.Contains(p.sshCommands(t), "sudo") {
+				t.Errorf("--check attempted a privileged command: %q", p.sshCommands(t))
+			}
+		})
 	}
 }
 
@@ -700,20 +720,64 @@ func TestCmdDoctorSkipsChecksThatDependOnTheLayout(t *testing.T) {
 // An undeclarable requirement is rejected before any remote command is built,
 // by both the report and the command that would act on it.
 func TestInvalidProvisioningDeclarationIsRejected(t *testing.T) {
-	for _, args := range [][]string{{"setup"}, {"doctor"}} {
-		t.Run(args[0], func(t *testing.T) {
-			p := newInproc(t)
-			p.hostConfig(t, "\n[provision.fedora]\npackages = [\"bad;name\"]\n")
+	for _, declaration := range []struct {
+		name  string
+		extra string
+		want  string
+	}{
+		{name: "package", extra: "\n[provision.fedora]\npackages = [\"bad;name\"]\n", want: "bad;name"},
+		{name: "probe", extra: "\n[provision.tools.uv]\nprobe = \"touch /tmp/pwned; uv --version\"\n", want: "probe"},
+	} {
+		for _, args := range [][]string{{"setup"}, {"doctor"}} {
+			t.Run(declaration.name+"/"+args[0], func(t *testing.T) {
+				p := newInproc(t)
+				p.hostConfig(t, declaration.extra)
 
-			if code := run(args); code != remote.ExitClientFailure {
+				if code := run(args); code != remote.ExitClientFailure {
+					t.Errorf("exit status = %d, want %d (ExitClientFailure)", code, remote.ExitClientFailure)
+				}
+				stdout, stderr := p.output()
+				if !strings.Contains(stdout+stderr, declaration.want) {
+					t.Errorf("output = %q / %q, want the offending declaration named", stdout, stderr)
+				}
+				if got := p.sshCommands(t); got != "" {
+					t.Errorf("an invalid declaration contacted the host: %q", got)
+				}
+			})
+		}
+	}
+}
+
+func TestManagementPreflightCancellationIsClientFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(context.Context, *app) (int, error)
+	}{
+		{name: "sync", run: func(ctx context.Context, a *app) (int, error) {
+			return syncWorkspace(ctx, a, invocation{})
+		}},
+		{name: "clean", run: func(ctx context.Context, a *app) (int, error) {
+			return cleanWorkspace(ctx, a, invocation{})
+		}},
+		{name: "setup", run: func(ctx context.Context, a *app) (int, error) {
+			return setupHost(ctx, a, invocation{})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newInproc(t)
+			a := newTestApp(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+
+			code, err := tc.run(ctx, a)
+			if code != remote.ExitClientFailure {
 				t.Errorf("exit status = %d, want %d (ExitClientFailure)", code, remote.ExitClientFailure)
 			}
-			stdout, stderr := p.output()
-			if !strings.Contains(stdout+stderr, "bad;name") {
-				t.Errorf("output = %q / %q, want the offending declaration named", stdout, stderr)
+			if err == nil || !strings.Contains(err.Error(), "interrupted during preflight") {
+				t.Errorf("error = %v, want preflight interruption", err)
 			}
-			if strings.Contains(p.sshCommands(t), "rpm") {
-				t.Errorf("an invalid declaration reached the host: %q", p.sshCommands(t))
+			if got := p.sshCommands(t); got != "" {
+				t.Errorf("cancelled management command contacted the host: %q", got)
 			}
 		})
 	}
@@ -761,7 +825,7 @@ func TestCmdCleanReportsFailures(t *testing.T) {
 		},
 		{
 			name:     "connection lost during removal",
-			env:      map[string]string{"REXEC_TEST_SSH_FAIL_MATCH": "printf*"},
+			env:      map[string]string{"REXEC_TEST_SSH_FAIL_MATCH": "*rexec-remove*"},
 			wantCode: remote.ExitClientFailure,
 		},
 	} {

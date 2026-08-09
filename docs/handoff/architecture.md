@@ -19,8 +19,3 @@
 - `internal/sync` — mirrors the authoritative local repository onto the remote workspace.
 - `internal/provision` — converges the remote host to rexec's declared package/tool baseline; dispatches per-OS to Fedora (`dnf5`) and Debian/Ubuntu (`apt-get`) providers.
 - `internal/runlog` — writes repo-local execution history (`.rexec/history.jsonl`, `.rexec/last-run.log`) under `[logging]` config.
-
-## Standing backlog
-
-- The Debian-host install half of AC-32 remains deferred: a Debian 13 target now exists, but this criterion has not yet been formally re-run against it.
-- Optional spec §19 execution history metadata (distinct from the implemented repo-local `.rexec/` logging) is not implemented.

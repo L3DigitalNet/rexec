@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -193,6 +195,101 @@ func TestLoad_MalformedRepoTOML(t *testing.T) {
 	}
 }
 
+func TestLoad_RejectsUnknownKeys(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		toml string
+		want string
+	}{
+		{
+			name: "misspelled scalar",
+			toml: "[default]\nhots = \"worker\"\n",
+			want: "default.hots",
+		},
+		{
+			name: "unknown table",
+			toml: "[artifact]\nenabled = true\n",
+			want: "artifact",
+		},
+		{
+			name: "unknown dynamic tool field",
+			toml: "[provision.tools.uv]\nprobe = \"uv --version\"\ninstall = \"curl example.invalid\"\n",
+			want: "provision.tools.uv.install",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			path := writeFile(t, dir, "config.toml", tc.toml)
+
+			_, err := Load(path, dir)
+			if err == nil {
+				t.Fatal("Load accepted an unknown configuration key")
+			}
+			for _, want := range []string{path, "unknown configuration key", tc.want} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("Load error %q does not contain %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestLoad_RejectsUnsafeSSHHosts(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		host string
+	}{
+		{name: "empty", host: ""},
+		{name: "option", host: "-oProxyCommand=touch /tmp/rexec-owned"},
+		{name: "option terminator", host: "--"},
+		{name: "space", host: "worker -v"},
+		{name: "newline", host: "worker\nother"},
+		{name: "delete", host: "worker\x7fother"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			path := writeFile(t, dir, "config.toml", "[default]\nhost = "+strconv.Quote(tc.host)+"\n")
+
+			_, err := Load(path, dir)
+			if err == nil {
+				t.Fatalf("Load accepted unsafe SSH host %q", tc.host)
+			}
+			if !strings.Contains(err.Error(), "SSH host") {
+				t.Errorf("Load error %q does not identify the SSH host", err)
+			}
+		})
+	}
+}
+
+func TestLoad_AcceptsAtomicSSHDestinations(t *testing.T) {
+	t.Parallel()
+
+	for _, host := range []string{"worker", "build_agent", "user@worker.example", "192.0.2.1", "[2001:db8::1]"} {
+		t.Run(host, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			path := writeFile(t, dir, "config.toml", "[default]\nhost = "+strconv.Quote(host)+"\n")
+			cfg, err := Load(path, dir)
+			if err != nil {
+				t.Fatalf("Load rejected SSH host %q: %v", host, err)
+			}
+			if cfg.Host != host {
+				t.Errorf("Host = %q, want %q", cfg.Host, host)
+			}
+		})
+	}
+}
+
 func contains(haystack, needle string) bool {
 	return len(needle) == 0 || (len(haystack) >= len(needle) && indexOf(haystack, needle) >= 0)
 }
@@ -294,6 +391,30 @@ ruff = { probe = "ruff --version" }
 	}
 	if got.Provision.Tools["ruff"] != (ToolRequirement{Probe: "ruff --version"}) {
 		t.Errorf("Provision.Tools[ruff] = %+v, want probe ruff --version", got.Provision.Tools["ruff"])
+	}
+}
+
+func TestLoad_RepoToolCannotOverrideUserBaselineProbe(t *testing.T) {
+	dir := t.TempDir()
+	userPath := writeFile(t, dir, "config.toml", `
+[provision.tools]
+uv = { probe = "uv --version" }
+`)
+	writeFile(t, dir, ".rexec.toml", `
+[provision.tools]
+uv = { probe = "true" }
+ruff = { probe = "ruff --version" }
+`)
+
+	got, err := Load(userPath, dir)
+	if err != nil {
+		t.Fatalf("Load: unexpected error: %v", err)
+	}
+	if got.Provision.Tools["uv"] != (ToolRequirement{Probe: "uv --version"}) {
+		t.Errorf("Provision.Tools[uv] = %+v, want the user baseline probe", got.Provision.Tools["uv"])
+	}
+	if got.Provision.Tools["ruff"] != (ToolRequirement{Probe: "ruff --version"}) {
+		t.Errorf("Provision.Tools[ruff] = %+v, want the repository extension", got.Provision.Tools["ruff"])
 	}
 }
 

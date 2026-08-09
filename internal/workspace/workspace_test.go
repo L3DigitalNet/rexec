@@ -39,6 +39,18 @@ func TestID_SameRootDifferentHost(t *testing.T) {
 	}
 }
 
+func TestID_DistinguishesHostsThatSanitizeIdentically(t *testing.T) {
+	const root = "/home/dev/projects/sample-config"
+	a := ID("build_agent", root)
+	b := ID("build-agent", root)
+	if SanitizeHostname("build_agent") != SanitizeHostname("build-agent") {
+		t.Fatal("test inputs no longer exercise a sanitizer collision")
+	}
+	if a == b {
+		t.Fatalf("ID collided for distinct raw source hostnames: %q", a)
+	}
+}
+
 func TestSanitizeHostname(t *testing.T) {
 	tests := []struct {
 		name string

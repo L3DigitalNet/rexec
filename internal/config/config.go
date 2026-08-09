@@ -118,7 +118,9 @@ type ProvisionConfig struct {
 	Fedora FedoraProvision
 	Debian DebianProvision
 
-	// Tools declares shared tool requirements keyed by tool name.
+	// Tools declares shared tool requirements keyed by tool name. Declarations
+	// are merged in layer order, and the first declaration of a name wins so a
+	// repository cannot weaken a user-wide baseline probe.
 	Tools map[string]ToolRequirement
 }
 

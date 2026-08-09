@@ -174,6 +174,7 @@ func TestRemoteRunBuildsTheEnvironment(t *testing.T) {
 // (spec §11.9.1).
 func TestRemoteRunSurvivesCPUDetectionFailure(t *testing.T) {
 	p := newInproc(t)
+	t.Setenv("REXEC_JOBS", "")
 	t.Setenv("REXEC_TEST_NO_CPU", "1")
 
 	code := run([]string{"--", "sh", "-c", `printf 'jobs=[%s]\n' "$REXEC_JOBS"`})
@@ -335,18 +336,18 @@ func TestArtifactRetrieval(t *testing.T) {
 		wantCode  int
 		wantError string
 	}{
-		{name: "successful pull keeps the command status", pullExit: "0", command: "exit 0"},
+		{name: "successful pull keeps the command status", pullExit: "0", command: "mkdir -p reports; : > reports/cov.xml; exit 0"},
 		{
 			name:      "failed pull after a successful command",
 			pullExit:  "5",
-			command:   "exit 0",
+			command:   "mkdir -p reports; : > reports/cov.xml; exit 0",
 			wantCode:  remote.ExitArtifactFailure,
 			wantError: "artifact retrieval failed",
 		},
 		{
 			name:      "failed pull after a failed command keeps the command status",
 			pullExit:  "5",
-			command:   "exit 4",
+			command:   "mkdir -p reports; : > reports/cov.xml; exit 4",
 			wantCode:  4,
 			wantError: "artifact retrieval also failed",
 		},

@@ -111,7 +111,7 @@ func TestRunStartFailureIsDistinguishable(t *testing.T) {
 
 	var out strings.Builder
 	code, err := exec.Run(context.Background(), exec.Cmd{
-		Argv:   []string{"rexec-no-such-command-9f3a"},
+		Argv:   []string{"rexec-no-such-command-9f3a", "credential"},
 		Stdout: &out,
 		Stderr: &out,
 	})
@@ -130,6 +130,9 @@ func TestRunStartFailureIsDistinguishable(t *testing.T) {
 	var startErr *exec.StartError
 	if !errors.As(err, &startErr) {
 		t.Fatalf("errors.As(%v, *StartError) = false, want true", err)
+	}
+	if len(startErr.Argv) != 1 || startErr.Argv[0] != "rexec-no-such-command-9f3a" {
+		t.Fatalf("StartError.Argv = %q, want executable only", startErr.Argv)
 	}
 }
 
@@ -196,6 +199,13 @@ func TestRunCancellationTerminatesChild(t *testing.T) {
 		// treats the two cases differently.
 		if exec.IsSignaled(got.err) {
 			t.Fatalf("IsSignaled(%v) = true, want false", got.err)
+		}
+		var cancelErr *exec.CancelError
+		if !errors.As(got.err, &cancelErr) {
+			t.Fatalf("Run() error = %v, want *CancelError", got.err)
+		}
+		if len(cancelErr.Argv) != 1 {
+			t.Fatalf("CancelError.Argv = %q, want executable only", cancelErr.Argv)
 		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("Run() did not return after cancellation")
@@ -314,24 +324,27 @@ func TestDirSetsWorkingDirectory(t *testing.T) {
 	}
 }
 
-// TestErrorMessagesIncludeArgvAndCause exercises the Error() formatting for
-// both wrapper types directly, since Run's error paths only ever surface
-// *StartError/*CancelError through errors.As and never call Error() itself.
-func TestErrorMessagesIncludeArgvAndCause(t *testing.T) {
+// TestErrorMessagesExcludeArguments guards the logging boundary: command
+// arguments can contain credentials and must not survive error formatting.
+func TestErrorMessagesExcludeArguments(t *testing.T) {
 	t.Parallel()
 
-	startErr := &exec.StartError{Argv: []string{"nope", "-x"}, Err: errors.New("boom")}
-	if got := startErr.Error(); !strings.Contains(got, "nope -x") || !strings.Contains(got, "boom") {
-		t.Fatalf("StartError.Error() = %q, want it to contain argv and cause", got)
+	startErr := &exec.StartError{Argv: []string{"nope", "--token=secret"}, Err: errors.New("boom")}
+	if got := startErr.Error(); !strings.Contains(got, "nope") || !strings.Contains(got, "boom") {
+		t.Fatalf("StartError.Error() = %q, want it to contain operation and cause", got)
+	} else if strings.Contains(got, "secret") {
+		t.Fatalf("StartError.Error() = %q, want command arguments omitted", got)
 	}
 	if !errors.Is(startErr.Unwrap(), startErr.Err) {
 		t.Fatalf("StartError.Unwrap() = %v, want %v", startErr.Unwrap(), startErr.Err)
 	}
 
-	cancelErr := &exec.CancelError{Argv: []string{"sleep", "5"}}
+	cancelErr := &exec.CancelError{Argv: []string{"sleep", "credential"}}
 	cancelErr.Err = context.Canceled
-	if got := cancelErr.Error(); !strings.Contains(got, "sleep 5") || !strings.Contains(got, "context canceled") {
-		t.Fatalf("CancelError.Error() = %q, want it to contain argv and cause", got)
+	if got := cancelErr.Error(); !strings.Contains(got, "sleep") || !strings.Contains(got, "context canceled") {
+		t.Fatalf("CancelError.Error() = %q, want it to contain operation and cause", got)
+	} else if strings.Contains(got, "credential") {
+		t.Fatalf("CancelError.Error() = %q, want command arguments omitted", got)
 	}
 	if !errors.Is(cancelErr.Unwrap(), context.Canceled) {
 		t.Fatalf("CancelError.Unwrap() = %v, want context.Canceled", cancelErr.Unwrap())
@@ -388,8 +401,13 @@ func TestRunSignalExitMapsTo128PlusN(t *testing.T) {
 			if se.Code != tc.wantCode {
 				t.Errorf("SignalError.Code = %d, want %d", se.Code, tc.wantCode)
 			}
-			if got := se.Error(); !strings.Contains(got, "sh -c "+tc.script) || !strings.Contains(got, "signal") {
-				t.Errorf("SignalError.Error() = %q, want it to name the argv and the signal", got)
+			if len(se.Argv) != 1 || se.Argv[0] != "sh" {
+				t.Errorf("SignalError.Argv = %q, want executable only", se.Argv)
+			}
+			if got := se.Error(); !strings.Contains(got, "sh") || !strings.Contains(got, "signal") {
+				t.Errorf("SignalError.Error() = %q, want it to name the operation and the signal", got)
+			} else if strings.Contains(got, tc.script) {
+				t.Errorf("SignalError.Error() = %q, want command arguments omitted", got)
 			}
 		})
 	}
@@ -425,15 +443,35 @@ func TestRunDefaultsOutputToOSStreams(t *testing.T) {
 	}
 }
 
-// TestRunCancellationWithStdinSignalsProcessOnly exercises terminate's
-// non-group branch: when Stdin is wired the child stays in the caller's
-// process group (so background jobs don't raise SIGTTIN on tty reads), so
-// cancellation must signal the process directly rather than the group.
-func TestRunCancellationWithStdinSignalsProcessOnly(t *testing.T) {
+func TestRunCancellationWithStdinTerminatesProcessGroup(t *testing.T) {
 	t.Parallel()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "grandchild-terminated")
+	helper := filepath.Join(dir, "grandchild.sh")
+	const script = `#!/bin/bash
+trap 'printf terminated > "$1"; exit 0' TERM
+printf 'started\n'
+while :; do
+  sleep 300 &
+  wait $!
+done
+`
+	if err := os.WriteFile(helper, []byte(script), 0o600); err != nil {
+		t.Fatalf("writing helper: %v", err)
+	}
+	stdin, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatalf("opening redirected stdin: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := stdin.Close(); err != nil {
+			t.Errorf("closing redirected stdin: %v", err)
+		}
+	})
 
 	out := newLineWriter()
 	type result struct {
@@ -443,11 +481,10 @@ func TestRunCancellationWithStdinSignalsProcessOnly(t *testing.T) {
 	results := make(chan result, 1)
 	go func() {
 		code, err := exec.Run(ctx, exec.Cmd{
-			// A non-nil, already-exhausted Stdin lets the input-copy goroutine
-			// finish immediately (EOF) while the child itself blocks in sleep,
-			// so Wait() isn't held up waiting on stdin plumbing.
-			Argv:   []string{"sh", "-c", "echo started; sleep 300"},
-			Stdin:  strings.NewReader(""),
+			// The helper is a grandchild. Redirected os.Stdin-style input must
+			// still use an isolated group and reach the helper's TERM trap.
+			Argv:   []string{"sh", "-c", `bash "$1" "$2" & wait`, "parent", helper, marker},
+			Stdin:  stdin,
 			Stdout: out,
 			Stderr: out,
 		})
@@ -470,6 +507,13 @@ func TestRunCancellationWithStdinSignalsProcessOnly(t *testing.T) {
 		}
 		if !exec.IsCancel(got.err) {
 			t.Fatalf("Run() error = %v, want a cancellation error", got.err)
+		}
+		contents, err := os.ReadFile(marker) // #nosec G304 -- marker is a test-owned path under TempDir.
+		if err != nil {
+			t.Fatalf("grandchild did not handle process-group termination: %v", err)
+		}
+		if string(contents) != "terminated" {
+			t.Fatalf("grandchild marker = %q, want %q", contents, "terminated")
 		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("Run() did not return after cancellation")

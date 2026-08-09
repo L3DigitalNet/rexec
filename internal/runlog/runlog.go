@@ -22,21 +22,13 @@
 //
 // # Concurrency
 //
-// Records are appended with a single write to a file opened O_APPEND, and a
-// record is far below the pipe/file atomicity threshold every supported system
-// guarantees (4 KiB or more), so concurrent appends interleave whole lines
-// rather than corrupting them. Appending therefore takes no lock: rexec already
-// serializes invocations of one workspace through the workspace lock, and the
-// only invocations that escape it (--local, or two checkouts sharing a root)
-// still write single small records.
-//
-// Rotation is the exception. It stats the history and then renames it, and two
-// processes interleaving those steps would both rename, so the second would
-// destroy the generation the first had just preserved. It is therefore done
-// under a short-lived OS file lock on .rexec/.rotate.lock, with the size
-// re-tested once the lock is held. The lock is advisory and best-effort: a
-// process that cannot take it skips rotation rather than failing, since another
-// process holding it is already doing the work.
+// History rotation and its following append are one transaction under
+// .rexec/.rotate.lock. Keeping the append inside the critical section matters:
+// a writer that opened the old generation after another process renamed it
+// would otherwise successfully append a record that history.jsonl no longer
+// contains. last-run.log has its own lifetime lock, held until the returned
+// file is closed. A concurrent writer skips that best-effort log instead of
+// waiting, so logging never delays the requested command.
 package runlog
 
 import (
@@ -46,6 +38,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -72,9 +65,12 @@ const (
 	GitignoreName = ".gitignore"
 
 	// RotateLockName is the lock file serializing history rotation between
-	// processes. It is a separate file from the history so that taking the lock
-	// can never truncate, create or otherwise disturb the data being rotated.
+	// processes and the append immediately following it. It is a separate file
+	// from the history so taking the lock cannot disturb the data being rotated.
 	RotateLockName = ".rotate.lock"
+
+	// LastRunLockName serializes last-run.log writers for their full lifetime.
+	LastRunLockName = ".last-run.lock"
 )
 
 // DefaultHistoryMaxBytes is the size at which history.jsonl is rotated.
@@ -123,9 +119,8 @@ const (
 // It deliberately carries no environment values, command output, file contents
 // or configuration values beyond the host alias: the file lives in a working
 // tree, may be read by anyone with the checkout, and a log that could leak a
-// secret would make rexec unsafe to enable by default. Argv is the exception and
-// is recorded as given, because a command line the user typed is the one thing
-// the log is useless without.
+// secret would make rexec unsafe to enable by default. Argv therefore keeps only
+// the executable identity and a redaction summary, never caller-supplied values.
 type Record struct {
 	// Timestamp is when the invocation finished, in RFC 3339 form.
 	Timestamp string `json:"ts"`
@@ -143,8 +138,8 @@ type Record struct {
 	// Mode is one of ModeRemote, ModeLocalFallback or ModeLocal.
 	Mode string `json:"mode"`
 
-	// Argv is the command as the caller supplied it, before any parallelism
-	// rewriting, so the record reproduces what was asked for.
+	// Argv is a redacted summary of the effective command after any parallelism
+	// rewriting. Shell source and argument values are never retained.
 	Argv []string `json:"argv"`
 
 	// RelDir is the caller's directory relative to the repository root.
@@ -188,6 +183,7 @@ type Record struct {
 // Logger owns one repository's .rexec directory for the duration of an
 // invocation.
 type Logger struct {
+	repoRoot string
 	dir      string
 	maxBytes int64
 }
@@ -206,12 +202,22 @@ func New(repoRoot string, maxBytes int64) (*Logger, error) {
 		maxBytes = DefaultHistoryMaxBytes
 	}
 
-	dir := filepath.Join(repoRoot, DirName)
-	if err := os.MkdirAll(dir, dirPerm); err != nil {
-		return nil, fmt.Errorf("runlog: create %s: %w", dir, err)
+	repo, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("runlog: open repository root %s: %w", repoRoot, err)
 	}
-	l := &Logger{dir: dir, maxBytes: maxBytes}
-	if err := l.ensureGitignore(); err != nil {
+	defer func() { _ = repo.Close() }()
+
+	if err := ensureDirectory(repo, DirName); err != nil {
+		return nil, fmt.Errorf("runlog: create %s: %w", filepath.Join(repoRoot, DirName), err)
+	}
+	l := &Logger{repoRoot: repoRoot, dir: filepath.Join(repoRoot, DirName), maxBytes: maxBytes}
+	dir, err := l.openDir()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dir.Close() }()
+	if err := l.ensureGitignore(dir); err != nil {
 		return nil, err
 	}
 	return l, nil
@@ -226,44 +232,72 @@ func (l *Logger) Dir() string { return l.dir }
 // repository's .gitignore: rexec must be safe to run inside someone else's
 // checkout without editing a tracked file. An existing file is never rewritten,
 // so a project that deliberately tracks something here keeps its own rule.
-func (l *Logger) ensureGitignore() error {
+func (l *Logger) ensureGitignore(dir *os.Root) error {
 	path := filepath.Join(l.dir, GitignoreName)
-	switch _, err := os.Stat(path); {
-	case err == nil:
+	if info, err := dir.Lstat(GitignoreName); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("runlog: refuse symbolic link %s", path)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("runlog: %s is not a regular file", path)
+		}
 		return nil
-	case !errors.Is(err, os.ErrNotExist):
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("runlog: inspect %s: %w", path, err)
 	}
 	// "*" covers the .gitignore itself, which is what makes the directory
 	// invisible to git without any tracked change.
-	if err := os.WriteFile(path, []byte("*\n"), filePerm); err != nil {
+	f, err := dir.OpenFile(GitignoreName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, filePerm)
+	if err != nil {
+		return fmt.Errorf("runlog: create %s: %w", path, err)
+	}
+	if _, err := f.Write([]byte("*\n")); err != nil {
+		_ = f.Close()
 		return fmt.Errorf("runlog: write %s: %w", path, err)
 	}
-	return nil
+	return f.Close()
 }
 
 // Append writes one record as a single JSON line, rotating the history first if
 // it has grown past the configured size.
 func (l *Logger) Append(rec Record) error {
-	if err := l.rotateIfLarge(); err != nil {
-		return err
+	// Keep the persistence boundary safe even if a future run caller forgets to
+	// summarize argv before constructing the record. Management argv is rebuilt
+	// from valueless flags by cmd/rexec and its mode already names the command.
+	switch rec.Mode {
+	case ModeSync, ModeClean, ModeSetup, ModeDoctor:
+	default:
+		rec.Argv = SafeArgv(rec.Argv)
 	}
-
 	line, err := json.Marshal(rec)
 	if err != nil {
 		return fmt.Errorf("runlog: encode record: %w", err)
 	}
 	line = append(line, '\n')
 
+	dir, err := l.openDir()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+
+	lock, err := l.acquireLock(dir, RotateLockName, true)
+	if err != nil {
+		return err
+	}
+	defer lock.release()
+
+	if err := l.rotateIfLarge(dir); err != nil {
+		return err
+	}
+
 	path := l.HistoryPath()
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, filePerm) // #nosec G304 -- the path is derived from the repository root, not from user input.
+	f, err := openRegular(dir, HistoryName, os.O_APPEND|os.O_CREATE|os.O_WRONLY, filePerm)
 	if err != nil {
 		return fmt.Errorf("runlog: open %s: %w", path, err)
 	}
 	defer func() { _ = f.Close() }()
 
-	// One write per record: see the package comment on why that is the whole
-	// concurrency story.
 	if _, err := f.Write(line); err != nil {
 		return fmt.Errorf("runlog: append to %s: %w", path, err)
 	}
@@ -278,76 +312,223 @@ func (l *Logger) LastRunPath() string { return filepath.Join(l.dir, LastRunName)
 
 // rotateIfLarge renames the history aside once it exceeds the cap.
 //
-// Rotation happens before the append rather than after, so the cap bounds the
-// file rexec opens rather than the one it leaves behind; the difference is one
-// record and the unlocked check costs a single stat.
-//
-// The stat and the rename are separated by a window in which another process
-// can rotate the same file, and both would then rename — the second over the
-// first, destroying the one generation the loser had just preserved. Appends do
-// not need a lock (see the package comment) but this compound operation does,
-// so it is performed under a short-lived OS file lock and the size is re-tested
-// once the lock is held, which is what makes a lost generation impossible
-// rather than merely unlikely. A lock that cannot be taken means another
-// process is already rotating: skipping is correct, and never failing keeps the
-// best-effort contract.
-func (l *Logger) rotateIfLarge() error {
-	path := l.HistoryPath()
-	if oversize, err := l.oversize(path); err != nil || !oversize {
+// Rotation happens before the append, while Append holds the history lock, so
+// the cap bounds the file rexec opens rather than the one it leaves behind. The
+// shared critical section prevents another writer from opening the generation
+// that this call is about to rename.
+func (l *Logger) rotateIfLarge(dir *os.Root) error {
+	if oversize, err := l.oversize(dir, HistoryName); err != nil || !oversize {
 		return err
 	}
 
-	lockPath := filepath.Join(l.dir, RotateLockName)
-	lock := flock.New(lockPath)
-	locked, err := lock.TryLock()
-	switch {
-	case err != nil:
-		// The lock file could not even be opened, which means the log directory
-		// itself is unusable rather than busy — the same class of fault as a
-		// failed stat, and reported the same way.
-		return fmt.Errorf("runlog: lock %s: %w", lockPath, err)
-	case !locked:
-		// Contention, not a fault: another process is rotating this history right
-		// now, so there is nothing left for this one to do.
-		return nil
+	if info, err := dir.Lstat(RotatedHistoryName); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("runlog: refuse non-regular %s", filepath.Join(l.dir, RotatedHistoryName))
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("runlog: inspect %s: %w", filepath.Join(l.dir, RotatedHistoryName), err)
 	}
-	defer func() { _ = lock.Unlock() }()
-
-	// Re-tested under the lock: the holder that just released it may have
-	// rotated this very file, leaving an empty (or absent) history behind.
-	if oversize, err := l.oversize(path); err != nil || !oversize {
-		return err
-	}
-
-	rotated := filepath.Join(l.dir, RotatedHistoryName)
-	if err := os.Rename(path, rotated); err != nil {
-		return fmt.Errorf("runlog: rotate %s: %w", path, err)
+	if err := dir.Rename(HistoryName, RotatedHistoryName); err != nil {
+		return fmt.Errorf("runlog: rotate %s: %w", l.HistoryPath(), err)
 	}
 	return nil
 }
 
 // oversize reports whether the history has grown past the cap. A history that
 // does not exist yet is not oversize.
-func (l *Logger) oversize(path string) (bool, error) {
-	info, err := os.Stat(path)
+func (l *Logger) oversize(dir *os.Root, name string) (bool, error) {
+	path := filepath.Join(l.dir, name)
+	info, err := dir.Lstat(name)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return false, nil
 	case err != nil:
 		return false, fmt.Errorf("runlog: inspect %s: %w", path, err)
 	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return false, fmt.Errorf("runlog: refuse non-regular %s", path)
+	}
 	return info.Size() >= l.maxBytes, nil
 }
 
 // OpenLastRun truncates and opens the current run's diagnostic log. The caller
-// owns closing it.
-func (l *Logger) OpenLastRun() (*os.File, error) {
-	path := l.LastRunPath()
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, filePerm) // #nosec G304 -- the path is derived from the repository root, not from user input.
+// owns closing it. Contention returns an error immediately: the caller must run
+// without last-run logging rather than delay the requested command.
+func (l *Logger) OpenLastRun() (*LockedFile, error) {
+	dir, err := l.openDir()
 	if err != nil {
+		return nil, err
+	}
+	lock, err := l.acquireLock(dir, LastRunLockName, false)
+	if err != nil {
+		_ = dir.Close()
+		return nil, err
+	}
+
+	path := l.LastRunPath()
+	f, err := openRegular(dir, LastRunName, os.O_CREATE|os.O_WRONLY, filePerm)
+	if err != nil {
+		lock.release()
+		_ = dir.Close()
 		return nil, fmt.Errorf("runlog: open %s: %w", path, err)
 	}
+	if err := f.Truncate(0); err != nil {
+		_ = f.Close()
+		lock.release()
+		_ = dir.Close()
+		return nil, fmt.Errorf("runlog: truncate %s: %w", path, err)
+	}
+	return &LockedFile{File: f, lock: lock, dir: dir}, nil
+}
+
+// LockedFile holds last-run.log's writer lock until Close.
+type LockedFile struct {
+	*os.File
+	lock *heldLock
+	dir  *os.Root
+}
+
+// Close closes the log before releasing the writer lock to the next run.
+func (f *LockedFile) Close() error {
+	err := f.File.Close()
+	f.lock.release()
+	if closeErr := f.dir.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
+type heldLock struct{ flock *flock.Flock }
+
+func (l *heldLock) release() {
+	_ = l.flock.Unlock()
+	_ = l.flock.Close()
+}
+
+func (l *Logger) acquireLock(dir *os.Root, name string, wait bool) (*heldLock, error) {
+	if info, err := dir.Lstat(name); err == nil && (info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular()) {
+		return nil, fmt.Errorf("runlog: refuse non-regular lock %s", filepath.Join(l.dir, name))
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("runlog: inspect %s: %w", filepath.Join(l.dir, name), err)
+	}
+	lock := flock.New(filepath.Join(l.dir, name), flock.SetPermissions(filePerm))
+	if wait {
+		if err := lock.Lock(); err != nil {
+			_ = lock.Close()
+			return nil, fmt.Errorf("runlog: lock %s: %w", lock.Path(), err)
+		}
+		return &heldLock{flock: lock}, nil
+	}
+	locked, err := lock.TryLock()
+	if err != nil {
+		_ = lock.Close()
+		return nil, fmt.Errorf("runlog: lock %s: %w", lock.Path(), err)
+	}
+	if !locked {
+		_ = lock.Close()
+		return nil, fmt.Errorf("runlog: lock %s is busy", lock.Path())
+	}
+	return &heldLock{flock: lock}, nil
+}
+
+func (l *Logger) openDir() (*os.Root, error) {
+	repo, err := os.OpenRoot(l.repoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("runlog: open repository root %s: %w", l.repoRoot, err)
+	}
+	defer func() { _ = repo.Close() }()
+	info, err := repo.Lstat(DirName)
+	if err != nil {
+		return nil, fmt.Errorf("runlog: inspect %s: %w", l.dir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, fmt.Errorf("runlog: refuse non-directory %s", l.dir)
+	}
+	dir, err := repo.OpenRoot(DirName)
+	if err != nil {
+		return nil, fmt.Errorf("runlog: open %s: %w", l.dir, err)
+	}
+	opened, openErr := dir.Stat(".")
+	current, currentErr := repo.Lstat(DirName)
+	if openErr != nil || currentErr != nil || current.Mode()&os.ModeSymlink != 0 || !os.SameFile(opened, current) {
+		_ = dir.Close()
+		if openErr != nil {
+			return nil, fmt.Errorf("runlog: inspect opened %s: %w", l.dir, openErr)
+		}
+		if currentErr != nil {
+			return nil, fmt.Errorf("runlog: re-inspect %s: %w", l.dir, currentErr)
+		}
+		return nil, fmt.Errorf("runlog: refuse replaced directory %s", l.dir)
+	}
+	return dir, nil
+}
+
+func ensureDirectory(root *os.Root, name string) error {
+	info, err := root.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return root.Mkdir(name, dirPerm)
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("refuse non-directory %s", name)
+	}
+	return nil
+}
+
+// openRegular validates both the directory entry and opened descriptor before
+// returning. The post-open identity check ensures truncation and writes happen
+// only after the final path is known to name the descriptor we actually hold.
+func openRegular(root *os.Root, name string, flags int, perm fs.FileMode) (*os.File, error) {
+	if info, err := root.Lstat(name); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("refuse non-regular file %s", name)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	f, err := root.OpenFile(name, flags, perm)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	entry, err := root.Lstat(name)
+	if err != nil || entry.Mode()&os.ModeSymlink != 0 || !entry.Mode().IsRegular() || !os.SameFile(opened, entry) {
+		_ = f.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("refuse replaced or non-regular file %s", name)
+	}
 	return f, nil
+}
+
+// SafeArgv preserves useful command identity without retaining caller values.
+// Shell source is fully opaque because even parsing it to identify operands can
+// accidentally copy credentials embedded in assignments or expansions.
+func SafeArgv(argv []string) []string {
+	if len(argv) == 0 {
+		return nil
+	}
+	executable := filepath.Base(argv[0])
+	if len(argv) == 2 && strings.HasPrefix(argv[1], "<") && strings.HasSuffix(argv[1], " arguments redacted>") {
+		return append([]string(nil), argv...)
+	}
+	if len(argv) >= 2 && argv[1] == "-c" && (executable == "sh" || executable == "bash" || executable == "zsh") {
+		if len(argv) == 3 && argv[2] == "<shell expression redacted>" {
+			return append([]string(nil), argv...)
+		}
+		return []string{executable, "-c", "<shell expression redacted>"}
+	}
+	if len(argv) == 1 {
+		return []string{executable}
+	}
+	return []string{executable, fmt.Sprintf("<%d arguments redacted>", len(argv)-1)}
 }
 
 // Now returns the timestamp format Record.Timestamp uses. It is a function so

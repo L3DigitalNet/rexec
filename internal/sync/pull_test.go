@@ -1,8 +1,11 @@
 package sync
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -20,6 +23,9 @@ func newPullSyncer(t *testing.T, f *fakeRunner) (*Syncer, string) {
 		LocalRoot:      root,
 		RemoteWorktree: "/srv/rexec/wt",
 		Run:            f.run,
+		ResolveRemotePath: func(_ context.Context, remoteRoot, relative string) (string, error) {
+			return path.Join(remoteRoot, relative), nil
+		},
 	}, root
 }
 
@@ -109,12 +115,113 @@ func TestPullLocalMode(t *testing.T) {
 	f := &fakeRunner{passes: []pass{{}}}
 	s, _ := newPullSyncer(t, f)
 	s.Host = ""
+	remote := t.TempDir()
+	writeFile(t, filepath.Join(remote, "dist"), "artifact")
+	s.RemoteWorktree = remote
 
 	if err := s.Pull(t.Context(), []string{"dist"}, ""); err != nil {
 		t.Fatalf("Pull: %v", err)
 	}
-	if got := f.calls[0][len(f.calls[0])-2]; got != "/srv/rexec/wt/dist" {
+	if got := f.calls[0][len(f.calls[0])-2]; got != filepath.Join(remote, "dist") {
 		t.Errorf("source = %q, want an unprefixed local path", got)
+	}
+}
+
+func TestPullRequiresRemoteResolver(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeRunner{}
+	s, _ := newPullSyncer(t, f)
+	s.ResolveRemotePath = nil
+
+	err := s.Pull(t.Context(), []string{"dist"}, "")
+	if err == nil || !strings.Contains(err.Error(), "remote artifact resolver is required") {
+		t.Fatalf("Pull error = %v, want missing resolver failure", err)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("rsync invocations = %d, want 0", len(f.calls))
+	}
+}
+
+func TestPullUsesCanonicalRemoteSource(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeRunner{passes: []pass{{}}}
+	s, _ := newPullSyncer(t, f)
+	s.ResolveRemotePath = func(_ context.Context, root, relative string) (string, error) {
+		if root != "/srv/rexec/wt" || relative != "reports/result.txt" {
+			t.Fatalf("resolver inputs = (%q, %q)", root, relative)
+		}
+		return "/canonical/rexec/wt/reports/result.txt", nil
+	}
+
+	if err := s.Pull(t.Context(), []string{"reports/result.txt"}, ""); err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	if got := f.calls[0][len(f.calls[0])-2]; got != "worker:/canonical/rexec/wt/reports/result.txt" {
+		t.Errorf("source = %q, want canonical remote source", got)
+	}
+}
+
+func TestPullRejectsRemoteResolverFailure(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeRunner{}
+	s, _ := newPullSyncer(t, f)
+	s.ResolveRemotePath = func(context.Context, string, string) (string, error) {
+		return "", fmt.Errorf("candidate escaped: %w", safety.ErrEscapesRoot)
+	}
+
+	err := s.Pull(t.Context(), []string{"linked/secret"}, "")
+	if !errors.Is(err, safety.ErrEscapesRoot) {
+		t.Fatalf("Pull error = %v, want ErrEscapesRoot", err)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("rsync invocations = %d, want 0", len(f.calls))
+	}
+}
+
+func TestPullLocalModeRejectsRemoteSymlinkEscape(t *testing.T) {
+	t.Parallel()
+
+	remote, outside := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(outside, "secret.txt"), "not an artifact")
+	if err := os.Symlink(outside, filepath.Join(remote, "linked")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	f := &fakeRunner{}
+	s, _ := newPullSyncer(t, f)
+	s.Host = ""
+	s.RemoteWorktree = remote
+	err := s.Pull(t.Context(), []string{"linked/secret.txt"}, "")
+	if !errors.Is(err, safety.ErrEscapesRoot) {
+		t.Fatalf("Pull error = %v, want ErrEscapesRoot", err)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("rsync invocations = %d, want 0", len(f.calls))
+	}
+}
+
+func TestPullRejectsLocalParentSymlink(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeRunner{}
+	s, root := newPullSyncer(t, f)
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "reports")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	err := s.Pull(t.Context(), []string{"reports/result.txt"}, "")
+	if err == nil || !strings.Contains(err.Error(), "symbolic link") {
+		t.Fatalf("Pull error = %v, want symlink rejection", err)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("rsync invocations = %d, want 0", len(f.calls))
+	}
+	if _, statErr := os.Stat(filepath.Join(outside, "result.txt")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("outside result stat error = %v, want not-exist", statErr)
 	}
 }
 

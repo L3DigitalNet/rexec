@@ -3,10 +3,30 @@
 package exec
 
 import (
+	"io"
 	"os"
 	osexec "os/exec"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
+
+type descriptorReader interface {
+	Fd() uintptr
+}
+
+// foregroundTerminal reports whether stdin is a terminal currently owned by
+// the caller's process group. Such a child must share the group to preserve
+// normal interactive reads; non-terminal and background-terminal descriptors
+// can safely use an isolated process group.
+func foregroundTerminal(stdin io.Reader) bool {
+	fdReader, ok := stdin.(descriptorReader)
+	if !ok {
+		return false
+	}
+	foregroundGroup, err := unix.IoctlGetInt(int(fdReader.Fd()), unix.TIOCGPGRP)
+	return err == nil && foregroundGroup == syscall.Getpgrp()
+}
 
 // setProcessGroup places the child in its own process group when isolate is
 // true, so that cancellation can reach the whole tree (ssh and the processes it

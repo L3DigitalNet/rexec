@@ -16,6 +16,9 @@ func TestQuote(t *testing.T) {
 	}{
 		{name: "empty", arg: "", want: "''"},
 		{name: "plain word", arg: "pytest", want: "pytest"},
+		{name: "reserved if", arg: "if", want: "'if'"},
+		{name: "reserved then", arg: "then", want: "'then'"},
+		{name: "reserved while", arg: "while", want: "'while'"},
 		{name: "safe punctuation", arg: "a-b_c.d/e:f,g", want: "a-b_c.d/e:f,g"},
 		{name: "absolute path", arg: "/srv/rexec/state", want: "/srv/rexec/state"},
 		{name: "dot relative path", arg: "./build", want: "./build"},
@@ -116,6 +119,7 @@ func TestQuoteRoundTripThroughShell(t *testing.T) {
 	argvs := [][]string{
 		{""},
 		{"plain"},
+		{"if", "then", "while", "pytest"},
 		{"-rf", "--jobs=4"},
 		{"a b", "a\tb", "a\nb"},
 		{"it's", "'", "''", `'; rm -rf /; '`},

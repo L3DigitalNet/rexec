@@ -36,9 +36,10 @@ const (
 
 	// ControlFailure means a management operation (remote directory creation,
 	// cleanup, or a capability probe) failed. These run before any user command
-	// exists, so completion is not in doubt and nothing remote was started:
-	// spec §27.12 cases 1-2, never §18.6. It shares the client-failure exit
-	// status because the reserved range names one client-side failure code.
+	// exists, so the requested command's completion is not in doubt even though
+	// the control operation itself may have started: spec §27.12 cases 1-2,
+	// never §18.6. It shares the client-failure exit status because the reserved
+	// range names one client-side failure code.
 	ControlFailure
 
 	// RemoteExit means the remote command ran and exited. This is a command

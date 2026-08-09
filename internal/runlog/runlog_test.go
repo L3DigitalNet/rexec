@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gofrs/flock"
 )
@@ -18,7 +19,7 @@ func sample() Record {
 		WorkspaceID:      "repo-0123456789ab",
 		Host:             "worker",
 		Mode:             ModeRemote,
-		Argv:             []string{"uv", "run", "pytest", "-k", "not slow"},
+		Argv:             SafeArgv([]string{"uv", "run", "pytest", "-k", "not slow"}),
 		RelDir:           "packages/api",
 		SyncPasses:       2,
 		SyncMS:           1200,
@@ -71,6 +72,24 @@ func TestAppendRoundTrip(t *testing.T) {
 	if got.SyncMS != want.SyncMS || got.ExecMS != want.ExecMS || got.PullMS != want.PullMS {
 		t.Errorf("durations = %d/%d/%d, want %d/%d/%d",
 			got.SyncMS, got.ExecMS, got.PullMS, want.SyncMS, want.ExecMS, want.PullMS)
+	}
+}
+
+func TestAppendSanitizesArgvAtThePersistenceBoundary(t *testing.T) {
+	t.Parallel()
+
+	l, err := New(t.TempDir(), 0)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	rec := sample()
+	rec.Argv = []string{"tool", "--token", "credential-value-should-not-persist"}
+	if err := l.Append(rec); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	line := historyLines(t, l)[0]
+	if strings.Contains(line, "credential-value-should-not-persist") {
+		t.Errorf("history contains caller argv: %q", line)
 	}
 }
 
@@ -266,6 +285,159 @@ func TestOpenLastRunTruncates(t *testing.T) {
 	}
 }
 
+func TestOpenLastRunRefusesConcurrentWriterWithoutWaiting(t *testing.T) {
+	t.Parallel()
+
+	l, err := New(t.TempDir(), 0)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	first, err := l.OpenLastRun()
+	if err != nil {
+		t.Fatalf("first OpenLastRun: %v", err)
+	}
+	if _, err := first.WriteString("first\n"); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+
+	started := time.Now()
+	if second, err := l.OpenLastRun(); err == nil {
+		_ = second.Close()
+		t.Fatal("second OpenLastRun acquired the active writer lock")
+	}
+	if elapsed := time.Since(started); elapsed > 250*time.Millisecond {
+		t.Errorf("contended OpenLastRun took %s, want a prompt best-effort refusal", elapsed)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("close first: %v", err)
+	}
+
+	second, err := l.OpenLastRun()
+	if err != nil {
+		t.Fatalf("OpenLastRun after release: %v", err)
+	}
+	if _, err := second.WriteString("second\n"); err != nil {
+		t.Fatalf("second write: %v", err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatalf("close second: %v", err)
+	}
+
+	data, err := os.ReadFile(l.LastRunPath()) // #nosec G304 -- test-owned temporary path.
+	if err != nil {
+		t.Fatalf("read last run: %v", err)
+	}
+	if string(data) != "second\n" {
+		t.Errorf("last-run.log = %q, want only the serialized second run", data)
+	}
+}
+
+func TestRunlogRefusesSymlinks(t *testing.T) {
+	t.Parallel()
+
+	t.Run("directory", func(t *testing.T) {
+		root := t.TempDir()
+		target := t.TempDir()
+		if err := os.Symlink(target, filepath.Join(root, DirName)); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		if _, err := New(root, 0); err == nil {
+			t.Fatal("New followed a symbolic log directory")
+		}
+		if _, err := os.Stat(filepath.Join(target, GitignoreName)); !os.IsNotExist(err) {
+			t.Errorf("external target was modified: %v", err)
+		}
+	})
+
+	t.Run("data files", func(t *testing.T) {
+		root := t.TempDir()
+		l, err := New(root, 0)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		target := filepath.Join(t.TempDir(), "target")
+		if err := os.WriteFile(target, []byte("outside\n"), 0o600); err != nil {
+			t.Fatalf("seed target: %v", err)
+		}
+
+		if err := os.Symlink(target, l.HistoryPath()); err != nil {
+			t.Fatalf("history symlink: %v", err)
+		}
+		if err := l.Append(sample()); err == nil {
+			t.Fatal("Append followed a symbolic history")
+		}
+		if err := os.Remove(l.HistoryPath()); err != nil {
+			t.Fatalf("remove history symlink: %v", err)
+		}
+		if err := os.Symlink(target, l.LastRunPath()); err != nil {
+			t.Fatalf("last-run symlink: %v", err)
+		}
+		if _, err := l.OpenLastRun(); err == nil {
+			t.Fatal("OpenLastRun followed a symbolic log")
+		}
+
+		data, err := os.ReadFile(target) // #nosec G304 -- test-owned temporary path.
+		if err != nil {
+			t.Fatalf("read target: %v", err)
+		}
+		if string(data) != "outside\n" {
+			t.Errorf("external target = %q, want it untouched", data)
+		}
+	})
+
+	t.Run("gitignore", func(t *testing.T) {
+		root := t.TempDir()
+		l, err := New(root, 0)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		path := filepath.Join(l.Dir(), GitignoreName)
+		if err := os.Remove(path); err != nil {
+			t.Fatalf("remove .gitignore: %v", err)
+		}
+		target := filepath.Join(t.TempDir(), "target")
+		if err := os.WriteFile(target, []byte("outside\n"), 0o600); err != nil {
+			t.Fatalf("seed target: %v", err)
+		}
+		if err := os.Symlink(target, path); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		if _, err := New(root, 0); err == nil {
+			t.Fatal("New accepted a symbolic .gitignore")
+		}
+	})
+
+	t.Run("lock files", func(t *testing.T) {
+		l, err := New(t.TempDir(), 0)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		target := filepath.Join(t.TempDir(), "target")
+		if err := os.WriteFile(target, []byte("outside\n"), 0o600); err != nil {
+			t.Fatalf("seed target: %v", err)
+		}
+
+		historyLock := filepath.Join(l.Dir(), RotateLockName)
+		if err := os.Symlink(target, historyLock); err != nil {
+			t.Fatalf("history lock symlink: %v", err)
+		}
+		if err := l.Append(sample()); err == nil {
+			t.Fatal("Append accepted a symbolic history lock")
+		}
+		if err := os.Remove(historyLock); err != nil {
+			t.Fatalf("remove history lock: %v", err)
+		}
+
+		lastRunLock := filepath.Join(l.Dir(), LastRunLockName)
+		if err := os.Symlink(target, lastRunLock); err != nil {
+			t.Fatalf("last-run lock symlink: %v", err)
+		}
+		if _, err := l.OpenLastRun(); err == nil {
+			t.Fatal("OpenLastRun accepted a symbolic writer lock")
+		}
+	})
+}
+
 // Failures are reported, never panicked or papered over: the caller decides to
 // carry on without logging.
 func TestFailuresAreReported(t *testing.T) {
@@ -413,16 +585,9 @@ func historyLines(t *testing.T, l *Logger) []string {
 	return strings.Split(trimmed, "\n")
 }
 
-// Rotation is serialized between processes, so a history that another process is
-// already rotating is left alone rather than rotated a second time — which is
-// what would destroy the one generation the first process just preserved.
-//
-// A second process is not needed to prove it: the lock is an OS file lock taken
-// through a separate descriptor, so a second flock handle in this process
-// contends exactly as a second rexec would. The lost-generation race itself
-// cannot be reproduced deterministically, which is why the lock exists rather
-// than a test for the window.
-func TestRotationSkipsAHistoryAnotherProcessIsRotating(t *testing.T) {
+// Rotation and append share one critical section. A contender must wait and
+// then append to the current generation, never an inode that was renamed away.
+func TestAppendWaitsForRotationAndWritesCurrentGeneration(t *testing.T) {
 	t.Parallel()
 
 	l, err := New(t.TempDir(), 1)
@@ -440,27 +605,51 @@ func TestRotationSkipsAHistoryAnotherProcessIsRotating(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = held.Unlock() })
 
-	// The append still succeeds: rotation is best-effort and contention is not a
-	// failure the caller should ever hear about.
-	if err := l.Append(sample()); err != nil {
-		t.Fatalf("Append: %v", err)
+	result := make(chan error, 1)
+	go func() { result <- l.Append(sample()) }()
+	select {
+	case err := <-result:
+		t.Fatalf("Append returned before the history lock was released: %v", err)
+	case <-time.After(50 * time.Millisecond):
 	}
-	if _, err := os.Stat(filepath.Join(l.Dir(), RotatedHistoryName)); !os.IsNotExist(err) {
-		t.Errorf("stat %s = %v, want no rotation while the lock is held", RotatedHistoryName, err)
-	}
-
-	if lines := historyLines(t, l); len(lines) != 2 {
-		t.Errorf("history holds %d lines, want the seeded one plus the appended one", len(lines))
-	}
-
-	// Once the lock is released the next append rotates as usual.
 	if err := held.Unlock(); err != nil {
 		t.Fatalf("Unlock: %v", err)
 	}
-	if err := l.Append(sample()); err != nil {
-		t.Fatalf("second Append: %v", err)
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Append did not acquire the released history lock")
 	}
 	if _, err := os.Stat(filepath.Join(l.Dir(), RotatedHistoryName)); err != nil {
 		t.Errorf("stat %s = %v, want the rotated generation", RotatedHistoryName, err)
+	}
+	if lines := historyLines(t, l); len(lines) != 1 {
+		t.Errorf("current history holds %d lines, want the contender's record", len(lines))
+	}
+}
+
+func TestSafeArgv(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		in   []string
+		want []string
+	}{
+		{name: "empty"},
+		{name: "executable", in: []string{"/usr/bin/make"}, want: []string{"make"}},
+		{name: "arguments", in: []string{"/usr/bin/make", "TOKEN=secret", "test"}, want: []string{"make", "<2 arguments redacted>"}},
+		{name: "shell", in: []string{"/bin/sh", "-c", "TOKEN=secret command"}, want: []string{"sh", "-c", "<shell expression redacted>"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := SafeArgv(tc.in); !slices.Equal(got, tc.want) {
+				t.Errorf("SafeArgv(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
 	}
 }

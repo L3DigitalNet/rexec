@@ -3,9 +3,14 @@
 package exec
 
 import (
+	"io"
 	"os"
 	osexec "os/exec"
 )
+
+// foregroundTerminal is false where this package has no portable job-control
+// support; setProcessGroup is a no-op on those platforms anyway.
+func foregroundTerminal(_ io.Reader) bool { return false }
 
 // setProcessGroup is a no-op on platforms without POSIX process groups;
 // cancellation there reaches only the direct child.

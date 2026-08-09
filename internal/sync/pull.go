@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 
 	"github.com/L3DigitalNet/remote-execution/internal/exec"
 	"github.com/L3DigitalNet/remote-execution/internal/safety"
@@ -72,14 +73,16 @@ func (s *Syncer) pullOne(ctx context.Context, requested, destRoot string) error 
 		return err
 	}
 
-	// The remote worktree is a POSIX path regardless of the local platform, so
-	// it is joined with path, not filepath.
-	source := remoteSpec(s.Host, path.Join(s.RemoteWorktree, rel))
+	sourcePath, err := s.resolvePullSource(ctx, rel)
+	if err != nil {
+		return err
+	}
+	source := remoteSpec(s.Host, sourcePath)
 
 	localTarget := filepath.Join(destRoot, filepath.FromSlash(rel))
-	parent := filepath.Dir(localTarget)
-	if err := os.MkdirAll(parent, pullDirPerm); err != nil {
-		return fmt.Errorf("create %s: %w", parent, err)
+	parent, err := preparePullDestination(destRoot, localTarget)
+	if err != nil {
+		return err
 	}
 
 	// rsync is handed the parent directory, not the target itself; see
@@ -95,4 +98,84 @@ func (s *Syncer) pullOne(ctx context.Context, requested, destRoot string) error 
 		return &RsyncError{Argv: argv, Code: code}
 	}
 	return nil
+}
+
+func (s *Syncer) resolvePullSource(ctx context.Context, rel string) (string, error) {
+	if s.Host != "" {
+		if s.ResolveRemotePath == nil {
+			return "", errors.New("remote artifact resolver is required for hosted pulls")
+		}
+		resolved, err := s.ResolveRemotePath(ctx, s.RemoteWorktree, rel)
+		if err != nil {
+			return "", fmt.Errorf("resolve remote artifact: %w", err)
+		}
+		if !path.IsAbs(resolved) {
+			return "", fmt.Errorf("remote artifact resolver returned non-absolute path %q", resolved)
+		}
+		return path.Clean(resolved), nil
+	}
+
+	root, err := filepath.EvalSymlinks(s.RemoteWorktree)
+	if err != nil {
+		return "", fmt.Errorf("resolve artifact root %s: %w", s.RemoteWorktree, err)
+	}
+	candidate, err := filepath.EvalSymlinks(filepath.Join(root, filepath.FromSlash(rel)))
+	if err != nil {
+		return "", fmt.Errorf("resolve artifact %s: %w", rel, err)
+	}
+	inside, err := filepath.Rel(root, candidate)
+	if err != nil {
+		return "", fmt.Errorf("resolve artifact %s relative to root: %w", rel, err)
+	}
+	if inside == "." || inside == ".." || strings.HasPrefix(inside, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("artifact %q resolves outside remote worktree: %w", rel, safety.ErrEscapesRoot)
+	}
+	return candidate, nil
+}
+
+// preparePullDestination creates the artifact's parent without traversing a
+// symlink below destRoot. A repository-controlled parent symlink must not turn
+// a pull into a write outside the repository.
+func preparePullDestination(destRoot, localTarget string) (string, error) {
+	if err := os.MkdirAll(destRoot, pullDirPerm); err != nil {
+		return "", fmt.Errorf("create artifact root %s: %w", destRoot, err)
+	}
+	root, err := os.OpenRoot(destRoot)
+	if err != nil {
+		return "", fmt.Errorf("open artifact root %s: %w", destRoot, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	relTarget, err := filepath.Rel(destRoot, localTarget)
+	if err != nil {
+		return "", fmt.Errorf("resolve artifact destination: %w", err)
+	}
+	parentRel := filepath.Dir(relTarget)
+	if parentRel != "." {
+		current := ""
+		for _, component := range strings.Split(parentRel, string(filepath.Separator)) {
+			current = filepath.Join(current, component)
+			info, statErr := root.Lstat(current)
+			switch {
+			case statErr == nil && info.Mode()&os.ModeSymlink != 0:
+				return "", fmt.Errorf("artifact destination parent %s is a symbolic link", filepath.Join(destRoot, current))
+			case statErr == nil && !info.IsDir():
+				return "", fmt.Errorf("artifact destination parent %s is not a directory", filepath.Join(destRoot, current))
+			case statErr == nil:
+				continue
+			case !errors.Is(statErr, fs.ErrNotExist):
+				return "", fmt.Errorf("inspect artifact destination parent %s: %w", filepath.Join(destRoot, current), statErr)
+			}
+			if mkdirErr := root.Mkdir(current, pullDirPerm); mkdirErr != nil {
+				return "", fmt.Errorf("create artifact destination parent %s: %w", filepath.Join(destRoot, current), mkdirErr)
+			}
+		}
+	}
+
+	if info, statErr := root.Lstat(relTarget); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("artifact destination %s is a symbolic link", localTarget)
+	} else if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+		return "", fmt.Errorf("inspect artifact destination %s: %w", localTarget, statErr)
+	}
+	return filepath.Dir(localTarget), nil
 }

@@ -25,7 +25,7 @@ import (
 // run's identity immediately after attaching.
 type runRecorder struct {
 	logger *runlog.Logger
-	file   *os.File
+	file   *runlog.LockedFile
 	rec    runlog.Record
 
 	// restore puts the previous slog default back when the run ends, so a test
@@ -44,7 +44,7 @@ func newRunRecorder(a *app, inv invocation, argv []string) *runRecorder {
 		// the attempted location keeps a failed remote run distinguishable from
 		// a local one.
 		Mode:      runlog.ModeRemote,
-		Argv:      argv,
+		Argv:      runlog.SafeArgv(argv),
 		Artifacts: inv.opts.pull,
 	})
 }
@@ -152,7 +152,7 @@ func (r *runRecorder) attachLastRun(inv invocation) {
 	r.restore = func() { slog.SetDefault(previous) }
 	slog.SetDefault(slog.New(runlog.NewMultiHandler(
 		newLogHandler(os.Stderr, inv.opts.logLevel()),
-		newLogHandler(file, slog.LevelDebug),
+		runlog.NewRedactingHandler(newLogHandler(file.File, slog.LevelDebug)),
 	)))
 }
 
@@ -202,6 +202,16 @@ func (r *runRecorder) observeParallel(detected, jobs int, injected bool) {
 	r.rec.CPUsDetected = detected
 	r.rec.JobsEffective = jobs
 	r.rec.ParallelInjected = injected
+}
+
+// observeCommand replaces the requested-command summary with the command that
+// will actually execute after adapter rewriting. SafeArgv deliberately retains
+// no caller-provided values.
+func (r *runRecorder) observeCommand(argv []string) {
+	if r == nil {
+		return
+	}
+	r.rec.Argv = runlog.SafeArgv(argv)
 }
 
 func (r *runRecorder) observeExec(d time.Duration) {

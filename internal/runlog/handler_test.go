@@ -119,3 +119,42 @@ func TestMultiHandlerPropagatesAttrsAndGroups(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactingHandlerRemovesPersistentCommandValues(t *testing.T) {
+	t.Parallel()
+
+	const secret = "credential-value-should-not-persist" // #nosec G101 -- synthetic marker verifies handler redaction.
+	var sink strings.Builder
+	h := NewRedactingHandler(slog.NewTextHandler(&sink, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	logger := slog.New(h).With(slog.Group("bound", "argv", []string{"tool", secret}))
+	logger.Debug("run",
+		"argv", []string{"/usr/bin/tool", "--token", secret},
+		"error", errors.New("exec tool --token "+secret+": failed"))
+
+	got := sink.String()
+	if strings.Contains(got, secret) {
+		t.Errorf("persistent diagnostic contains secret: %q", got)
+	}
+	for _, want := range []string{"tool", "arguments redacted", redactedError} {
+		if !strings.Contains(got, want) {
+			t.Errorf("persistent diagnostic = %q, want %q", got, want)
+		}
+	}
+}
+
+func TestRedactingHandlerMakesShellSourceOpaque(t *testing.T) {
+	t.Parallel()
+
+	const source = "TOKEN=secret deploy --password=hunter2"
+	var sink strings.Builder
+	logger := slog.New(NewRedactingHandler(slog.NewTextHandler(&sink, nil)))
+	logger.Info("shell", "argv", []string{"sh", "-c", source})
+
+	got := sink.String()
+	if strings.Contains(got, source) || strings.Contains(got, "hunter2") {
+		t.Errorf("persistent diagnostic contains shell source: %q", got)
+	}
+	if !strings.Contains(got, "shell expression redacted") {
+		t.Errorf("persistent diagnostic = %q, want opaque shell marker", got)
+	}
+}

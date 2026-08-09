@@ -27,7 +27,7 @@ func cmdSync(ctx context.Context, inv invocation) (int, error) {
 }
 
 func syncWorkspace(ctx context.Context, a *app, inv invocation) (int, error) {
-	if err := a.client.Preflight(ctx); err != nil {
+	if err := managementPreflight(ctx, a); err != nil {
 		return classify(err), err
 	}
 
@@ -49,6 +49,7 @@ func syncWorkspace(ctx context.Context, a *app, inv invocation) (int, error) {
 	if err != nil {
 		return remote.ExitClientFailure, err
 	}
+	syncer.ResolveRemotePath = a.client.ResolveUnderRoot
 	syncer.Stderr = os.Stderr
 	passes, err := syncer.Converge(ctx)
 	if err != nil {
@@ -100,7 +101,7 @@ func cmdClean(ctx context.Context, inv invocation) (int, error) {
 }
 
 func cleanWorkspace(ctx context.Context, a *app, inv invocation) (int, error) {
-	if err := a.client.Preflight(ctx); err != nil {
+	if err := managementPreflight(ctx, a); err != nil {
 		return classify(err), err
 	}
 
@@ -136,6 +137,21 @@ func cleanWorkspace(ctx context.Context, a *app, inv invocation) (int, error) {
 		}
 	}
 	return 0, nil
+}
+
+// managementPreflight preserves caller cancellation as a client-side
+// interruption. Client.Preflight otherwise classifies every failed probe as an
+// unavailable host, which is useful for run fallback but wrong for management
+// commands that never fall back.
+func managementPreflight(ctx context.Context, a *app) error {
+	err := a.client.Preflight(ctx)
+	if err == nil {
+		return nil
+	}
+	if cancelErr := cancellationError(ctx.Err(), a.cfg.Host, "preflight"); cancelErr != nil {
+		return cancelErr
+	}
+	return err
 }
 
 // holdLock acquires the workspace lock and returns a release function suitable
@@ -231,6 +247,17 @@ func doctorChecks(ctx context.Context, a *app, c *checklist) (int, error) {
 		}
 	}
 
+	var req provision.Requirements
+	if a.cfg.Provision.Enabled {
+		var err error
+		req, err = provision.RequirementsFrom(a.cfg.Provision, a.cfg.RemoteStateRoot, a.cfg.RemoteCacheRoot)
+		if err != nil {
+			c.fail("provisioning requirements: %v", err)
+			c.skip("remaining remote checks (invalid provisioning declaration)")
+			return doctorResult(c)
+		}
+	}
+
 	if err := a.client.Preflight(ctx); err != nil {
 		c.fail("ssh host %s reachable: %v", a.cfg.Host, err)
 		c.skip("remaining remote checks (no usable ssh connection to %s)", a.cfg.Host)
@@ -241,7 +268,7 @@ func doctorChecks(ctx context.Context, a *app, c *checklist) (int, error) {
 	// authenticates without a prompt (spec §15).
 	c.ok("noninteractive ssh (BatchMode) works")
 
-	doctorRemote(ctx, a, c)
+	doctorRemote(ctx, a, c, req)
 	return doctorResult(c)
 }
 
@@ -257,7 +284,7 @@ func doctorResult(c *checklist) (int, error) {
 // doctorRemote runs checks 6-16 of spec §16. Each check reports its own outcome;
 // a transport error inside one is reported and the checklist continues, because
 // a partial report is more useful than an early exit.
-func doctorRemote(ctx context.Context, a *app, c *checklist) {
+func doctorRemote(ctx context.Context, a *app, c *checklist, req provision.Requirements) {
 	for _, tool := range []string{"rsync", "bash"} {
 		code, out, err := a.remoteStatus(ctx, []string{"command", "-v", tool})
 		switch {
@@ -318,22 +345,16 @@ func doctorRemote(ctx context.Context, a *app, c *checklist) {
 		c.ok("remote logical CPUs: %d", cpus)
 	}
 
-	doctorProvisioning(ctx, a, c)
+	doctorProvisioning(ctx, a, c, req)
 }
 
 // doctorProvisioning covers checks 13-16: the declared baseline, the declared
 // shared tools, this repository's contribution to them, and whether `rexec
 // setup` would change the host. It uses the same Plan the setup command does,
 // so the report cannot drift from what setup would actually do.
-func doctorProvisioning(ctx context.Context, a *app, c *checklist) {
+func doctorProvisioning(ctx context.Context, a *app, c *checklist, req provision.Requirements) {
 	if !a.cfg.Provision.Enabled {
 		c.ok("provisioning disabled ([provision] enabled = false)")
-		return
-	}
-
-	req, err := provision.RequirementsFrom(a.cfg.Provision, a.cfg.RemoteStateRoot, a.cfg.RemoteCacheRoot)
-	if err != nil {
-		c.fail("provisioning requirements: %v", err)
 		return
 	}
 
@@ -444,13 +465,13 @@ func setupHost(ctx context.Context, a *app, inv invocation) (int, error) {
 	if !a.cfg.Provision.Enabled {
 		return remote.ExitClientFailure, errors.New("provisioning is disabled ([provision] enabled = false); no host changes were attempted")
 	}
-	if err := a.client.Preflight(ctx); err != nil {
-		return classify(err), err
-	}
 
 	req, err := provision.RequirementsFrom(a.cfg.Provision, a.cfg.RemoteStateRoot, a.cfg.RemoteCacheRoot)
 	if err != nil {
 		return remote.ExitClientFailure, err
+	}
+	if err := managementPreflight(ctx, a); err != nil {
+		return classify(err), err
 	}
 
 	// --check never mutates, so it can never prompt; anything else may reach a

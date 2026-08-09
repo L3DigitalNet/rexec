@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -169,6 +170,56 @@ func TestConfigInitForceOverwrites(t *testing.T) {
 	}
 	if string(written) != userConfigTemplate {
 		t.Error("--force did not replace the file with the template")
+	}
+}
+
+func TestWriteConfigTemplateRefusesSymlinks(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		dangling bool
+		force    bool
+	}{
+		{name: "existing target"},
+		{name: "existing target with force", force: true},
+		{name: "dangling target", dangling: true},
+		{name: "dangling target with force", dangling: true, force: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			target := filepath.Join(dir, "target.toml")
+			link := filepath.Join(dir, "config.toml")
+			original := "keep this"
+			if !tc.dangling {
+				if err := os.WriteFile(target, []byte(original), 0o600); err != nil {
+					t.Fatalf("write target: %v", err)
+				}
+			}
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatalf("create symlink: %v", err)
+			}
+
+			err := writeConfigTemplate(link, "replacement", tc.force)
+			if err == nil || !strings.Contains(err.Error(), "symbolic link") {
+				t.Fatalf("writeConfigTemplate() error = %v, want symbolic-link refusal", err)
+			}
+			if tc.dangling {
+				if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("dangling target was created: %v", err)
+				}
+				return
+			}
+			got, err := os.ReadFile(target) // #nosec G304 -- target is inside the test sandbox.
+			if err != nil {
+				t.Fatalf("read target: %v", err)
+			}
+			if string(got) != original {
+				t.Errorf("symlink target = %q, want %q", got, original)
+			}
+		})
 	}
 }
 

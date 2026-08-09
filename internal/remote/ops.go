@@ -126,22 +126,97 @@ func (c *Client) EnsureDirs(ctx context.Context, dirs ...string) error {
 // generated command prints the exact path it removes to the remote stderr
 // (spec §17.4).
 //
-// Containment is lexical (see internal/safety), so the command must not follow
-// symlinks out of the validated subtree. Plain `rm -rf -- PATH` satisfies that:
-// rm removes a symlink itself and never descends through it.
+// The local validation is only the first boundary: an intermediate component
+// can be a remote symlink. The remote command therefore resolves both paths,
+// rechecks strict containment, and removes the resolved target. Passing the
+// original lexical path to rm would let an ancestor symlink escape the root.
 func (c *Client) RemoveUnderRoot(ctx context.Context, root, target string) error {
 	validated, err := safety.ValidateUnderRoot(root, target)
 	if err != nil {
 		return &Error{Kind: ClientFailure, Op: "remove", Host: c.Host, Err: err}
 	}
+	if strings.ContainsAny(root, "\r\n") || strings.ContainsAny(validated, "\r\n") {
+		return &Error{
+			Kind: ClientFailure,
+			Op:   "remove",
+			Host: c.Host,
+			Err:  fmt.Errorf("remote removal paths must not contain newlines"),
+		}
+	}
 
 	slog.Info("removing remote path", "host", c.Host, "path", validated)
-	quoted := shell.Quote(validated)
-	// The format string carries a literal backslash-n for printf(1) to expand;
-	// a real newline here would be embedded in the command string instead.
-	cmd := "printf " + shell.Quote(`rexec: removing %s\n`) + " " + quoted + " >&2 && rm -rf -- " + quoted
+	cmd := shell.QuoteCommand([]string{"sh", "-c", removeUnderRootScript, "rexec-remove", root, validated})
 	return c.runControl(ctx, "remove", cmd)
 }
+
+// removeUnderRootScript runs on the remote host. A root that never existed is
+// already clean, while a dangling root symlink is deliberately not treated as
+// absent. realpath -m then supports a missing target below an existing root.
+const removeUnderRootScript = `if [ ! -e "$1" ] && [ ! -L "$1" ]; then exit 0; fi
+root=$(realpath -e -- "$1") || exit 1
+target=$(realpath -m -- "$2") || exit 1
+case "$target" in
+  "$root"/*) ;;
+  *) printf 'rexec: refusing path outside %s: %s\n' "$root" "$target" >&2; exit 1 ;;
+esac
+printf 'rexec: removing %s\n' "$target" >&2
+rm -rf -- "$target"`
+
+// ResolveUnderRoot returns target's canonical remote path after verifying that
+// both it and root exist and that the resolved target is strictly below the
+// resolved root. It is the remote-filesystem boundary used before an operation
+// such as artifact transfer that could otherwise follow a symlink outside the
+// workspace.
+func (c *Client) ResolveUnderRoot(ctx context.Context, root, target string) (string, error) {
+	validated, err := safety.ValidateUnderRoot(root, target)
+	if err != nil {
+		return "", &Error{Kind: ClientFailure, Op: "resolve", Host: c.Host, Err: err}
+	}
+	if strings.ContainsAny(root, "\r\n") || strings.ContainsAny(validated, "\r\n") {
+		return "", &Error{
+			Kind: ClientFailure,
+			Op:   "resolve",
+			Host: c.Host,
+			Err:  fmt.Errorf("remote resolution paths must not contain newlines"),
+		}
+	}
+
+	var stdout, stderr strings.Builder
+	code, err := c.RunControl(ctx, "resolve", RemoteCommand{
+		Argv:   []string{"sh", "-c", resolveUnderRootScript, "rexec-resolve", root, validated},
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if err != nil {
+		return "", err
+	}
+	if code != 0 {
+		return "", &Error{
+			Kind: RemoteExit,
+			Op:   "resolve",
+			Host: c.Host,
+			Err:  fmt.Errorf("remote command exited %d%s", code, detail(stderr.String())),
+		}
+	}
+
+	resolved := strings.TrimSuffix(stdout.String(), "\n")
+	if resolved == "" || strings.ContainsAny(resolved, "\r\n") {
+		return "", &Error{
+			Kind: ControlFailure,
+			Op:   "resolve",
+			Host: c.Host,
+			Err:  fmt.Errorf("remote resolver returned an invalid path"),
+		}
+	}
+	return resolved, nil
+}
+
+const resolveUnderRootScript = `root=$(realpath -e -- "$1") || exit 1
+target=$(realpath -e -- "$2") || exit 1
+case "$target" in
+  "$root"/*) printf '%s\n' "$target" ;;
+  *) printf 'rexec: refusing path outside %s: %s\n' "$root" "$target" >&2; exit 1 ;;
+esac`
 
 // Run executes r on the remote host, streaming its output, and returns the
 // remote command's exit status.
@@ -176,11 +251,9 @@ func (c *Client) Run(ctx context.Context, r RemoteCommand) (int, error) {
 		Stdout: r.Stdout,
 		Stderr: r.Stderr,
 	})
-	// internal/exec quotes the whole failing argv into its error messages, and
-	// the last element of that argv is the env-prefixed command string. The
-	// classification switch still reads the raw error (redaction preserves the
-	// wrapped chain), but only the redacted form is ever carried outward, where
-	// a caller may print or log it.
+	// Keep this boundary-level redaction even though internal/exec now omits
+	// arguments from its own errors. A custom Runner may still return an error
+	// containing the assembled environment-bearing command string.
 	err = redactEnvValues(err, r, remoteCmd)
 	switch {
 	case exec.IsStartFailure(err):
@@ -209,15 +282,39 @@ func (c *Client) Run(ctx context.Context, r RemoteCommand) (int, error) {
 	return code, nil
 }
 
-// probe runs a small remote command and captures its stdout. Its error return
-// follows internal/exec: non-nil only when ssh itself could not run or was
-// cancelled.
+// RunControl executes a probe or management command that runs before the
+// caller's requested command. Ordinary remote exit statuses are returned for
+// the caller to interpret; failures of the local ssh process, including exit
+// 255, signals and cancellation, are classified as control failures because no
+// user command has started and its completion cannot be in doubt.
+//
+// op is used only for diagnostics and should name the control operation (for
+// example, "probe" or "detect-os").
+func (c *Client) RunControl(ctx context.Context, op string, r RemoteCommand) (int, error) {
+	remoteCmd, err := BuildCommand(r)
+	if err != nil {
+		return ExitClientFailure, &Error{Kind: ClientFailure, Op: op, Host: c.Host, Err: err}
+	}
+
+	slog.Debug("remote control command",
+		"op", op,
+		"host", c.Host,
+		"dir", r.Dir,
+		"argv", r.Argv,
+		"env_names", sortedNames(r.Env))
+	return c.runControlCommand(ctx, op, remoteCmd, r)
+}
+
+// probe runs a small remote command and captures its stdout. Transport and
+// local-process failures use the control-command classification because the
+// probe runs before the user's requested command.
 func (c *Client) probe(ctx context.Context, remoteCmd string) (string, int, error) {
-	var stderr strings.Builder
-	return c.runner().Output(ctx, exec.Cmd{
-		Argv:   c.SSHArgs(remoteCmd),
+	var stdout, stderr strings.Builder
+	code, err := c.runControlCommand(ctx, "probe", remoteCmd, RemoteCommand{
+		Stdout: &stdout,
 		Stderr: &stderr,
 	})
+	return stdout.String(), code, err
 }
 
 // runControl executes a management command (mkdir, rm) whose output is
@@ -226,28 +323,18 @@ func (c *Client) probe(ctx context.Context, remoteCmd string) (string, int, erro
 // Transport loss here is deliberately *not* TransportAfterStart. Control
 // operations run before (or instead of) any user command, so nothing the user
 // asked for can have started: spec §27.12 cases 1-2 apply, not §18.6. Reporting
-// them as transport-after-start would tell the developer "remote command
-// completion is unknown" about a command that never existed, and would forbid
-// the local fallback that is legitimate when nothing ran remotely.
+// them as transport-after-start would tell the developer that the requested
+// user command's completion is unknown even though that command was never
+// attempted.
 func (c *Client) runControl(ctx context.Context, op, remoteCmd string) error {
 	var stderr strings.Builder
-	_, code, err := c.runner().Output(ctx, exec.Cmd{
-		Argv:   c.SSHArgs(remoteCmd),
+	code, err := c.runControlCommand(ctx, op, remoteCmd, RemoteCommand{
 		Stderr: &stderr,
 	})
-	switch {
-	case exec.IsStartFailure(err):
-		return &Error{Kind: ClientFailure, Op: op, Host: c.Host, Err: err}
-	case err != nil:
-		return &Error{Kind: ControlFailure, Op: op, Host: c.Host, Err: err}
-	case code == sshTransportExit:
-		return &Error{
-			Kind: ControlFailure,
-			Op:   op,
-			Host: c.Host,
-			Err:  fmt.Errorf("ssh exited %d", sshTransportExit),
-		}
-	case code != 0:
+	if err != nil {
+		return err
+	}
+	if code != 0 {
 		return &Error{
 			Kind: RemoteExit,
 			Op:   op,
@@ -256,6 +343,30 @@ func (c *Client) runControl(ctx context.Context, op, remoteCmd string) error {
 		}
 	}
 	return nil
+}
+
+func (c *Client) runControlCommand(ctx context.Context, op, remoteCmd string, r RemoteCommand) (int, error) {
+	code, err := c.runner().Run(ctx, exec.Cmd{
+		Argv:   c.SSHArgs(remoteCmd),
+		Stdin:  r.Stdin,
+		Stdout: r.Stdout,
+		Stderr: r.Stderr,
+	})
+	err = redactEnvValues(err, r, remoteCmd)
+	switch {
+	case exec.IsStartFailure(err):
+		return ExitClientFailure, &Error{Kind: ClientFailure, Op: op, Host: c.Host, Err: err}
+	case err != nil:
+		return ExitClientFailure, &Error{Kind: ControlFailure, Op: op, Host: c.Host, Err: err}
+	case code == sshTransportExit:
+		return ExitClientFailure, &Error{
+			Kind: ControlFailure,
+			Op:   op,
+			Host: c.Host,
+			Err:  fmt.Errorf("ssh exited %d", sshTransportExit),
+		}
+	}
+	return code, nil
 }
 
 // detail formats captured stderr for inclusion in an error message, collapsing

@@ -76,7 +76,7 @@ packages = [
 ]
 ```
 
-The SSH host is the exact SSH alias configured in `~/.ssh/config` (`worker` above); `rexec` does not duplicate hostname, user, or key configuration that already belongs there.
+The SSH host is the exact SSH alias configured in `~/.ssh/config` (`worker` above); `rexec` does not duplicate hostname, user, or key configuration that already belongs there. The value must be one SSH destination argument: it cannot be empty, begin with `-`, or contain whitespace or control characters.
 
 ### Repository configuration — `.rexec.toml`
 
@@ -105,15 +105,13 @@ packages = [
 [provision.tools]
 # Declarative shared tool requirements may be added here.
 
-[artifacts]
-# Optional named convenience groups for future use.
 ```
 
-`.rexec.toml` configures remote execution and declarative remote prerequisites; it is deliberately not a general task runner (spec §14.3) and has no arbitrary root-shell escape hatch.
+`.rexec.toml` configures remote execution and declarative remote prerequisites; it is deliberately not a general task runner (spec §14.3) and has no arbitrary root-shell escape hatch. Unknown keys and tables are errors. Repository tool declarations may add requirements, but a same-name declaration cannot replace a user-wide baseline probe.
 
 ### `.rexecignore`
 
-An optional per-repository file, alongside `.gitignore`, listing additional rsync exclude patterns for files that should stay local (for example, local secrets not required remotely). It is layered after the mandatory `.git/` and `.rexec/` exclusions and any `[sync] exclude` entries in `.rexec.toml`. `rexec` does not automatically treat `.gitignore` as `.rexecignore`; a missing `.rexecignore` is normal.
+An optional regular per-repository file, alongside `.gitignore`, listing additional rsync exclude patterns for files that should stay local (for example, local secrets not required remotely). A symbolic link, including a dangling one, is rejected rather than followed. The file is layered after the mandatory `.git/` and `.rexec/` exclusions and any `[sync] exclude` entries in `.rexec.toml`. `rexec` does not automatically treat `.gitignore` as `.rexecignore`; a missing `.rexecignore` is normal.
 
 Exclusion applies at synchronization time only: it stops a file from being sent, and does not remove one that is already there. A file added to `.rexecignore` after it has already been mirrored stays in the remote worktree, because the exclude rule now also hides it from the deletion pass. After newly excluding a secret, run `rexec clean` so the next synchronization rebuilds the worktree without it.
 
@@ -146,7 +144,7 @@ Because a remote `rexec` invocation is still just an ordinary shell command with
 | `--env NAME=value` | Forward one environment entry remotely (repeatable). |
 | `--shell 'expr'` | Run `expr` through the remote shell instead of an argv after `--`. |
 | `--pull path` | Copy a remote artifact back after execution (repeatable). |
-| `--no-wait` | Fail immediately when the workspace lock is held instead of waiting. |
+| `--no-wait` | Fail immediately when the workspace lock is held instead of waiting; valid for run, `sync`, and `clean`. |
 | `-v`, `-vv` | Info- and debug-level diagnostics on stderr. |
 | `--version` | Print the rexec version and exit. |
 | `-h`, `--help` | Print the built-in manual on stdout and exit `0`; also valid after a subcommand. |
@@ -157,7 +155,7 @@ Because a remote `rexec` invocation is still just an ordinary shell command with
 
 ### `rexec setup [--check|--upgrade]`
 
-Converge the remote host to the declared package/tool baseline from `[provision]` configuration. `--check` reports drift without changing anything (exit `3` if drift is found); `--upgrade` allows upgrading already-installed packages instead of only installing missing ones.
+Converge the remote host to the declared package/tool baseline from `[provision]` configuration. `--check` reports drift without changing anything (exit `3` when a package or declared tool is missing); `--upgrade` allows upgrading already-installed packages instead of only installing missing ones.
 
 ### `rexec doctor`
 
@@ -177,7 +175,7 @@ Removes remote workspace state. `--cache` clears cached artifacts only; `--all` 
 
 ### `rexec config init [--repo] [--force]`
 
-Writes an annotated starter configuration file and prints the path written. Without `--repo` the target is `~/.config/rexec/config.toml` (or the equivalent under `XDG_CONFIG_HOME`), created with its parent directories as needed; with `--repo` it is `.rexec.toml` at the discovered repository root, which requires the current directory to be inside a Git repository. An existing file is never replaced unless `--force` is given. Every key appears with its built-in default and a one-line explanation, and only `host` is active, so the file doubles as the reference.
+Writes an annotated starter configuration file and prints the path written. Without `--repo` the target is `~/.config/rexec/config.toml` (or the equivalent under `XDG_CONFIG_HOME`), created with its parent directories as needed; with `--repo` it is `.rexec.toml` at the discovered repository root, which requires the current directory to be inside a Git repository. An existing regular file is never replaced unless `--force` is given. A symbolic-link target is always refused, including with `--force`. Every key appears with its built-in default and a one-line explanation, and only `host` is active, so the file doubles as the reference.
 
 ### `rexec help [topic]`
 
@@ -191,7 +189,7 @@ Use `--pull PATH` (repeatable) to copy files or directories back from the remote
 rexec --pull dist/ -- uv build
 ```
 
-Each `--pull` path is validated against traversal before it reaches the remote side.
+Each `--pull` path is validated lexically and then resolved on the remote host. The canonical source must exist below the canonical worktree, so intermediate symlinks cannot expose another remote path. Local destination parents and targets must not be symlinks below the repository root.
 
 ## EXIT CODES
 
@@ -217,7 +215,7 @@ Codes `20`-`24` are the reserved transport/client range; `rexec` never reuses th
 | --- | --- |
 | `history.jsonl` | One JSON record appended per invocation. |
 | `history.jsonl.1` | The previous generation, kept after rotation. |
-| `last-run.log` | The most recent run's debug-level diagnostics, truncated at the start of every run. |
+| `last-run.log` | The most recent available run's redacted debug diagnostics; a concurrent writer skips this best-effort file. |
 | `.gitignore` | `*`, written on first use, so the directory ignores itself. |
 
 The directory is created on the first run and never leaves the machine: `.rexec/` is a mandatory `rsync` exclusion alongside `.git/`, so it is never synchronized to the remote host and no configuration can drop the rule. Because the directory ignores itself, adding it never dirties `git status`.
@@ -231,7 +229,7 @@ Each `history.jsonl` record carries these fields:
 | `workspace_id` | Stable per-checkout workspace identifier. |
 | `host` | The configured ssh alias; empty for a `--local` run, which selects no host. |
 | `mode` | `remote`, `local-fallback`, or `local`. |
-| `argv` | The command as supplied, before any parallelism rewriting. |
+| `argv` | A redacted summary of the effective command after any parallelism rewriting. |
 | `rel_dir` | The caller's directory relative to the repository root. |
 | `sync_passes`, `sync_ms` | Convergence passes and their wall-clock duration. |
 | `cpus_detected` | Remote logical CPU count, `0` when detection did not run or failed. |
@@ -242,7 +240,7 @@ Each `history.jsonl` record carries these fields:
 | `failure_kind` | Classification of a `rexec`-level failure; empty when the invocation completed normally, including when the command itself exited non-zero. |
 | `artifacts`, `pull_ms` | Requested `--pull` paths and the retrieval duration. |
 
-Records deliberately contain no environment values, command output, file contents, or credentials.
+Records and persistent diagnostics deliberately contain no command argument values, shell source, environment values, command output, file contents, or credentials.
 
 Logging is on by default and configured in either TOML file:
 

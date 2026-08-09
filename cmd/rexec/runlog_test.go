@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -195,6 +196,72 @@ func TestLastRunLogCapturesDebugDiagnostics(t *testing.T) {
 	}
 	if strings.Contains(string(data), "remote command") {
 		t.Errorf("last-run.log = %q, want only the most recent run", data)
+	}
+}
+
+func TestRunLogsDoNotPersistCommandSecrets(t *testing.T) {
+	p := newInproc(t)
+	const secret = "credential-value-should-not-persist" // #nosec G101 -- synthetic marker verifies persistent-log redaction.
+
+	if code := run([]string{"--local", "--", "/usr/bin/printf", "%s", secret}); code != 0 {
+		t.Fatalf("exit status = %d, want 0", code)
+	}
+
+	records := readHistory(t, p)
+	if len(records) != 1 {
+		t.Fatalf("history holds %d records, want 1", len(records))
+	}
+	encoded, err := json.Marshal(records[0])
+	if err != nil {
+		t.Fatalf("encode record: %v", err)
+	}
+	lastRun, err := os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.LastRunName)) // #nosec G304 -- test sandbox path.
+	if err != nil {
+		t.Fatalf("read last-run.log: %v", err)
+	}
+	for name, data := range map[string][]byte{"history": encoded, "last-run": lastRun} {
+		if strings.Contains(string(data), secret) {
+			t.Errorf("%s contains the command secret: %q", name, data)
+		}
+	}
+	if want := []string{"printf", "<2 arguments redacted>"}; !slices.Equal(records[0].Argv, want) {
+		t.Errorf("recorded argv = %q, want %q", records[0].Argv, want)
+	}
+}
+
+func TestRunLogsMakeShellSourceOpaque(t *testing.T) {
+	p := newInproc(t)
+	const secret = "shell-secret-should-not-persist"
+
+	if code := run([]string{"--local", "--shell=printf ok; : " + secret}); code != 0 {
+		t.Fatalf("exit status = %d, want 0", code)
+	}
+
+	records := readHistory(t, p)
+	if len(records) != 1 {
+		t.Fatalf("history holds %d records, want 1", len(records))
+	}
+	want := []string{"sh", "-c", "<shell expression redacted>"}
+	if !slices.Equal(records[0].Argv, want) {
+		t.Errorf("recorded argv = %q, want %q", records[0].Argv, want)
+	}
+	lastRun, err := os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.LastRunName)) // #nosec G304 -- test sandbox path.
+	if err != nil {
+		t.Fatalf("read last-run.log: %v", err)
+	}
+	if strings.Contains(string(lastRun), secret) {
+		t.Errorf("last-run.log contains shell source: %q", lastRun)
+	}
+}
+
+func TestRecorderUsesEffectiveCommandSummary(t *testing.T) {
+	t.Parallel()
+
+	r := &runRecorder{rec: runlog.Record{Argv: runlog.SafeArgv([]string{"go", "test", "./..."})}}
+	r.observeCommand([]string{"go", "test", "-p", "24", "./..."})
+	want := []string{"go", "<4 arguments redacted>"}
+	if !slices.Equal(r.rec.Argv, want) {
+		t.Errorf("effective argv = %q, want %q", r.rec.Argv, want)
 	}
 }
 

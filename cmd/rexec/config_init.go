@@ -252,27 +252,83 @@ func configInitTarget(repoScope bool) (path, template string, err error) {
 }
 
 // writeConfigTemplate writes content to path, refusing to replace an existing
-// file unless force is set.
+// file unless force is set. Symbolic links are always refused: configuration
+// scaffolding must never follow a link and overwrite its target.
 //
 // The refusal is the point: the file may hold a carefully tuned configuration,
 // and silently overwriting it would be unrecoverable, so the caller must say so
 // explicitly.
 func writeConfigTemplate(path, content string, force bool) error {
-	if !force {
-		switch _, err := os.Stat(path); {
-		case err == nil:
-			return fmt.Errorf("%s already exists; pass --force to overwrite it", path)
-		case !errors.Is(err, os.ErrNotExist):
-			return fmt.Errorf("inspect %s: %w", path, err)
-		}
+	info, err := os.Lstat(path)
+	switch {
+	case err == nil && info.Mode()&os.ModeSymlink != 0:
+		return fmt.Errorf("%s is a symbolic link; refusing to overwrite it", path)
+	case err == nil && !force:
+		return fmt.Errorf("%s already exists; pass --force to overwrite it", path)
+	case err != nil && !errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("inspect %s: %w", path, err)
 	}
 	if dir := filepath.Dir(path); dir != "." {
 		if err := os.MkdirAll(dir, configDirPerm); err != nil {
 			return fmt.Errorf("create %s: %w", dir, err)
 		}
 	}
-	if err := os.WriteFile(path, []byte(content), configFilePerm); err != nil {
+	if !force {
+		return createConfigTemplate(path, content)
+	}
+	return replaceConfigTemplate(path, content)
+}
+
+// createConfigTemplate uses O_EXCL so a file or link appearing after Lstat is
+// refused instead of overwritten or followed.
+func createConfigTemplate(path, content string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, configFilePerm) // #nosec G304 -- path is the selected config target.
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("%s already exists; pass --force to overwrite it", path)
+		}
+		return fmt.Errorf("create %s: %w", path, err)
+	}
+	complete := false
+	defer func() {
+		_ = f.Close()
+		if !complete {
+			_ = os.Remove(path)
+		}
+	}()
+	if _, err := f.WriteString(content); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close %s: %w", path, err)
+	}
+	complete = true
+	return nil
+}
+
+// replaceConfigTemplate writes beside the destination and renames over it.
+// Rename replaces a raced symbolic link itself rather than opening its target.
+func replaceConfigTemplate(path, content string) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".rexec-config-*")
+	if err != nil {
+		return fmt.Errorf("create temporary config beside %s: %w", path, err)
+	}
+	tmp := f.Name()
+	defer func() {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+	}()
+	if err := f.Chmod(configFilePerm); err != nil {
+		return fmt.Errorf("set permissions on temporary config for %s: %w", path, err)
+	}
+	if _, err := f.WriteString(content); err != nil {
+		return fmt.Errorf("write temporary config for %s: %w", path, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close temporary config for %s: %w", path, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return fmt.Errorf("replace %s: %w", path, err)
 	}
 	return nil
 }

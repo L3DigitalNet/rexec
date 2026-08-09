@@ -212,6 +212,7 @@ func TestXdistProbeArgv(t *testing.T) {
 		{name: "python -m pytest", argv: []string{"python", "-m", "pytest"}, want: []string{"python", "-c", "import xdist"}, found: true},
 		{name: "python3 -m pytest", argv: []string{"/usr/bin/python3", "-m", "pytest"}, want: []string{"/usr/bin/python3", "-c", "import xdist"}, found: true},
 		{name: "uv run pytest", argv: []string{"uv", "run", "pytest"}, want: []string{"uv", "run", "python", "-c", "import xdist"}, found: true},
+		{name: "uv by path", argv: []string{"/opt/uv/bin/uv", "run", "pytest"}, want: []string{"/opt/uv/bin/uv", "run", "python", "-c", "import xdist"}, found: true},
 		{name: "uv run python -m pytest", argv: []string{"uv", "run", "python3", "-m", "pytest"}, want: []string{"uv", "run", "python3", "-c", "import xdist"}, found: true},
 		{name: "make is not pytest", argv: []string{"make"}},
 		{name: "python without -m pytest", argv: []string{"python", "script.py"}},

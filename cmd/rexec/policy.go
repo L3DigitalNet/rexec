@@ -294,10 +294,10 @@ func xdistProbeArgv(argv []string) ([]string, bool) {
 		if len(argv) >= 3 && argv[1] == "run" {
 			switch commandBase(argv[2]) {
 			case "pytest", "py.test":
-				return []string{"uv", "run", "python", "-c", "import xdist"}, true
+				return []string{argv[0], "run", "python", "-c", "import xdist"}, true
 			case "python", "python3":
 				if isDashMPytest(argv, 3) {
-					return []string{"uv", "run", argv[2], "-c", "import xdist"}, true
+					return []string{argv[0], "run", argv[2], "-c", "import xdist"}, true
 				}
 			}
 		}

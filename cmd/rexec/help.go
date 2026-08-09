@@ -170,7 +170,8 @@ SUBCOMMANDS
         directory instead; --all removes both. Each path is printed before removal.
   config init [--repo] [--force]
         Write an annotated starter configuration file: the user config by default, or
-        <repository-root>/.rexec.toml with --repo. Refuses to overwrite without --force.
+        <repository-root>/.rexec.toml with --repo. Refuses symbolic-link targets always,
+        and refuses other existing files without --force.
   help [topic]
         Print this overview, or a deep dive on one topic; see TOPICS.
 
@@ -185,7 +186,7 @@ OPTIONS
   --pull path         Copy a remote path back after the command completes. Repeatable;
                       relative to the repository root; .. is rejected.
   --no-wait           Fail immediately when another rexec invocation holds this
-                      workspace, instead of waiting for it.
+                      workspace, instead of waiting for it. Valid for run, sync and clean.
   -v, -vv             Diagnostics on stderr at info and debug level. Never mixed into
                       the command's own output.
   --version           Print the rexec version and exit.
@@ -203,6 +204,7 @@ CONFIGURATION
 
   rexec config init writes an annotated starter file with every key and its default.
   rexec help config prints that same complete reference without writing anything.
+  Unknown keys fail loading. The ssh host must be one argument and cannot begin with -.
 
 PARALLELISM
   rexec detects the remote logical CPU count and exports it to your command as REXEC_JOBS.
@@ -216,7 +218,7 @@ EXIT CODES
 %s
 PREREQUISITES
   * An ssh alias for the remote host in ~/.ssh/config. rexec never duplicates hostname,
-    user, port or key settings; it passes the alias to ssh verbatim.
+    user, port or key settings; it passes one validated destination operand to ssh.
   * Noninteractive key-based authentication: rexec connects with BatchMode=yes and will
     not answer a password prompt.
   * rsync and a POSIX shell on both machines, and git locally. Any POSIX host can run
@@ -519,7 +521,7 @@ rexec records what it did in the repository it did it in, under <repo>/.rexec/:
 
   history.jsonl    one JSON record appended per invocation
   history.jsonl.1  the single previous generation, kept after rotation
-  last-run.log     the most recent run's debug diagnostics, rewritten every run
+  last-run.log     the most recent available run's redacted debug diagnostics
   .gitignore       "*", written on first use, so the directory ignores itself
 
 last-run.log always holds debug-level detail whatever -v you passed, because the run you
@@ -533,7 +535,7 @@ Each history record carries:
   workspace_id      stable per-checkout identifier
   host              the ssh alias; empty for --local, which selects no host
   mode              remote, local-fallback or local
-  argv              the command as you supplied it, before any parallelism rewriting
+  argv              redacted effective command summary after parallelism rewriting
   rel_dir           your directory relative to the repository root
   sync_passes       rsync passes convergence needed
   sync_ms           synchronization duration
@@ -546,7 +548,8 @@ Each history record carries:
   artifacts         the --pull paths requested
   pull_ms           artifact retrieval duration
 
-Records hold no environment values, command output, file contents or credentials.
+Records and last-run.log retain no command argument values, shell source, environment
+values, command output, file contents or credentials.
 
 Configuration, in either TOML file:
 

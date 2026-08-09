@@ -2,7 +2,8 @@
 
 ## Current focus
 
-- `rexec` v0.1.2 released; all acceptance criteria live-verified on Fedora and Debian. Open items in `docs/TODO.md`.
+- Review fixes are source-only; do not rebuild `bin/rexec` until the user confirms its consuming repository is finished.
+- `rexec` v0.1.2 remains the released version. Open design items are in `docs/TODO.md`.
 
 ## Active incidents
 

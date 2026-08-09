@@ -64,7 +64,10 @@ func newApp() (*app, error) {
 		sourceHost: sourceHost,
 		ws:         ws,
 		cfg:        cfg,
-		id:         workspace.ID(sourceHost, ws.Root),
+		// The path segment is sanitized, but the identity hash must retain the
+		// raw hostname. Otherwise distinct hosts such as "build_agent" and
+		// "build-agent" would share both a remote mirror and its local lock.
+		id: workspace.ID(host, ws.Root),
 	}
 	a.client = remote.New(cfg)
 
@@ -159,7 +162,7 @@ func (a *app) paths(ctx context.Context) (remotePaths, error) {
 // propagate, unlike the requested command.
 func (a *app) remoteOutput(ctx context.Context, argv []string) (string, error) {
 	var stdout, stderr strings.Builder
-	code, err := a.client.Run(ctx, remote.RemoteCommand{
+	code, err := a.client.RunControl(ctx, "probe", remote.RemoteCommand{
 		Argv:   argv,
 		Stdout: &stdout,
 		Stderr: &stderr,
@@ -182,7 +185,7 @@ func (a *app) remoteOutput(ctx context.Context, argv []string) (string, error) {
 // `test -w`). Only a transport or client failure is an error.
 func (a *app) remoteStatus(ctx context.Context, argv []string) (int, string, error) {
 	var stdout, stderr strings.Builder
-	code, err := a.client.Run(ctx, remote.RemoteCommand{
+	code, err := a.client.RunControl(ctx, "probe", remote.RemoteCommand{
 		Argv:   argv,
 		Stdout: &stdout,
 		Stderr: &stderr,

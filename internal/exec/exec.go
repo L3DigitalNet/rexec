@@ -22,6 +22,7 @@ import (
 	"os"
 	osexec "os/exec"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -85,12 +86,14 @@ type Cmd struct {
 // was not executable, the working directory was invalid, or Argv was empty.
 // Callers classify this as a client-side failure, never as a command result.
 type StartError struct {
+	// Argv contains only the executable when the error comes from Run. Error
+	// deliberately ignores later elements in manually constructed values too.
 	Argv []string
 	Err  error
 }
 
 func (e *StartError) Error() string {
-	return fmt.Sprintf("exec: cannot start %s: %v", strings.Join(e.Argv, " "), e.Err)
+	return fmt.Sprintf("exec: cannot start %s: %v", operationName(e.Argv), e.Err)
 }
 
 func (e *StartError) Unwrap() error { return e.Err }
@@ -99,12 +102,14 @@ func (e *StartError) Unwrap() error { return e.Err }
 // context was cancelled or its deadline expired. The child's exit status is
 // meaningless in this case; Err carries the context's reason.
 type CancelError struct {
+	// Argv contains only the executable when the error comes from Run. Error
+	// deliberately ignores later elements in manually constructed values too.
 	Argv []string
 	Err  error
 }
 
 func (e *CancelError) Error() string {
-	return fmt.Sprintf("exec: %s cancelled: %v", strings.Join(e.Argv, " "), e.Err)
+	return fmt.Sprintf("exec: %s cancelled: %v", operationName(e.Argv), e.Err)
 }
 
 func (e *CancelError) Unwrap() error { return e.Err }
@@ -132,6 +137,8 @@ func IsCancel(err error) bool {
 // has already applied 128+N), so a *locally* signalled ssh always means the
 // transport died with the remote side's completion unknown (spec §18.6).
 type SignalError struct {
+	// Argv contains only the executable when the error comes from Run. Error
+	// deliberately ignores later elements in manually constructed values too.
 	Argv []string
 
 	// Signal is the signal that killed the process.
@@ -142,7 +149,7 @@ type SignalError struct {
 }
 
 func (e *SignalError) Error() string {
-	return fmt.Sprintf("exec: %s was terminated by signal %v", strings.Join(e.Argv, " "), e.Signal)
+	return fmt.Sprintf("exec: %s was terminated by signal %v", operationName(e.Argv), e.Signal)
 }
 
 // IsSignaled reports whether err indicates the command was killed by a signal.
@@ -167,21 +174,27 @@ func IsSignaled(err error) bool {
 // On cancellation the child's whole process group is signalled where the
 // platform allows it, so that ssh's own children die with it.
 func Run(ctx context.Context, c Cmd) (int, error) {
-	cmd, err := c.command(ctx)
+	cmd, cancellationSent, err := c.command(ctx)
 	if err != nil {
 		return ExitStartFailure, err
 	}
 	if err := cmd.Start(); err != nil {
-		return ExitStartFailure, &StartError{Argv: c.argvCopy(), Err: err}
+		return ExitStartFailure, &StartError{Argv: c.operationArgv(), Err: err}
 	}
 
 	waitErr := cmd.Wait()
+	return interpretResult(c, waitErr, cancellationSent.Load(), ctx.Err())
+}
 
-	// Cancellation is checked before the exit status is interpreted: a killed
-	// child reports a signal status that must not be mistaken for the remote
-	// program's own exit code (spec §27.13).
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return ExitUnknown, &CancelError{Argv: c.argvCopy(), Err: ctxErr}
+// interpretResult distinguishes a cancellation that actually reached the
+// child from a context cancelled after the child had already completed. A
+// late ctx.Err() alone is not evidence that cancellation caused the result.
+func interpretResult(c Cmd, waitErr error, cancellationSent bool, ctxErr error) (int, error) {
+	if cancellationSent {
+		if ctxErr == nil {
+			ctxErr = waitErr
+		}
+		return ExitUnknown, &CancelError{Argv: c.operationArgv(), Err: ctxErr}
 	}
 	if waitErr == nil {
 		return 0, nil
@@ -191,11 +204,11 @@ func Run(ctx context.Context, c Cmd) (int, error) {
 	if errors.As(waitErr, &exitErr) {
 		code := exitCode(exitErr)
 		if sig, ok := signalOf(exitErr); ok {
-			return code, &SignalError{Argv: c.argvCopy(), Signal: sig, Code: code}
+			return code, &SignalError{Argv: c.operationArgv(), Signal: sig, Code: code}
 		}
 		return code, nil
 	}
-	return ExitUnknown, fmt.Errorf("exec: %s: %w", strings.Join(c.Argv, " "), waitErr)
+	return ExitUnknown, fmt.Errorf("exec: %s: %w", operationName(c.Argv), waitErr)
 }
 
 // Output runs the command with its standard output captured and returned as a
@@ -214,9 +227,10 @@ func Output(ctx context.Context, c Cmd) (string, int, error) {
 
 // command builds the os/exec command, including the platform-specific process
 // group setup and cancellation behaviour.
-func (c Cmd) command(ctx context.Context) (*osexec.Cmd, error) {
+func (c Cmd) command(ctx context.Context) (*osexec.Cmd, *atomic.Bool, error) {
+	cancellationSent := &atomic.Bool{}
 	if len(c.Argv) == 0 {
-		return nil, &StartError{Err: errors.New("empty argv")}
+		return nil, cancellationSent, &StartError{Err: errors.New("empty argv")}
 	}
 
 	cmd := osexec.CommandContext(ctx, c.Argv[0], c.Argv[1:]...) // #nosec G204 -- callers own argv construction; no shell is involved.
@@ -236,17 +250,32 @@ func (c Cmd) command(ctx context.Context) (*osexec.Cmd, error) {
 		cmd.Stderr = os.Stderr
 	}
 
-	// Detaching into its own process group lets cancellation reach grandchildren
-	// (ssh -> remote shell wrapper), but it also makes the child a background
-	// job for terminal purposes, where reading the tty raises SIGTTIN. Commands
-	// with wired stdin (interactive sudo during provisioning) therefore stay in
-	// the caller's group and are signalled individually.
-	setProcessGroup(cmd, c.Stdin == nil)
-	cmd.Cancel = func() error { return terminate(cmd) }
+	// A child reading the caller's foreground terminal must remain in the
+	// foreground process group or the kernel stops it with SIGTTIN. Redirected
+	// and piped stdin do not have that job-control constraint, so they still get
+	// an isolated group and tree-wide cancellation.
+	setProcessGroup(cmd, !foregroundTerminal(c.Stdin))
+	cmd.Cancel = func() error {
+		err := terminate(cmd)
+		if err == nil {
+			cancellationSent.Store(true)
+		}
+		return err
+	}
 	cmd.WaitDelay = terminateGrace
-	return cmd, nil
+	return cmd, cancellationSent, nil
 }
 
-func (c Cmd) argvCopy() []string {
-	return append([]string(nil), c.Argv...)
+func (c Cmd) operationArgv() []string {
+	if len(c.Argv) == 0 {
+		return nil
+	}
+	return []string{c.Argv[0]}
+}
+
+func operationName(argv []string) string {
+	if len(argv) == 0 || argv[0] == "" {
+		return "command"
+	}
+	return argv[0]
 }

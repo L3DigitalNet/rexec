@@ -484,7 +484,7 @@ Compute:
 
 ```text
 workspace_key =
-    source_hostname
+    raw_source_hostname
     + NUL
     + canonical_absolute_local_repo_root
 ```
@@ -507,6 +507,8 @@ This prevents collisions when:
 - multiple repositories have the same basename;
 - the same repository has multiple local clones/worktrees;
 - different source workstations execute against `worker`.
+
+The raw hostname SHALL feed the hash. Only the separate `<source-host>` path segment is sanitized; hashing that many-to-one value would make names such as `build_agent` and `build-agent` collide.
 
 The human-readable repository basename SHALL NOT be relied upon for uniqueness.
 
@@ -633,7 +635,7 @@ scratch/
 datasets/local/
 ```
 
-`.rexecignore` SHOULD itself be synchronized unless excluded.
+`.rexecignore` SHOULD itself be synchronized unless excluded. The local control file SHALL be opened without following a final symbolic link; a regular or dangling link is an error, not an absent ignore file.
 
 ### 9.5 Gitignore behavior
 
@@ -1101,7 +1103,7 @@ Release it after completion or failure.
 
 Default behavior SHOULD wait for the existing invocation to finish.
 
-Support or reserve an option such as:
+Support an option on run, `sync`, and `clean` such as:
 
 ```bash
 rexec --no-wait -- ...
@@ -1156,6 +1158,8 @@ Artifact paths SHALL:
 - be relative to the repository root or documented remote working directory;
 - remain inside the remote workspace;
 - reject `..` traversal outside the workspace;
+- resolve the remote root and source canonically, reject missing sources or symlink escapes, and pass the canonical source to the transfer;
+- reject local destination parents or targets that are symbolic links below the repository root;
 - copy only after the command completes unless explicitly configured otherwise.
 
 ### 13.2 Failure behavior
@@ -1279,8 +1283,6 @@ packages = [
 # [provision.tools.uv]
 # probe = "uv --version"
 
-[artifacts]
-# Optional named convenience groups for future use.
 ```
 
 A configured `probe` SHALL be a validated command word list (argv), never a shell expression. It is split on whitespace into a command and its arguments and passed as positional parameters to a fixed, compile-time-constant remote script, which the shell exposes as `"$@"` and never re-parses as source; repository-provided probe text therefore cannot be evaluated as code. A probe containing a shell metacharacter, a quote character, a newline, or a leading-dash command word SHALL be rejected with `ErrInvalidProbe` before any remote execution is attempted, and this rejection applies uniformly to `rexec setup`, `rexec setup --check`, and `rexec doctor` — every mode that runs a probe. This closes what was previously an arbitrary-remote-shell exposure: a hostile or careless `.rexec.toml` probe could otherwise execute as shell source merely from cloning a repository and running a read-only check.
@@ -1311,7 +1313,7 @@ rexec config init          # writes the user configuration
 rexec config init --repo   # writes <repository-root>/.rexec.toml
 ```
 
-The scaffolded file SHALL contain every key with its built-in default and a one-line explanation, commented out except for the one value a fresh install must set (`host`). It SHALL refuse to overwrite an existing file unless `--force` is given, because that file may hold a carefully tuned configuration. Parent directories SHALL be created as needed, and the written path SHALL be printed.
+The scaffolded file SHALL contain every key with its built-in default and a one-line explanation, commented out except for the one value a fresh install must set (`host`). It SHALL refuse to overwrite an existing regular file unless `--force` is given, because that file may hold a carefully tuned configuration. A symbolic-link target SHALL always be refused, including a dangling link and including under `--force`. Parent directories SHALL be created as needed, and the written path SHALL be printed.
 
 `rexec help config` SHALL print exactly the same annotated reference without writing anything. The scaffold and the help topic SHALL share one source so the generated file is trustworthy as documentation, and that source SHALL be validated against the configuration parser so a template can never produce a file `rexec` itself rejects.
 
@@ -1325,7 +1327,7 @@ Use the existing SSH alias, `worker` by default:
 ssh worker
 ```
 
-The configured `host` value SHALL be passed to `ssh` verbatim. `rexec` SHALL NOT interpret, resolve, or duplicate the hostname, user, port, key, or proxy settings that `~/.ssh/config` already owns, so any alias naming a reachable POSIX/Linux host works unchanged.
+The configured `host` value SHALL be one SSH destination argument. Empty values, leading `-`, whitespace, and control characters SHALL be rejected before SSH. The validated value SHALL be passed verbatim after an explicit option terminator. `rexec` SHALL NOT resolve or duplicate the hostname, user, port, key, or proxy settings that `~/.ssh/config` already owns.
 
 The implementation SHALL assume key-based or otherwise noninteractive authentication is configured.
 
@@ -1499,7 +1501,7 @@ rexec config init --force
 
 Write the annotated starter configuration defined in Section 14.4: the user configuration by default, or `<repository-root>/.rexec.toml` with `--repo`. `--repo` requires the current directory to be inside a Git repository; the user-level file deliberately does not, because writing it is the first thing done with a freshly installed binary.
 
-An existing file SHALL NOT be overwritten without `--force`.
+An existing regular file SHALL NOT be overwritten without `--force`. A symbolic-link target SHALL always be refused.
 
 ### 17.6 Help
 
@@ -1646,7 +1648,7 @@ rexec_version
 workspace_id
 host
 mode                      # remote | local-fallback | local
-command                   # argv as executed
+command                   # redacted summary of argv as executed
 relative_working_directory
 sync_passes
 sync_duration
@@ -1670,7 +1672,7 @@ The purpose is twofold: performance tracking across runs — elapsed time, avail
 <repository-root>/.rexec/last-run.log
 ```
 
-This file SHALL be overwritten on each invocation. It exists so that a failure can be diagnosed from the run that already happened, rather than by reproducing it under `-vv` — which is frequently impossible for an intermittent transport failure or a race in synchronization.
+This file SHALL be overwritten by one invocation at a time. A concurrent invocation SHALL skip this best-effort destination rather than block or interleave its records. It exists so that a failure can be diagnosed from the available run that already happened, rather than by reproducing it under `-vv` — which is frequently impossible for an intermittent transport failure or a race in synchronization.
 
 Terminal diagnostic verbosity remains governed by `-v`/`-vv`; `last-run.log` SHALL record debug-level detail regardless of the verbosity selected for the terminal.
 
@@ -1686,6 +1688,8 @@ so the logs never appear in `git status` and cannot be committed by accident, wi
 
 `.rexec/` SHALL also be a mandatory synchronization exclusion alongside `.git/` (Section 9.3).
 
+The directory, log files, and lock files SHALL be opened relative to the repository root without following symbolic links. A link at any owned log path makes logging unavailable for that invocation; it SHALL NOT redirect a truncate, append, or lock outside the repository.
+
 ### 19.4 Best-effort semantics
 
 Logging SHALL be best-effort. A failure to create the directory, append a record, or write the diagnostics file SHALL NOT fail the invocation, alter its exit status, or delay the requested command. Such a failure MAY be reported as a warning at `-v`.
@@ -1696,6 +1700,7 @@ The rationale is that observability must never become a new failure mode for the
 
 The prohibition in this section is explicit and applies to both files:
 
+- no caller-provided command argument values or shell source; history MAY retain the executable name, argument count, and whether shell mode was used;
 - no environment variable values, whether forwarded with `--env` or configured under `[env]`;
 - no file contents;
 - no SSH or other credentials.
@@ -2425,7 +2430,7 @@ Use one well-maintained, narrowly scoped TOML library rather than implementing a
 
 Configuration SHALL be decoded into explicit typed Go structs.
 
-Unknown or malformed fields SHOULD fail clearly where accepting them could hide a configuration mistake.
+Unknown or malformed fields SHALL fail clearly, naming the configuration file and full unknown key path.
 
 ### 27.9 Workspace hashing
 
@@ -2487,11 +2492,13 @@ A pre-command control operation (remote directory creation, cleanup, a tool prob
 
 On cancellation:
 
-- stop local rsync/ssh child processes;
+- stop local rsync/ssh child process groups when stdin is redirected or piped, so helper and proxy descendants do not survive;
 - release the local workspace lock;
 - report that remote completion may be unknown if the SSH connection was interrupted after command start, exiting `23`.
 
 Do not falsely report a remote command as failed or successful when its final state cannot be established.
+
+A child result observed before cancellation reaches that process SHALL win over a context cancelled afterward. A caller-owned foreground terminal is the job-control exception to process-group isolation; the interactive child must remain able to read that terminal.
 
 An interruption arriving before a remote command exists SHALL be distinguished from an unavailable host. The availability preflight classifies every failure as remote-unavailable, so cancellation SHALL be detected by consulting the context separately; otherwise `rexec` would announce a fallback and then start the local command on an already-cancelled context.
 

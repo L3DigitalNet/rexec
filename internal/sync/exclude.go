@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"strings"
 )
@@ -100,7 +99,12 @@ func BuildExcludes(repoRoot string, cfgExcludes []string) ([]string, error) {
 // It deliberately does not interpret, reorder, or validate the patterns, so a
 // developer's rule reaches rsync exactly as written.
 func readIgnoreFile(path string) ([]string, error) {
-	f, err := os.Open(path) // #nosec G304 -- path is the repository root's .rexecignore.
+	// This file controls which repository content may leave the workstation.
+	// Opening it with no-follow semantics prevents a repository symlink from
+	// turning an arbitrary local file into rsync filter arguments and error
+	// diagnostics. The open and no-follow check must be one operation; Lstat
+	// followed by Open would leave a replacement race.
+	f, err := openNoFollow(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil

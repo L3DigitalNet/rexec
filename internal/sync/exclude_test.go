@@ -1,9 +1,11 @@
 package sync
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -89,6 +91,38 @@ func TestBuildExcludesMissingIgnoreFileIsNotAnError(t *testing.T) {
 
 	if _, err := BuildExcludes(filepath.Join(t.TempDir(), "no-such-repo"), nil); err != nil {
 		t.Fatalf("BuildExcludes with absent %s: %v", IgnoreFileName, err)
+	}
+}
+
+func TestBuildExcludesRejectsIgnoreFileSymlink(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	secret := filepath.Join(t.TempDir(), "private-filter-rules")
+	const privatePattern = "outside-file-content-marker"
+	writeFile(t, secret, privatePattern+"\n")
+	if err := os.Symlink(secret, filepath.Join(root, IgnoreFileName)); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	_, err := BuildExcludes(root, nil)
+	if err == nil {
+		t.Fatal("BuildExcludes = nil error, want symlink rejection")
+	}
+	if strings.Contains(err.Error(), privatePattern) {
+		t.Fatalf("error exposed symlink target contents: %v", err)
+	}
+}
+
+func TestBuildExcludesRejectsDanglingIgnoreFileSymlink(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	if err := os.Symlink(filepath.Join(root, "absent"), filepath.Join(root, IgnoreFileName)); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if _, err := BuildExcludes(root, nil); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("BuildExcludes error = %v, want dangling symlink rejection rather than absence", err)
 	}
 }
 

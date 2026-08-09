@@ -133,6 +133,7 @@ func runRemote(ctx context.Context, a *app, inv invocation, argv []string, rec *
 	if err != nil {
 		return remote.ExitClientFailure, err
 	}
+	syncer.ResolveRemotePath = a.client.ResolveUnderRoot
 	syncer.Stderr = os.Stderr
 	syncStart := time.Now()
 	passes, err := syncer.Converge(ctx)
@@ -159,6 +160,7 @@ func runRemote(ctx context.Context, a *app, inv invocation, argv []string, rec *
 	detected, jobs := effectiveJobs(ctx, a, inv)
 	final, injected := transform(ctx, a, inv, argv, jobs, paths)
 	rec.observeParallel(detected, jobs, injected)
+	rec.observeCommand(final)
 
 	env := buildEnv(a.cfg, paths, jobs, inv.opts.env)
 	slog.Info("executing remotely", "host", a.cfg.Host, "dir", paths.WorkDir, "argv", final, "jobs", jobs)
@@ -319,6 +321,7 @@ func pullArtifacts(ctx context.Context, syncer *sync.Syncer, a *app, inv invocat
 // changes only where the command runs, never how much of the local machine it
 // consumes (spec §11.9.5, AC-23).
 func runLocal(ctx context.Context, argv []string, dir string, rec *runRecorder) (int, error) {
+	rec.observeCommand(argv)
 	start := time.Now()
 	code, err := exec.Run(ctx, exec.Cmd{
 		Argv:   argv,

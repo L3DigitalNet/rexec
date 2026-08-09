@@ -89,7 +89,9 @@ func (c *Client) runner() Runner {
 }
 
 // SSHArgs returns the full local argv for running remoteCommand on the
-// configured host.
+// configured host. The explicit option terminator is a security boundary: the
+// host can come from repository configuration, so even a malformed alias that
+// starts with "-" must remain an operand rather than becoming an ssh option.
 //
 // Options with a non-positive configured value are omitted rather than sent as
 // zero, because ConnectTimeout=0 and ServerAliveInterval=0 mean "disabled" to
@@ -109,5 +111,5 @@ func (c *Client) SSHArgs(remoteCommand string) []string {
 	if c.SSH.ServerAliveCountMax > 0 {
 		args = append(args, "-o", "ServerAliveCountMax="+strconv.Itoa(c.SSH.ServerAliveCountMax))
 	}
-	return append(args, c.Host, remoteCommand)
+	return append(args, "--", c.Host, remoteCommand)
 }

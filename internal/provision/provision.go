@@ -457,11 +457,12 @@ type Plan struct {
 	Tools []Tool
 }
 
-// ChangesHost reports whether applying this plan would modify the remote host's
-// package set. Directory creation is excluded because mkdir -p on an existing
-// root is not a change.
+// ChangesHost reports whether the remote host differs from the declared state.
+// Missing tools count as drift even when no package recipe can install them:
+// setup --check must not call such a host converged. Directory creation is
+// excluded because mkdir -p on an existing root is not a detectable change.
 func (p Plan) ChangesHost() bool {
-	return len(p.MissingPackages) > 0 || len(p.UpgradePackages) > 0
+	return len(p.MissingPackages) > 0 || len(p.UpgradePackages) > 0 || len(p.MissingTools) > 0
 }
 
 // PlanOptions selects the planning mode.

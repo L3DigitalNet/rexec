@@ -5,6 +5,70 @@ import (
 	"log/slog"
 )
 
+const redactedError = "<error details redacted>"
+
+// RedactingHandler removes caller-controlled command values before diagnostics
+// reach last-run.log. Terminal diagnostics use their original handler; only the
+// persistent destination is wrapped, so interactive troubleshooting retains
+// full detail without turning a repository-local file into a credential sink.
+type RedactingHandler struct {
+	next slog.Handler
+}
+
+// NewRedactingHandler wraps the persistent log destination.
+func NewRedactingHandler(next slog.Handler) *RedactingHandler {
+	return &RedactingHandler{next: next}
+}
+
+func (h *RedactingHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return h.next.Enabled(ctx, level)
+}
+
+func (h *RedactingHandler) Handle(ctx context.Context, rec slog.Record) error {
+	safe := slog.NewRecord(rec.Time, rec.Level, rec.Message, rec.PC)
+	rec.Attrs(func(attr slog.Attr) bool {
+		safe.AddAttrs(redactAttr(attr))
+		return true
+	})
+	return h.next.Handle(ctx, safe)
+}
+
+func (h *RedactingHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	safe := make([]slog.Attr, len(attrs))
+	for i, attr := range attrs {
+		safe[i] = redactAttr(attr)
+	}
+	return &RedactingHandler{next: h.next.WithAttrs(safe)}
+}
+
+func (h *RedactingHandler) WithGroup(name string) slog.Handler {
+	return &RedactingHandler{next: h.next.WithGroup(name)}
+}
+
+func redactAttr(attr slog.Attr) slog.Attr {
+	attr.Value = attr.Value.Resolve()
+	switch attr.Key {
+	case "argv":
+		if argv, ok := attr.Value.Any().([]string); ok {
+			return slog.Any(attr.Key, SafeArgv(argv))
+		}
+		return slog.String(attr.Key, "<command redacted>")
+	case "error":
+		// Execution-layer errors commonly embed the complete local or remote
+		// argv. Treat the error as opaque in the persisted log rather than
+		// depending on every producer to remember a redaction contract.
+		return slog.String(attr.Key, redactedError)
+	}
+	if attr.Value.Kind() == slog.KindGroup {
+		group := attr.Value.Group()
+		for i := range group {
+			group[i] = redactAttr(group[i])
+		}
+		return slog.Attr{Key: attr.Key, Value: slog.GroupValue(group...)}
+	}
+	return attr
+}
+
 // MultiHandler fans one slog record out to several handlers.
 //
 // It exists because rexec sends diagnostics to two destinations at two levels:

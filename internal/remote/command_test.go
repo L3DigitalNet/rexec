@@ -3,7 +3,9 @@ package remote
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -211,6 +213,9 @@ func TestEnsureDirsAndRemoveThroughRealShell(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no POSIX shell available")
 	}
+	if _, err := exec.LookPath("realpath"); err != nil {
+		t.Skip("no realpath available")
+	}
 	root := t.TempDir()
 	c := testClient(shRunner{})
 
@@ -227,6 +232,88 @@ func TestEnsureDirsAndRemoveThroughRealShell(t *testing.T) {
 	// The root itself must survive: only the validated subtree is removed.
 	if err := exec.Command("test", "-d", root+"/ws").Run(); err != nil { // #nosec G204 -- test intentionally runs a generated command string through sh.
 		t.Errorf("parent directory %q was removed", root+"/ws")
+	}
+}
+
+func TestRemoveUnderRootRefusesAncestorSymlinkEscape(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no POSIX shell available")
+	}
+	if _, err := exec.LookPath("realpath"); err != nil {
+		t.Skip("no realpath available")
+	}
+
+	root := t.TempDir()
+	external := t.TempDir()
+	victim := external + "/must-survive"
+	if err := os.WriteFile(victim, []byte("sentinel"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(external, root+"/escape"); err != nil {
+		t.Fatal(err)
+	}
+
+	err := testClient(shRunner{}).RemoveUnderRoot(context.Background(), root, "escape/must-survive")
+	if KindOf(err) != RemoteExit {
+		t.Fatalf("RemoveUnderRoot() = %v (kind %v), want remote refusal", err, KindOf(err))
+	}
+	if got, readErr := os.ReadFile(victim); readErr != nil || string(got) != "sentinel" { // #nosec G304 -- victim is inside the test sandbox.
+		t.Fatalf("outside victim changed: content %q, err %v", got, readErr)
+	}
+	if err := testClient(shRunner{}).RemoveUnderRoot(context.Background(), root, "escape/missing"); KindOf(err) != RemoteExit {
+		t.Fatalf("missing target through outside symlink = %v (kind %v), want remote refusal", err, KindOf(err))
+	}
+}
+
+func TestRemoveUnderRootMissingPathSemantics(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no POSIX shell available")
+	}
+	if _, err := exec.LookPath("realpath"); err != nil {
+		t.Skip("no realpath available")
+	}
+
+	root := t.TempDir()
+	if err := testClient(shRunner{}).RemoveUnderRoot(context.Background(), root, "missing"); err != nil {
+		t.Fatalf("missing target below existing root = %v, want idempotent success", err)
+	}
+	missingRoot := root + "/missing-root"
+	if err := testClient(shRunner{}).RemoveUnderRoot(context.Background(), missingRoot, "target"); err != nil {
+		t.Fatalf("missing root = %v, want idempotent success", err)
+	}
+}
+
+func TestResolveUnderRootUsesCanonicalContainment(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no POSIX shell available")
+	}
+	if _, err := exec.LookPath("realpath"); err != nil {
+		t.Skip("no realpath available")
+	}
+
+	root := t.TempDir()
+	inside := root + "/inside"
+	if err := os.Mkdir(inside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := testClient(shRunner{}).ResolveUnderRoot(context.Background(), root, "inside")
+	if err != nil {
+		t.Fatalf("ResolveUnderRoot(inside) = %v", err)
+	}
+	want, err := filepath.EvalSymlinks(inside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved != want {
+		t.Fatalf("resolved = %q, want %q", resolved, want)
+	}
+
+	external := t.TempDir()
+	if err := os.Symlink(external, root+"/escape"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := testClient(shRunner{}).ResolveUnderRoot(context.Background(), root, "escape"); KindOf(err) != RemoteExit {
+		t.Fatalf("ResolveUnderRoot(escape) = %v (kind %v), want remote refusal", err, KindOf(err))
 	}
 }
 

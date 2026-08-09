@@ -131,6 +131,17 @@ func TestValidateNamesReportsOffendingValue(t *testing.T) {
 	}
 }
 
+func TestPlanChangesHostIncludesMissingTools(t *testing.T) {
+	t.Parallel()
+
+	if !(Plan{MissingTools: []string{"uv"}}).ChangesHost() {
+		t.Fatal("ChangesHost() = false with a missing tool, want true")
+	}
+	if (Plan{SatisfiedTools: []string{"uv"}}).ChangesHost() {
+		t.Fatal("ChangesHost() = true with only satisfied tools, want false")
+	}
+}
+
 func TestParseRPMQuery(t *testing.T) {
 	t.Parallel()
 

@@ -109,20 +109,20 @@ func SanitizeHostname(h string) string {
 }
 
 // ID computes the stable workspace identifier for a repository rooted at
-// canonicalRoot, as executed from sourceHost (spec §7.1, §27.9).
+// canonicalRoot, as executed from the raw sourceHostname (spec §7.1, §27.9).
 //
 // The format is fixed by the spec and by remote paths already laid out
-// under it: workspace_key = sourceHost + NUL + canonicalRoot, hashed with
+// under it: workspace_key = sourceHostname + NUL + canonicalRoot, hashed with
 // SHA-256, keeping the first 12 lowercase hex characters (6 bytes) of the
 // digest. The ID is "<repo-basename>-<hash>". basename alone is not unique
 // (spec §7.1): the hash guards against collisions between repositories that
 // share a basename, multiple clones of one repository, or the same
-// repository executed from different source hosts. Callers must not
-// swap the key layout or the hash prefix length: it is a persistent,
-// content-addressed path fragment and any change silently rewrites where
-// existing remote mirrors are found.
-func ID(sourceHost, canonicalRoot string) string {
-	key := sourceHost + "\x00" + canonicalRoot
+// repository executed from different source hosts. Callers must pass the raw
+// hostname rather than the path-safe form returned by SanitizeHostname: the
+// sanitizer is intentionally many-to-one and therefore unsuitable as identity
+// input. The key layout and hash prefix length are persistent path contracts.
+func ID(sourceHostname, canonicalRoot string) string {
+	key := sourceHostname + "\x00" + canonicalRoot
 	sum := sha256.Sum256([]byte(key))
 	hash := hex.EncodeToString(sum[:])[:12]
 	base := filepath.Base(canonicalRoot)

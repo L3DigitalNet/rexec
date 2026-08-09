@@ -4,3 +4,6 @@
 | --- | --- | --- |
 | 001 | dnf5-rejects-double-dash-separator | dnf5 rejects `--`; fixed by dropping it, relying on name checks |
 | 002 | transport-loss-reported-as-bare-137 | Killed ssh child mis-reported as bare 137, not exit 23 |
+| 003 | repository-host-became-ssh-options | Repository host could inject local OpenSSH options |
+| 004 | symlink-paths-crossed-trust-boundaries | Owned paths could follow links outside their roots |
+| 005 | execution-logs-retained-command-secrets | Persistent logs retained argv and followed log links |

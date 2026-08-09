@@ -105,13 +105,13 @@ func TestSSHArgs(t *testing.T) {
 				"-o", "ConnectTimeout=5",
 				"-o", "ServerAliveInterval=15",
 				"-o", "ServerAliveCountMax=3",
-				"worker", "true",
+				"--", "worker", "true",
 			},
 		},
 		{
 			name: "zero values omitted rather than sent as disabling zeros",
 			ssh:  config.SSHConfig{},
-			want: []string{"ssh", "worker", "true"},
+			want: []string{"ssh", "--", "worker", "true"},
 		},
 		{
 			name: "negative values omitted",
@@ -119,7 +119,7 @@ func TestSSHArgs(t *testing.T) {
 				BatchMode:             true,
 				ConnectTimeoutSeconds: -1,
 			},
-			want: []string{"ssh", "-o", "BatchMode=yes", "worker", "true"},
+			want: []string{"ssh", "-o", "BatchMode=yes", "--", "worker", "true"},
 		},
 	}
 
@@ -142,6 +142,15 @@ func TestSSHArgsCommandIsFinalArgument(t *testing.T) {
 	}
 	if argv[len(argv)-2] != "worker" {
 		t.Errorf("host not immediately before command: %q", argv)
+	}
+}
+
+func TestSSHArgsTerminatesOptionsBeforeRepositoryHost(t *testing.T) {
+	c := &Client{Host: "-oProxyCommand=malicious-helper"}
+	argv := c.SSHArgs("true")
+	want := []string{"ssh", "--", "-oProxyCommand=malicious-helper", "true"}
+	if !reflect.DeepEqual(argv, want) {
+		t.Fatalf("SSHArgs() = %q, want %q", argv, want)
 	}
 }
 
@@ -393,8 +402,9 @@ func TestRunClassification(t *testing.T) {
 			if code != tc.wantCode {
 				t.Errorf("code = %d, want %d", code, tc.wantCode)
 			}
-			if got := KindOf(err); got != tc.wantKind {
-				t.Errorf("kind = %v (err %v), want %v", got, err, tc.wantKind)
+			gotKind := KindOf(err)
+			if gotKind != tc.wantKind {
+				t.Errorf("kind = %v (err %v), want %v", gotKind, err, tc.wantKind)
 			}
 			if tc.wantKind == FailureNone && err != nil {
 				t.Errorf("err = %v, want nil for a command result", err)
@@ -403,6 +413,73 @@ func TestRunClassification(t *testing.T) {
 				t.Errorf("IsTransportFailure(%v) = false", err)
 			}
 		})
+	}
+}
+
+func TestRunControlClassification(t *testing.T) {
+	tests := []struct {
+		name     string
+		resp     response
+		wantCode int
+		wantKind FailureKind
+	}{
+		{name: "success", resp: response{}, wantCode: 0, wantKind: FailureNone},
+		{name: "remote probe status is preserved", resp: response{code: 7}, wantCode: 7, wantKind: FailureNone},
+		{name: "ssh 255", resp: response{code: sshTransportExit}, wantCode: ExitClientFailure, wantKind: ControlFailure},
+		{
+			name: "locally signalled ssh",
+			resp: response{
+				code: 137,
+				err:  &exec.SignalError{Argv: []string{"ssh"}, Signal: syscall.SIGKILL, Code: 137},
+			},
+			wantCode: ExitClientFailure,
+			wantKind: ControlFailure,
+		},
+		{
+			name:     "cancelled ssh",
+			resp:     response{code: exec.ExitUnknown, err: &exec.CancelError{Argv: []string{"ssh"}, Err: context.Canceled}},
+			wantCode: ExitClientFailure,
+			wantKind: ControlFailure,
+		},
+		{
+			name:     "ssh binary missing",
+			resp:     response{code: exec.ExitStartFailure, err: &exec.StartError{Argv: []string{"ssh"}, Err: errors.New("not found")}},
+			wantCode: ExitClientFailure,
+			wantKind: ClientFailure,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeRunner{responses: []response{tc.resp}}
+			code, err := testClient(f).RunControl(context.Background(), "probe", RemoteCommand{
+				Argv: []string{"command", "-v", "rsync"},
+			})
+			if code != tc.wantCode {
+				t.Errorf("code = %d, want %d", code, tc.wantCode)
+			}
+			gotKind := KindOf(err)
+			if gotKind != tc.wantKind {
+				t.Errorf("kind = %v (err %v), want %v", gotKind, err, tc.wantKind)
+			}
+			if tc.wantKind == FailureNone && err != nil {
+				t.Errorf("err = %v, want nil", err)
+			}
+			if gotKind == TransportAfterStart {
+				t.Errorf("control command was classified as post-start transport failure")
+			}
+		})
+	}
+}
+
+func TestRunControlRejectsInvalidCommandBeforeSSH(t *testing.T) {
+	f := &fakeRunner{}
+	code, err := testClient(f).RunControl(context.Background(), "probe", RemoteCommand{})
+	if code != ExitClientFailure || KindOf(err) != ClientFailure {
+		t.Fatalf("RunControl() = (%d, %v), want (%d, ClientFailure)", code, err, ExitClientFailure)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("ssh invoked for invalid command: %q", f.calls[0].Argv)
 	}
 }
 
@@ -436,7 +513,8 @@ func TestRunKeepsEnvironmentValuesOutOfLogsAndDiagnostics(t *testing.T) {
 		t.Fatalf("ssh invocation = %q, want the real environment value", got)
 	}
 
-	// internal/exec quotes the whole failing argv, command string included.
+	// A failing runner may retain the full argv for classification, but its
+	// diagnostic must not expose the environment-bearing command string.
 	failing := &exec.StartError{Argv: testClient(nil).SSHArgs(built), Err: errors.New("not found")}
 	f = &fakeRunner{responses: []response{{code: exec.ExitStartFailure, err: failing}}}
 	_, runErr := testClient(f).Run(context.Background(), rc)
@@ -445,9 +523,6 @@ func TestRunKeepsEnvironmentValuesOutOfLogsAndDiagnostics(t *testing.T) {
 	}
 	if strings.Contains(runErr.Error(), secret) {
 		t.Errorf("error message discloses an environment value: %q", runErr.Error())
-	}
-	if !strings.Contains(runErr.Error(), "<redacted>") {
-		t.Errorf("error message = %q, want redacted assignments", runErr.Error())
 	}
 	// Redaction must not disturb classification, which unwraps to exec's types.
 	if KindOf(runErr) != ClientFailure || !exec.IsStartFailure(runErr) {
@@ -632,9 +707,16 @@ func TestRemoveUnderRootCommand(t *testing.T) {
 		t.Fatalf("RemoveUnderRoot() = %v", err)
 	}
 	got := f.lastRemoteCommand(t)
-	want := `printf 'rexec: removing %s\n' /srv/rexec/ws/repo-abc123 >&2 && rm -rf -- /srv/rexec/ws/repo-abc123`
-	if got != want {
-		t.Errorf("command = %q, want %q", got, want)
+	for _, want := range []string{
+		`realpath -e -- "$1"`,
+		`realpath -m -- "$2"`,
+		`"$root"/*`,
+		`rm -rf -- "$target"`,
+		`rexec-remove /srv/rexec /srv/rexec/ws/repo-abc123`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("command does not contain %q: %q", want, got)
+		}
 	}
 }
 
@@ -645,8 +727,46 @@ func TestRemoveUnderRootQuotesAdversarialPath(t *testing.T) {
 		t.Fatalf("RemoveUnderRoot() = %v", err)
 	}
 	got := f.lastRemoteCommand(t)
-	if !strings.Contains(got, `rm -rf -- '/srv/rexec/ws/a b; rm -rf '`) {
+	if !strings.Contains(got, `'/srv/rexec/ws/a b; rm -rf '`) {
 		t.Errorf("adversarial path not quoted: %q", got)
+	}
+}
+
+func TestRemoveUnderRootRejectsNewlinePathBeforeSSH(t *testing.T) {
+	f := &fakeRunner{}
+	err := testClient(f).RemoveUnderRoot(context.Background(), "/srv/rexec", "ws/repo\nname")
+	if KindOf(err) != ClientFailure {
+		t.Fatalf("kind = %v (err %v), want ClientFailure", KindOf(err), err)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("ssh invoked for newline path: %q", f.calls[0].Argv)
+	}
+}
+
+func TestResolveUnderRootReturnsCanonicalRemotePath(t *testing.T) {
+	f := &fakeRunner{responses: []response{{stdout: "/srv/rexec/ws/repo/artifact\n"}}}
+	got, err := testClient(f).ResolveUnderRoot(context.Background(), "/srv/rexec/ws/repo", "artifact")
+	if err != nil {
+		t.Fatalf("ResolveUnderRoot() = %v", err)
+	}
+	if got != "/srv/rexec/ws/repo/artifact" {
+		t.Fatalf("resolved = %q, want canonical artifact path", got)
+	}
+	command := f.lastRemoteCommand(t)
+	for _, want := range []string{`realpath -e -- "$1"`, `realpath -e -- "$2"`, `"$root"/*`} {
+		if !strings.Contains(command, want) {
+			t.Errorf("command does not contain %q: %q", want, command)
+		}
+	}
+}
+
+func TestResolveUnderRootRejectsMalformedResolverOutput(t *testing.T) {
+	for _, output := range []string{"", "/one\n/two\n"} {
+		f := &fakeRunner{responses: []response{{stdout: output}}}
+		got, err := testClient(f).ResolveUnderRoot(context.Background(), "/srv/rexec/ws/repo", "artifact")
+		if got != "" || KindOf(err) != ControlFailure {
+			t.Errorf("stdout %q: ResolveUnderRoot() = (%q, %v), want ControlFailure", output, got, err)
+		}
 	}
 }
 

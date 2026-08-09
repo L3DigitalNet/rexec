@@ -37,7 +37,7 @@ options:
   --env NAME=value     forward one environment entry remotely (repeatable)
   --shell 'expr'       run expr through the remote shell instead of an argv
   --pull path          copy a remote artifact back after execution (repeatable)
-  --no-wait            fail immediately when the workspace lock is held
+  --no-wait            fail immediately when the workspace lock is held (run/sync/clean)
   -v, -vv              info- and debug-level diagnostics on stderr
   --version            print the rexec version
   -h, --help           print the full manual (also valid after a subcommand)
@@ -271,7 +271,11 @@ func parseSubcommand(inv *invocation, args []string, globalSet map[string]bool) 
 
 	for name := range globalSet {
 		switch name {
-		case "v", "vv", "no-wait":
+		case "v", "vv":
+		case "no-wait":
+			if inv.sub != "sync" && inv.sub != "clean" {
+				return usagef("option --no-wait is not valid with subcommand %q", inv.sub)
+			}
 		default:
 			return usagef("option --%s is not valid with subcommand %q", name, inv.sub)
 		}

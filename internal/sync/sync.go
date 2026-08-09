@@ -57,6 +57,15 @@ var ErrUnstableTree = errors.New("local source tree changed continuously during 
 // by reading --itemize-changes lines; standard error still streams to the user.
 type RunFunc func(ctx context.Context, c exec.Cmd) (string, int, error)
 
+// ResolveRemotePathFunc resolves one root-relative artifact on the remote host.
+//
+// Implementations must canonicalize both root and candidate on the remote
+// filesystem, reject missing candidates, and return an absolute canonical
+// candidate only when it remains strictly below the canonical root. Pull uses
+// the returned path as rsync's source, so an intermediate symlink can never
+// redirect rsync outside the worktree.
+type ResolveRemotePathFunc func(ctx context.Context, root, relative string) (string, error)
+
 // Syncer performs one workspace's synchronization against one remote host.
 //
 // A Syncer is immutable once constructed and safe to reuse across a push and a
@@ -98,6 +107,11 @@ type Syncer struct {
 
 	// Run executes rsync. Nil means [exec.Output].
 	Run RunFunc
+
+	// ResolveRemotePath securely resolves a hosted artifact before rsync sees
+	// it. Hosted pulls fail closed when this callback is nil. Local-mode pulls
+	// perform the equivalent check directly on the local filesystem.
+	ResolveRemotePath ResolveRemotePathFunc
 }
 
 // New builds a Syncer from merged configuration and resolved workspace paths.

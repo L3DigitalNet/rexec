@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 )
@@ -105,6 +106,10 @@ func Load(userPath, repoRoot string) (Config, error) {
 		}
 	}
 
+	if err := validateHost(cfg.Host); err != nil {
+		return Config{}, err
+	}
+
 	return cfg, nil
 }
 
@@ -121,10 +126,35 @@ func decodeFile(path string) (*rawConfig, error) {
 	}
 
 	var raw rawConfig
-	if _, err := toml.Decode(string(data), &raw); err != nil {
+	metadata, err := toml.Decode(string(data), &raw)
+	if err != nil {
 		return nil, fmt.Errorf("config: parsing %s: %w", path, err)
 	}
+	if undecoded := metadata.Undecoded(); len(undecoded) > 0 {
+		keys := make([]string, 0, len(undecoded))
+		for _, key := range undecoded {
+			keys = append(keys, key.String())
+		}
+		return nil, fmt.Errorf("config: parsing %s: unknown configuration key(s): %s", path, strings.Join(keys, ", "))
+	}
 	return &raw, nil
+}
+
+// validateHost rejects values OpenSSH could interpret as command-line options
+// instead of the single destination argument rexec intends to provide. An SSH
+// destination is one argv element, so other punctuation remains available for
+// aliases and user@host destinations.
+func validateHost(host string) error {
+	if host == "" {
+		return errors.New("config: SSH host must not be empty")
+	}
+	if strings.HasPrefix(host, "-") {
+		return fmt.Errorf("config: unsafe SSH host %q: values beginning with '-' are not allowed", host)
+	}
+	if strings.IndexFunc(host, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return fmt.Errorf("config: unsafe SSH host %q: whitespace and control characters are not allowed", host)
+	}
+	return nil
 }
 
 // mergeInto overlays raw onto dst, applying only the fields raw actually
@@ -196,6 +226,9 @@ func mergeInto(dst *Config, raw rawConfig) {
 				dst.Provision.Tools = make(map[string]ToolRequirement, len(raw.Provision.Tools))
 			}
 			for name, req := range raw.Provision.Tools {
+				if _, exists := dst.Provision.Tools[name]; exists {
+					continue
+				}
 				dst.Provision.Tools[name] = req
 			}
 		}

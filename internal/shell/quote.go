@@ -60,6 +60,12 @@ func isShellSafe(s string) bool {
 	if s == "" {
 		return false
 	}
+	// Reserved words are recognized by position, not by their bytes. Emitting
+	// one verbatim can therefore turn an intended executable or argument into
+	// shell grammar even though every character is otherwise inert.
+	if isReservedWord(s) {
+		return false
+	}
 	if !isSafeLeadingByte(s[0]) {
 		return false
 	}
@@ -69,6 +75,15 @@ func isShellSafe(s string) bool {
 		}
 	}
 	return true
+}
+
+func isReservedWord(s string) bool {
+	switch s {
+	case "case", "do", "done", "elif", "else", "esac", "fi", "for", "if", "in", "then", "until", "while":
+		return true
+	default:
+		return false
+	}
 }
 
 func isSafeByte(c byte) bool {
