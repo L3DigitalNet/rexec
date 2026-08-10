@@ -24,6 +24,16 @@ type Command struct {
 	// command so sudo can prompt for a password. Only Apply sets it.
 	Interactive bool
 
+	// Privileged marks a command that changes shared worker state, which is
+	// exactly the set that must run under the worker-wide mutation lock
+	// (SPEC-8T82 FR-006). It is set by the provider, never by configuration,
+	// and a decorating Runner uses it to decide what to serialize.
+	//
+	// Read-only probes deliberately leave it false: a dpkg query or tool probe
+	// that waited for the mutation lock would make `doctor` and `setup --check`
+	// queue behind an unrelated cold install, which NFR-003 forbids.
+	Privileged bool
+
 	// Stdout and Stderr receive the command's output. Nil means the runner's
 	// default (the rexec process's own streams).
 	Stdout, Stderr io.Writer

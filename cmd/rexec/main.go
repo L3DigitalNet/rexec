@@ -1,18 +1,24 @@
 // Command rexec runs a local repository's commands on a remote development
 // worker, keeping the local checkout authoritative.
 //
-// A default invocation discovers the Git repository containing the working
-// directory, mirrors it to the remote host, and executes the requested command
-// from the remote directory corresponding to the caller's own, streaming its
-// output and propagating its exit status. When the host is unavailable before
-// the command starts, the command runs locally instead; once it has started, no
-// fallback is ever attempted, because the remote side may already have had side
-// effects (spec §D5, §18.6).
+// An invocation discovers the Git repository containing the working directory,
+// validates its one schema-1 root configuration, validates the worker baseline,
+// converges the complete declared tool environment, mirrors the saved worktree,
+// and executes the requested command from the worker directory corresponding to
+// the caller's own, streaming its output and propagating its exit status.
 //
-// This package is wiring only: policy lives in internal/ and is exercised there.
-// The pieces that must stay testable without a network — command-line
-// interpretation, remote path assembly, exit-code classification, and the
-// fallback decisions — are pure functions in cli.go and policy.go.
+// There is no local execution path and no fallback. When anything before the
+// command start fails, the invocation fails with a classified status and the
+// requested command provably never ran anywhere; once it may have started, no
+// retry is ever attempted, because the worker may already have had side effects
+// (SPEC-IUFN FR-006, NFR-002).
+//
+// This package is wiring plus the management surface: run-lifecycle policy lives
+// in run.go and internal/, and configuration, transport, synchronization and the
+// worker protocol are exercised in their own packages. The pieces that must stay
+// testable without a network — command-line interpretation, outcome
+// classification and remote path assembly — are pure functions in cli.go and
+// policy.go.
 package main
 
 import (
@@ -35,7 +41,7 @@ func main() {
 // run is main's testable body: it returns the process exit status instead of
 // calling os.Exit.
 func run(args []string) int {
-	inv, err := parse(args)
+	inv, err := parseTarget(args)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "rexec: %v\n", err)
 		fmt.Fprint(os.Stderr, usageText)
@@ -55,7 +61,7 @@ func run(args []string) int {
 	slog.SetDefault(slog.New(newLogHandler(os.Stderr, inv.opts.logLevel())))
 
 	// SIGINT and SIGTERM cancel the context, which terminates the ssh and rsync
-	// children and unwinds through the deferred lock release (spec §27.13).
+	// children and unwinds through the deferred lock release.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -71,37 +77,64 @@ func run(args []string) int {
 
 // dispatch routes a parsed invocation to its command. Every command returns the
 // process exit status plus an optional diagnostic; a non-zero status with a nil
-// error is a reported result (a failing remote command, doctor's "not ready")
-// rather than a rexec failure.
-func dispatch(ctx context.Context, inv invocation) (int, error) {
+// error is a reported result (a failing remote command, doctor's "not ready",
+// `setup --check` drift) rather than a rexec failure.
+func dispatch(ctx context.Context, inv targetInvocation) (int, error) {
 	if inv.isRun() {
-		return cmdRun(ctx, inv)
+		warnDirectGit(os.Stderr, inv)
+		return cmdRunTarget(ctx, inv)
 	}
 	switch inv.sub {
 	case "setup":
-		return cmdSetup(ctx, inv)
+		return cmdSetupTarget(ctx, inv)
 	case "doctor":
-		return cmdDoctor(ctx, inv)
+		return cmdDoctorTarget(ctx, inv)
 	case "sync":
-		return cmdSync(ctx, inv)
+		return cmdSyncTarget(ctx, inv)
 	case "path":
-		return cmdPath(ctx, inv)
+		return cmdPathTarget(ctx, inv)
 	case "clean":
-		return cmdClean(ctx, inv)
+		return cmdCleanTarget(ctx, inv)
 	case "config":
-		return cmdConfigInit(ctx, inv)
+		return cmdConfigTarget(ctx, inv)
 	case "help":
 		printHelpFor(os.Stdout, inv)
 		return 0, nil
 	default:
-		// parse rejects unknown subcommands; reaching here is a routing defect.
+		// parseTarget rejects unknown subcommands; reaching here is a routing
+		// defect.
 		return exitUsage, usagef("unknown subcommand %q", inv.sub)
 	}
 }
 
+// warnDirectGit names the Git limitation before a direct Git command runs.
+//
+// The mirror carries the saved working tree and no `.git` directory, so a Git
+// command that needs history, branches or the index fails on the worker in a way
+// that looks like a broken repository rather than an absent one (FR-015).
+//
+// The check is deliberately shallow: only the executable name of an argv
+// invocation is inspected. A shell expression is never parsed and an indirect
+// invocation is never guessed at, because a warning that claimed to detect those
+// would be false. The command is not blocked either — a context-free
+// `git --version` is legitimate and runs (EC-005).
+func warnDirectGit(w io.Writer, inv targetInvocation) {
+	if inv.opts.shellSet || len(inv.argv) == 0 {
+		return
+	}
+	if commandBase(inv.argv[0]) != "git" {
+		return
+	}
+	// A failed warning must not change what the invocation does: the command is
+	// permitted either way, and a diagnostic that could not be printed is not a
+	// reason to refuse it.
+	_, _ = fmt.Fprintln(w, "rexec: the worker mirror carries no Git metadata, so history, branch and index "+
+		"operations fail there; run Git locally instead")
+}
+
 // printHelpFor renders the help an invocation asked for: one topic, one
 // subcommand's own page, or the overview.
-func printHelpFor(w io.Writer, inv invocation) {
+func printHelpFor(w io.Writer, inv targetInvocation) {
 	if inv.sub == "help" || inv.sub == "" {
 		if topic, ok := lookupTopic(inv.topic); ok {
 			printTopic(w, topic)
@@ -115,8 +148,8 @@ func printHelpFor(w io.Writer, inv invocation) {
 
 // newLogHandler builds the diagnostic handler. Diagnostics go to stderr and are
 // silent below warn by default, so the executed command's own streams stay
-// clean (spec §27.14). Timestamps are dropped: rexec's log is a running
-// commentary on one foreground invocation, not an archived event stream.
+// clean. Timestamps are dropped: rexec's log is a running commentary on one
+// foreground invocation, not an archived event stream.
 func newLogHandler(w *os.File, level slog.Level) slog.Handler {
 	return slog.NewTextHandler(w, &slog.HandlerOptions{
 		Level: level,

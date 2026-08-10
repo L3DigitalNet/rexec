@@ -1,281 +1,189 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 
-	"github.com/L3DigitalNet/remote-execution/internal/remote"
+	"github.com/L3DigitalNet/remote-execution/internal/config"
 	"github.com/L3DigitalNet/remote-execution/internal/workspace"
 )
 
-// The two templates below are the single source of the configuration reference:
-// `rexec config init` writes them and `rexec help config` prints them. Keeping
-// one copy is what makes the generated file trustworthy as documentation, and it
-// is why TestConfigTemplatesParse loads both through internal/config — a
-// template that drifts from the parser would hand the user a file that rexec
-// itself rejects.
+// `rexec config init` writes the one configuration file this release has, and
+// `rexec help config` prints the same bytes. Keeping a single copy is what makes
+// the generated file trustworthy as documentation, and it is why
+// TestConfigTemplatesParse loads the template through internal/config: a
+// template that drifted from the parser would hand the user a file rexec itself
+// rejects.
 //
-// Every key appears with its built-in default and a one-line explanation. The
-// user template activates only `host`, because a fresh install must select its
-// target; the repository template leaves every override commented out.
+// There is deliberately no user-level template any more. Schema 1 makes the
+// repository root file plus compiled defaults the whole of effective
+// configuration, so a second scaffolded file would advertise an authority that
+// no longer exists (DR-001, FR-016).
 
 const configDirPerm fs.FileMode = 0o750
 
 // configFilePerm keeps a written configuration readable by its owner only. The
-// repository file is normally world-readable once committed, but rexec has no
-// business creating it that way: git records no permission beyond the execute
-// bit, so nothing downstream depends on the mode here.
+// file is normally world-readable once committed, but rexec has no business
+// creating it that way: git records no permission beyond the execute bit, so
+// nothing downstream depends on the mode here.
 const configFilePerm fs.FileMode = 0o600
 
-const userConfigTemplate = `# rexec user configuration.
+// rootConfigTemplate is the annotated schema-1 root configuration.
+//
+// Every commented key shows its compiled default, so the file doubles as the
+// reference `rexec config show` renders at runtime. Only `schema` and
+// `remote.host` are active: both are required declarations with no default,
+// and everything else is optional.
+const rootConfigTemplate = `# rexec repository configuration (.rexec.toml), committed with the repository.
 #
-# Location: ~/.config/rexec/config.toml
-#           ($XDG_CONFIG_HOME/rexec/config.toml when that variable is set)
+# This is the only configuration rexec reads. It must be a regular file at the
+# repository's Git root; there is no user-level file, no parent-directory lookup and
+# no .rexecignore. Every command runs on the worker: rexec has no local execution path.
 #
-# Precedence: built-in defaults < this file < <repo>/.rexec.toml < command-line options.
-# Every key below is optional. Commented keys show the built-in default; uncomment to
-# change one. Run "rexec help config" for the same reference without a file.
+# Run "rexec config show" to see the effective values, or "rexec help config" for this
+# reference without a file.
 
-[default]
-
-# host: the ssh alias to run on, exactly as it appears in ~/.ssh/config. rexec passes it
-# to ssh verbatim and never duplicates hostname, user, port or key settings.
-host = "rexec"
-
-# remote_state_root: where the synchronized worktree lives on the remote host. A leading
-# ~ is the remote ssh user's home directory.
-#remote_state_root = "~/.local/state/rexec"
-
-# remote_cache_root: where this workspace's remote caches live, deliberately outside the
-# worktree so synchronization never deletes them.
-#remote_cache_root = "~/.cache/rexec"
-
-# max_sync_passes: how many extra rsync passes may run while waiting for the source tree
-# to stop changing. Exceeding this fails without starting the command.
-#max_sync_passes = 3
-
-# lock_wait: wait for another rexec invocation on the same workspace to finish. false
-# fails immediately instead; --no-wait forces false for one invocation.
-#lock_wait = true
-
-# fallback_to_local: run the command locally when the host is unavailable before the
-# command starts. --remote-only refuses fallback for one invocation.
-#fallback_to_local = true
-
-[ssh]
-
-# batch_mode: connect with BatchMode=yes so a host that would prompt for a password
-# fails fast instead of hanging an unattended run.
-#batch_mode = true
-
-# connect_timeout_seconds: ssh ConnectTimeout, bounding how long an offline host costs
-# before rexec falls back locally.
-#connect_timeout_seconds = 5
-
-# server_alive_interval_seconds / server_alive_count_max: ssh keepalives, so a dropped
-# connection during a long command is detected rather than hanging.
-#server_alive_interval_seconds = 15
-#server_alive_count_max = 3
-
-[execution]
-
-# auto_parallel: rewrite recognized commands (make, ninja, cmake --build, pytest) to use
-# the remote CPU count. A concurrency option you pass yourself always wins.
-#auto_parallel = true
-
-# jobs: fixed job count exported as REXEC_JOBS. Omit it to use all logical CPUs detected
-# on the remote host. --jobs N overrides this for one invocation.
-#jobs = 24
-
-[env]
-
-# Remote-command environment entries. Nothing from the local process environment is
-# forwarded implicitly. These placeholders expand for the selected workspace.
-#UV_CACHE_DIR = "{remote_cache}/uv"
-#UV_PROJECT_ENVIRONMENT = "{remote_cache}/python-env"
-
-[sync]
-
-# Extra rsync exclude patterns after the mandatory and built-in rules. Repository-local
-# personal rules may instead live in .rexecignore.
-#exclude = [".env", ".env.*", "scratch/"]
-
-[logging]
-
-# enabled: write the repository-local execution log under <repo>/.rexec: history.jsonl,
-# one JSON record per invocation, and diagnostics.log, appended correlated diagnostics.
-# The directory ignores itself and is never synchronized to the remote host. Records
-# hold no environment values, command output or file contents.
-#enabled = true
-
-# history_max_bytes: rotate history.jsonl to history.jsonl.1 once it grows past this
-# size. Exactly one previous generation is kept.
-#history_max_bytes = 5242880
-
-[provision]
-
-# enabled: allow "rexec setup" to converge this host. When false, setup refuses to run
-# and doctor reports provisioning as disabled.
-#enabled = true
-
-[provision.fedora]
-
-# packages: system packages "rexec setup" installs with dnf on Fedora hosts. This is the
-# baseline every repository can rely on; a repository may add to it, never remove from it.
-#packages = ["rsync", "git", "make", "gcc", "gcc-c++"]
-
-[provision.debian]
-
-# packages: the same baseline for Debian, Ubuntu and other Debian derivatives, installed
-# with apt-get. rexec detects the remote distribution and uses only the matching list;
-# packages declared for the other family are reported as not applicable, never installed.
-#packages = ["rsync", "git", "make", "build-essential"]
-
-[provision.tools]
-
-# Shared tools that must be present, each with a probe command rexec runs to test for it.
-# A probe is a command and its arguments (for example "uv --version"), not a shell
-# expression: shell metacharacters are rejected with an error rather than executed.
-# Tools are probed, never installed: if a probe fails after packages converge, setup
-# reports it so you can install the tool or declare a package that provides it.
-#[provision.tools.uv]
-#probe = "uv --version"
-#
-#[provision.tools.python3]
-#probe = "python3 --version"
-`
-
-const repoConfigTemplate = `# rexec repository configuration (.rexec.toml), committed with the repository.
-#
-# It overrides the user config for anyone who runs rexec in this repository, and declares
-# what this project needs on the remote host. It configures remote execution only: it is
-# not a task runner and has no shell escape hatch.
-#
-# Every key below is optional and commented out. Run "rexec help config" for the full
-# reference, or "rexec config init" to write the user-level file.
+# schema: the configuration generation. Exactly 1 is accepted; a different value is
+# rejected rather than interpreted.
+schema = 1
 
 [remote]
 
-# host: pin this repository to a specific ssh alias. Usually left to the user config.
-#host = "rexec"
-
-# The same keys the user config accepts are valid here and override it:
-#remote_state_root = "~/.local/state/rexec"
-#remote_cache_root = "~/.cache/rexec"
-#max_sync_passes = 3
-#lock_wait = true
-#fallback_to_local = true
+# host: the ssh alias of the worker, exactly as it appears in ~/.ssh/config. rexec
+# passes it to ssh verbatim and never duplicates hostname, user, port or key settings.
+# Worker directories are reported by the worker itself and cannot be declared here.
+host = "rexec"
 
 [ssh]
 
-# batch_mode: connect with BatchMode=yes so unattended runs never wait for a password.
+# batch_mode must stay true: a worker that would prompt for a password has to fail fast
+# instead of hanging an unattended invocation.
 #batch_mode = true
+
+# connect_timeout_seconds (1-600), server_alive_interval_seconds (1-3600) and
+# server_alive_count_max (1-255) bound the connection. Zero and negative values mean
+# "disabled" to OpenSSH and are rejected.
 #connect_timeout_seconds = 5
 #server_alive_interval_seconds = 15
 #server_alive_count_max = 3
+
+[tools]
+
+# The exact tool environment every invocation converges before the command starts.
+# Versions are exact: a floating version, a range or a missing version is rejected.
+#
+# The pinned mise core names are used unqualified:
+#go = "1.26.5"
+#python = "3.13.1"
+#node = "24.4.0"
+#
+# Everything else needs an explicit backend-qualified identity; registry shorthand is
+# not accepted. Each backend states the integrity it can actually prove: aqua declares
+# the native mechanism it expects, github takes that or a checksum, and http always
+# needs a checksum. These sub-tables must come after the unqualified keys above.
+#[tools."aqua:cli/cli"]
+#version = "2.62.0"
+#verify = "cosign"
+#
+#[tools."github:BurntSushi/ripgrep"]
+#version = "14.1.1"
+#checksum = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+#
+#[tools."http:mytool"]
+#version = "1.2.3"
+#url = "https://example.invalid/mytool-1.2.3.tar.gz"
+#checksum = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 
 [env]
 
 # Environment for the remote command only; nothing from your local environment is
-# forwarded implicitly. {remote_cache} and {remote_state} expand to this workspace's
-# remote cache and state directories (see "rexec help caches").
+# forwarded implicitly. {remote_state} and {remote_cache} expand to this workspace's
+# worker directory and the worker's shared cache.
 #
-# Keeping the uv environment in the cache keeps it out of the synchronized tree, so a
-# local .venv is never transferred and the remote one is never deleted by a sync.
+# Keeping a project environment outside the mirror keeps it out of synchronization, so
+# a local .venv is never transferred and the remote one is never deleted by a sync.
 #UV_CACHE_DIR = "{remote_cache}/uv"
-#UV_PROJECT_ENVIRONMENT = "{remote_cache}/python-env"
-#
-# Other tools follow the same shape:
-#CCACHE_DIR = "{remote_cache}/ccache"
-#CARGO_TARGET_DIR = "{remote_cache}/cargo-target"
+#UV_PROJECT_ENVIRONMENT = "{remote_state}/python-env"
 #
 # Never put a secret here: this file is committed.
 
 [sync]
 
-# exclude: extra rsync exclude patterns, applied after the mandatory .git/ rule and the
-# built-in defaults. Per-developer rules belong in .rexecignore instead
-# (see "rexec help ignore").
+# exclude: extra rsync exclude patterns, applied after the mandatory .git/ and .rexec/
+# rules and the built-in defaults. This is the only configured exclusion authority.
 #exclude = [".env", ".env.*", "scratch/"]
+
+# max_passes: how many convergence passes may run while waiting for the source tree to
+# stop changing. Exceeding it fails without starting the command.
+#max_passes = 3
+
+# lock_wait: wait for another rexec invocation on the same workspace to finish. false
+# fails immediately instead; --no-wait forces false for one invocation.
+#lock_wait = true
 
 [execution]
 
-# auto_parallel = true
-# jobs = 24
+# auto_parallel: rewrite recognized commands (make, ninja, cmake --build, pytest) to use
+# the worker's CPU count. A concurrency option you pass yourself always wins.
+#auto_parallel = true
+
+# jobs: fixed job count exported as REXEC_JOBS. Omit it to use the worker's effective
+# CPU count. --jobs N overrides this for one invocation.
+#jobs = 24
 
 [logging]
 
-# Turn the repository-local execution log off for everyone working in this repository,
-# or give it a different rotation threshold.
+# enabled: write the repository-local execution record under <repo>/.rexec:
+# history.jsonl, one JSON record per invocation, and diagnostics.log, appended
+# correlated diagnostics. The directory ignores itself and is never synchronized.
+# Records hold no environment values, argument values, command output or file contents.
 #enabled = true
+
+# history_max_bytes: rotate history.jsonl once it grows past this size. Exactly one
+# previous generation is kept. Diagnostics are append-only and are not rotated.
 #history_max_bytes = 5242880
-
-[provision]
-
-# Permit setup to converge the declared packages and tools. false makes setup refuse
-# without contacting the host, while doctor reports provisioning as disabled.
-#enabled = true
-
-[provision.fedora]
-
-# packages: Fedora packages this repository needs, added to the user baseline.
-#packages = ["cmake", "ninja-build"]
 
 [provision.debian]
 
-# packages: the same requirement spelled for Debian and its derivatives. Declare both
-# when the repository must build on either family; only the detected family's list is
-# installed.
+# packages: Debian packages that "rexec setup" may install on the worker. They are the
+# only packages any rexec mode will ever install, they are installed with typed
+# non-interactive apt, and no other command touches them. Upgrading mise, the baseline
+# commands or the container itself is an operator procedure, never a rexec one.
 #packages = ["cmake", "ninja-build"]
 
-[provision.tools]
+[project.requirements]
 
-# Tools this repository needs, each with a probe command: a command and its arguments
-# (for example "uv --version"), not a shell expression — metacharacters are rejected.
-#[provision.tools.uv]
-#probe = "uv --version"
+# Workspace-relative paths whose absence "rexec doctor" and "rexec setup --check"
+# report, each with a remedy. The remedy is display text: rexec prints it and never
+# parses, expands or executes it, and cleanup that removes one of these paths says so
+# before removing anything.
+#".venv" = "rexec -- uv sync"
 `
 
-// cmdConfigInit implements `rexec config init`.
-func cmdConfigInit(_ context.Context, inv invocation) (int, error) {
-	path, template, err := configInitTarget(inv.opts.configRepo)
-	if err != nil {
-		return remote.ExitClientFailure, err
-	}
-	if err := writeConfigTemplate(path, template, inv.opts.configForce); err != nil {
-		return remote.ExitClientFailure, err
-	}
-	fmt.Printf("wrote %s\n", path)
-	fmt.Println("edit it, then run: rexec doctor")
-	return 0, nil
-}
-
-// configInitTarget resolves which file `config init` writes and with which
-// template.
+// cmdConfigInitTarget implements `rexec config init`.
 //
-// The user-level file deliberately does not require a git repository: the first
-// thing someone does with a freshly installed binary is write it, possibly from
-// their home directory. Only --repo needs a repository, because only then is
-// there a root to write into.
-func configInitTarget(repoScope bool) (path, template string, err error) {
-	if !repoScope {
-		path, err = userConfigPath()
-		return path, userConfigTemplate, err
-	}
-
+// It writes only the root `.rexec.toml` and replaces an existing file only with
+// --force, so a carefully tuned configuration cannot be lost to a mistyped
+// command (FR-016, AW-005).
+func cmdConfigInitTarget(inv targetInvocation) (int, error) {
 	cwd, err := os.Getwd()
 	if err != nil {
-		return "", "", fmt.Errorf("determine working directory: %w", err)
+		return statusClientOrCancelled, fmt.Errorf("determine working directory: %w", err)
 	}
 	ws, err := workspace.Discover(cwd)
 	if err != nil {
-		return "", "", err
+		return statusClientOrCancelled, err
 	}
-	return filepath.Join(ws.Root, ".rexec.toml"), repoConfigTemplate, nil
+	target := filepath.Join(ws.Root, config.RootFileName)
+	if err := writeConfigTemplate(target, rootConfigTemplate, inv.opts.configForce); err != nil {
+		return statusClientOrCancelled, err
+	}
+	fmt.Printf("wrote %s\n", target)
+	fmt.Println("edit it, then run: rexec doctor")
+	return 0, nil
 }
 
 // writeConfigTemplate writes content to path, refusing to replace an existing

@@ -197,17 +197,15 @@ func TestTopicsRenderNonEmpty(t *testing.T) {
 
 // The config topic must carry the whole reference, since it is what a user
 // without the repository reads before writing a configuration file.
-func TestConfigTopicEmbedsBothTemplates(t *testing.T) {
+func TestConfigTopicEmbedsTheRootTemplate(t *testing.T) {
 	t.Parallel()
 
 	body, ok := lookupTopic("config")
 	if !ok {
 		t.Fatal("the config topic is missing")
 	}
-	for _, template := range []string{userConfigTemplate, repoConfigTemplate} {
-		if !strings.Contains(body.body, template) {
-			t.Error("the config topic does not embed the template config init writes")
-		}
+	if !strings.Contains(body.body, rootConfigTemplate) {
+		t.Error("the config topic does not embed the template config init writes")
 	}
 }
 

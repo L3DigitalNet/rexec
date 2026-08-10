@@ -8,186 +8,757 @@ import (
 	"log/slog"
 	"os"
 	osexec "os/exec"
+	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/L3DigitalNet/remote-execution/internal/config"
 	"github.com/L3DigitalNet/remote-execution/internal/lock"
 	"github.com/L3DigitalNet/remote-execution/internal/provision"
 	"github.com/L3DigitalNet/remote-execution/internal/remote"
 	"github.com/L3DigitalNet/remote-execution/internal/runlog"
 	"github.com/L3DigitalNet/remote-execution/internal/sync"
+	"github.com/L3DigitalNet/remote-execution/internal/worker"
 )
 
-// cmdSync populates the remote mirror without executing anything (spec §17.2).
-// It takes the same lock as a run, because it moves the same mirror.
-func cmdSync(ctx context.Context, inv invocation) (int, error) {
-	return runRecorded(ctx, inv, runlog.ModeSync, func(ctx context.Context, a *app, rec *runRecorder) (int, error) {
-		return syncWorkspace(ctx, a, inv, rec)
-	})
-}
-
-func syncWorkspace(ctx context.Context, a *app, inv invocation, rec *runRecorder) (int, error) {
-	if err := managementPreflight(ctx, a, rec); err != nil {
-		return classify(err), err
-	}
-
-	rec.enterPhase("lock")
-	lockStart := time.Now()
-	release, err := a.holdLock(ctx, inv.opts.noWait)
-	rec.observeLockWait(time.Since(lockStart))
-	if err != nil {
-		return classify(err), err
-	}
-	defer release()
-
-	paths, err := a.paths(ctx)
-	if err != nil {
-		return classify(err), err
-	}
-	if err := a.client.EnsureDirs(ctx, paths.Worktree, paths.CacheDir); err != nil {
-		return classify(err), err
-	}
-
-	syncer, err := sync.New(a.cfg, a.ws.Root, paths.Worktree)
-	if err != nil {
-		return remote.ExitClientFailure, err
-	}
-	syncer.ResolveRemotePath = a.client.ResolveUnderRoot
-	syncer.Stderr = os.Stderr
-	passes, err := syncer.Converge(ctx)
-	if err != nil {
-		return classify(err), fmt.Errorf("synchronization failed after %d pass(es): %w", passes, err)
-	}
-	fmt.Printf("synchronized %s:%s in %d pass(es)\n", a.cfg.Host, paths.Worktree, passes)
-	return 0, nil
-}
-
-// cmdPath prints the remote workspace path (spec §17.3).
+// The management surface and its privilege boundaries (SPEC-IUFN FR-003,
+// FR-014 through FR-017; SPEC-8T82 FR-003, FR-011 through FR-016, IR-005,
+// NFR-004, ERR-005 through ERR-007).
 //
-// It deliberately performs no SSH: `rexec path` is used in editor tasks and
-// shell prompts where a five-second connection timeout would be unacceptable,
-// and the path is fully determined by local information. The one consequence is
-// that a configured root of the form "~/..." cannot be expanded, so the tilde is
-// printed literally with a note naming the account it belongs to.
-func cmdPath(_ context.Context, _ invocation) (int, error) {
-	a, err := newApp()
-	if err != nil {
-		return remote.ExitClientFailure, err
-	}
-	paths, err := buildRemotePaths(a.cfg.RemoteStateRoot, a.cfg.RemoteCacheRoot, a.sourceHost, a.id, a.ws.RelDir)
-	if err != nil {
-		return remote.ExitClientFailure, err
-	}
-
-	fmt.Println(paths.Worktree)
-	if hasTilde(paths.Worktree) {
-		fmt.Fprintf(os.Stderr, "rexec: `~` is the home directory of the ssh user for host %s\n", a.cfg.Host)
-	}
-	slog.Info("workspace paths",
-		"workspace_id", a.id,
-		"worktree", paths.Worktree,
-		"workdir", paths.WorkDir,
-		"cache", paths.CacheDir,
-	)
-	return 0, nil
-}
-
-// cmdClean removes remote workspace state (spec §17.4).
+// Four ownership rules govern everything below, and each is a requirement
+// rather than a style choice:
 //
-// Every removal is validated against its configured root by
-// internal/remote.RemoveUnderRoot before any command is built, and the exact
-// path is printed before it is removed.
-func cmdClean(ctx context.Context, inv invocation) (int, error) {
-	return runRecorded(ctx, inv, runlog.ModeClean, func(ctx context.Context, a *app, rec *runRecorder) (int, error) {
-		return cleanWorkspace(ctx, a, inv, rec)
-	})
-}
+//  1. Only `setup` and `setup --upgrade` may change Debian packages. `doctor`,
+//     `setup --check`, `config show`, `path` and every ordinary run are
+//     read-only: nothing outside [setupApply] builds a privileged command, and
+//     nothing outside it creates, removes or installs anything.
+//  2. The worker owns its roots. Every worker path here comes from the
+//     compatibility record; the client contributes only its validated
+//     workspace segment. That is what keeps cleanup inside one workspace and
+//     structurally unable to reach the shared tool store, the receipts, the
+//     shared cache or another store-schema generation.
+//  3. One worker-wide mutation lock serializes shared mutation. Privileged
+//     package commands are wrapped by [lockedRunner] and residue reclamation
+//     takes the same lock; the tool transaction in internal/worker takes it
+//     from the other side. Read-only probes deliberately never take it, so a
+//     diagnostic cannot queue behind an unrelated cold install (NFR-003).
+//  4. Remedies are display text. They are printed and never parsed, expanded
+//     or executed. No configured remedy string reaches a shell anywhere in
+//     this file — the readiness probe sends only the requirement path.
+//
+// The mise release, the baseline commands, the owned roots and the container
+// itself belong to the operator's operations procedure. Setup reports drift in
+// them (through the compatibility contract, which fails closed) and never
+// attempts to change them (FR-011).
 
-func cleanWorkspace(ctx context.Context, a *app, inv invocation, rec *runRecorder) (int, error) {
-	if err := managementPreflight(ctx, a, rec); err != nil {
-		return classify(err), err
+// manageTargetArgv describes a management invocation as its subcommand plus the
+// switches that changed what it did. Only valueless flags appear, so a record
+// written into a working tree carries no caller-supplied string (NFR-004).
+func manageTargetArgv(inv targetInvocation) []string {
+	argv := []string{"rexec", inv.sub}
+	if inv.action != "" {
+		argv = append(argv, inv.action)
 	}
-
-	rec.enterPhase("lock")
-	lockStart := time.Now()
-	release, err := a.holdLock(ctx, inv.opts.noWait)
-	rec.observeLockWait(time.Since(lockStart))
-	if err != nil {
-		return classify(err), err
-	}
-	defer release()
-
-	paths, err := a.paths(ctx)
-	if err != nil {
-		return classify(err), err
-	}
-
-	type target struct{ root, path string }
-	var targets []target
-	switch {
-	case inv.opts.cleanAll:
-		targets = []target{
-			{paths.StateRoot, paths.Worktree},
-			{paths.CacheRoot, paths.CacheDir},
-		}
-	case inv.opts.cleanCache:
-		targets = []target{{paths.CacheRoot, paths.CacheDir}}
-	default:
-		targets = []target{{paths.StateRoot, paths.Worktree}}
-	}
-
-	for _, t := range targets {
-		fmt.Printf("removing %s:%s\n", a.cfg.Host, t.path)
-		if err := a.client.RemoveUnderRoot(ctx, t.root, t.path); err != nil {
-			return classify(err), err
+	for _, f := range []struct {
+		set  bool
+		name string
+	}{
+		{inv.opts.setupCheck, "--check"},
+		{inv.opts.setupUpgrade, "--upgrade"},
+		{inv.opts.cleanCache, "--cache"},
+		{inv.opts.cleanAll, "--all"},
+		{inv.opts.configForce, "--force"},
+		{inv.opts.noWait, "--no-wait"},
+	} {
+		if f.set {
+			argv = append(argv, f.name)
 		}
 	}
-	return 0, nil
+	return argv
 }
 
-// managementPreflight preserves caller cancellation as a client-side
-// interruption. Client.Preflight otherwise classifies every failed probe as an
-// unavailable host, which is useful for run fallback but wrong for management
-// commands that never fall back.
-func managementPreflight(ctx context.Context, a *app, rec *runRecorder) error {
-	rec.enterPhase("preflight")
-	start := time.Now()
-	err := a.client.Preflight(ctx)
-	rec.observePreflight(time.Since(start))
-	if err == nil {
-		return nil
-	}
-	if cancelErr := cancellationError(ctx.Err(), a.cfg.Host, "preflight"); cancelErr != nil {
-		return cancelErr
-	}
-	return err
+// newManageRecorder prepares the correlated record for one management
+// subcommand.
+//
+// Management commands are recorded for the same reason a run is: "why did
+// `rexec setup` fail on that machine last week" is answerable only from what
+// the invocation left behind (DR-003). The argv is rebuilt from the parsed
+// invocation rather than from os.Args, so no flag value can reach a file that
+// lives in a working tree.
+func (rc *runContext) newManageRecorder(inv targetInvocation, mode string) *runRecorder {
+	return newRecorderIn(recorderEnv{
+		repoRoot:     rc.ws.Root,
+		relDir:       rc.ws.RelDir,
+		workspaceID:  rc.workspaceID,
+		host:         rc.root.Remote.Host,
+		invocationID: rc.invocationID,
+		logging:      loggingPolicyOrDefault(rc.root),
+		level:        inv.opts.logLevel(),
+	}, runlog.Record{Mode: mode, Argv: manageTargetArgv(inv)})
 }
 
-// holdLock acquires the workspace lock and returns a release function suitable
-// for defer. It centralizes the busy diagnostic so every locking command names
-// the same remedy.
-func (a *app) holdLock(ctx context.Context, noWait bool) (func(), error) {
-	path, err := a.lockPath()
+// runManaged wraps one management subcommand so that every exit path passes
+// through the recorder exactly once and a configuration failure still leaves
+// the correlated record ERR-001 requires.
+func runManaged(
+	ctx context.Context,
+	inv targetInvocation,
+	mode string,
+	body func(context.Context, *runContext, *runRecorder) (int, error),
+) (int, error) {
+	rc, cfgErr := newRunContext()
+	rec := rc.newManageRecorder(inv, mode)
+	defer rec.close()
+	if cfgErr != nil {
+		rec.enterPhase(phaseConfiguration)
+		code, err := rc.fail(rec, reasonClientConfig, cfgErr)
+		rec.finish(code, err)
+		return code, err
+	}
+
+	rec.enterPhase(mode)
+	// Restated after the recorder attaches: repository discovery necessarily
+	// precedes the log it would otherwise have been written to.
+	slog.Debug(mode, "host", rc.root.Remote.Host, "workspace_id", rc.workspaceID, "repo_root", rc.ws.Root)
+
+	code, err := body(ctx, rc, rec)
+	rec.finish(code, err)
+	return code, err
+}
+
+// workerView is the read-only worker state a management command starts from:
+// the validated compatibility record plus this workspace's own contained
+// paths.
+type workerView struct {
+	transport worker.Transport
+	compat    worker.Compatibility
+
+	// workspace is the worker-owned directory for this client workspace, and
+	// the value "{remote_state}" expands to. worktree is the synchronization
+	// mirror inside it.
+	workspace string
+	worktree  string
+}
+
+// openWorker validates the worker and resolves this workspace's paths.
+//
+// It performs no mutation: the compatibility probe is a read-only record and
+// the workspace path is computed, not created. Every management command starts
+// here, so a worker this client is not released against is rejected before any
+// command can act on a path it reported (FR-002, IR-004).
+func (rc *runContext) openWorker(ctx context.Context) (workerView, error) {
+	transport := newWorkerTransport(rc.client)
+	compat, err := worker.Probe(ctx, transport, worker.RequiredBackends(rc.root.Tools))
+	if err != nil {
+		return workerView{}, err
+	}
+	workspace, err := compat.Layout.WorkspacePath(rc.workspaceID)
+	if err != nil {
+		return workerView{}, err
+	}
+	return workerView{
+		transport: transport,
+		compat:    compat,
+		workspace: workspace,
+		worktree:  path.Join(workspace, worktreeDirName),
+	}, nil
+}
+
+// converger builds the transaction driver for this invocation.
+func (rc *runContext) converger(view workerView) *worker.Converger {
+	return &worker.Converger{Transport: view.transport, Layout: view.compat.Layout, Params: convergeParams}
+}
+
+// toolRequest is the immutable convergence request for the declared tool set.
+func (rc *runContext) toolRequest(view workerView) (worker.Request, error) {
+	return worker.NewRequest(view.compat, rc.root.Tools, rc.workspaceID, rc.invocationID)
+}
+
+// holdWorkspaceLock acquires the local per-workspace lock that serializes this
+// workstation's operations against one mirror (NFR-003).
+func (rc *runContext) holdWorkspaceLock(ctx context.Context, inv targetInvocation, rec *runRecorder) (func(), error) {
+	lockFile, err := rc.lockPath()
 	if err != nil {
 		return nil, err
 	}
-	held, err := lock.Acquire(ctx, path, a.cfg.LockWait && !noWait)
+	start := time.Now()
+	held, err := lock.Acquire(ctx, lockFile, rc.root.Sync.LockWait && !inv.opts.noWait)
+	rec.observeLockWait(time.Since(start))
 	if err != nil {
 		if errors.Is(err, lock.ErrBusy) {
-			return nil, fmt.Errorf("workspace %s is busy: another rexec invocation holds %s", a.id, path)
+			return nil, fmt.Errorf("workspace %s is busy: another rexec invocation holds %s", rc.workspaceID, lockFile)
 		}
 		return nil, err
 	}
 	return func() {
-		if err := held.Release(); err != nil {
-			slog.Warn("releasing workspace lock", "path", path, "error", err)
+		if releaseErr := held.Release(); releaseErr != nil {
+			slog.Warn("releasing workspace lock", "path", lockFile, "error", releaseErr)
 		}
 	}, nil
 }
 
-// checklist accumulates the doctor report. It records whether any check failed
-// so the command's exit status reflects the whole run rather than the last line.
+// control runs one fixed read-only probe and returns its standard output.
+//
+// The argv is always a real argument vector built from compiled script text
+// plus worker-reported paths, so no value can become command syntax
+// (NFR-001).
+func (rc *runContext) control(ctx context.Context, op string, argv []string) (string, error) {
+	var stdout, stderr strings.Builder
+	code, err := rc.client.RunControl(ctx, op, remote.Command{Argv: argv, Stdout: &stdout, Stderr: &stderr})
+	if err != nil {
+		return "", err
+	}
+	if code != 0 {
+		return stdout.String(), &remote.Error{
+			Kind: remote.RemoteExit,
+			Op:   op,
+			Host: rc.root.Remote.Host,
+			Err:  fmt.Errorf("%s probe exited %d: %s", op, code, strings.TrimSpace(stderr.String())),
+		}
+	}
+	return stdout.String(), nil
+}
+
+// provisionBase is the local ssh argv up to but excluding the remote command,
+// which is what internal/provision's SSHRunner appends to. It is derived from
+// Client.SSHArgs so SSH option policy keeps exactly one owner (IR-004).
+//
+// interactive adds -t, which is what gives a remote sudo password prompt
+// somewhere to appear. It is requested only when rexec's own stdin is a
+// terminal: an unattended invocation keeps the plain base, and
+// internal/provision then adds `sudo -n`, so a worker that would prompt fails
+// immediately instead of blocking forever (FR-010).
+func (rc *runContext) provisionBase(interactive bool) []string {
+	argv := rc.client.SSHArgs("")
+	argv = argv[:len(argv)-1]
+	if !interactive {
+		return argv
+	}
+	// After "ssh" and before the options, so -t can never be mistaken for the
+	// operand of the -o pair that follows it.
+	base := make([]string, 0, len(argv)+1)
+	base = append(base, argv[0], "-t")
+	return append(base, argv[1:]...)
+}
+
+// lockedRunner serializes privileged worker mutation behind the worker-wide
+// advisory lock the tool transaction also takes (SPEC-8T82 FR-006).
+//
+// Only commands the provider marked privileged are wrapped. Wrapping the
+// read-only probes as well would make `doctor` and `setup --check` wait for an
+// unrelated cold install, which NFR-003 explicitly forbids. flock(1) opens the
+// same file the transaction's `flock 9` redirection does, so the two paths
+// contend for one kernel lock rather than two advisory conventions.
+type lockedRunner struct {
+	inner    provision.Runner
+	lockPath string
+}
+
+func (r lockedRunner) Run(ctx context.Context, cmd provision.Command) (int, error) {
+	if cmd.Privileged && len(cmd.Argv) > 0 {
+		cmd.Argv = append([]string{"flock", "--", r.lockPath}, cmd.Argv...)
+	}
+	return r.inner.Run(ctx, cmd)
+}
+
+// ---- config ----
+
+// cmdConfigTarget implements `rexec config init` and `rexec config show`. Both
+// are local-only: neither contacts the worker and only `init` writes anything
+// (FR-016, AW-005, AW-006).
+func cmdConfigTarget(_ context.Context, inv targetInvocation) (int, error) {
+	switch inv.action {
+	case "init":
+		return cmdConfigInitTarget(inv)
+	case "show":
+		return cmdConfigShow()
+	default:
+		return exitUsage, usagef("unknown config action %q (expected: init, show)", inv.action)
+	}
+}
+
+// cmdConfigShow prints the effective schema-1 configuration.
+//
+// Each line names its source, which is what makes the command usable as a
+// migration oracle: "did this value come from the file or from a compiled
+// default" is precisely the question a migration has to answer. Nothing from a
+// user-level file, a parent directory or the environment can appear, because
+// LoadRoot reads only the root document (DR-001).
+func cmdConfigShow() (int, error) {
+	rc, err := newRunContext()
+	if err != nil {
+		return statusClientOrCancelled, err
+	}
+	fmt.Printf("# effective configuration for %s\n", rc.ws.Root)
+	for _, s := range rc.root.Effective() {
+		fmt.Printf("%s = %s (%s)\n", s.Key, s.Value, s.Source)
+	}
+	return 0, nil
+}
+
+// ---- path ----
+
+// cmdPathTarget prints this workspace's mirror path on the worker.
+//
+// The path is worker-owned, so it is resolved from the compatibility record
+// rather than derived locally: schema 1 removed the worker-path keys precisely
+// so that no repository can claim a layout the worker does not have (IR-004).
+// The probe is read-only and creates nothing (FR-016, AW-006).
+func cmdPathTarget(ctx context.Context, _ targetInvocation) (int, error) {
+	rc, err := newRunContext()
+	if err != nil {
+		return statusClientOrCancelled, err
+	}
+	view, err := rc.openWorker(ctx)
+	if err != nil {
+		return statusWorkerUnavailable, err
+	}
+	fmt.Println(view.worktree)
+	slog.Info("workspace paths",
+		"workspace_id", rc.workspaceID,
+		"workspace", view.workspace,
+		"worktree", view.worktree,
+		"cache", view.compat.Layout.Cache,
+	)
+	return 0, nil
+}
+
+// ---- sync ----
+
+// cmdSyncTarget converges the declared prerequisites and synchronizes the
+// mirror without running a requested command (AW-003).
+func cmdSyncTarget(ctx context.Context, inv targetInvocation) (int, error) {
+	return runManaged(ctx, inv, runlog.ModeSync, func(ctx context.Context, rc *runContext, rec *runRecorder) (int, error) {
+		rec.enterPhase(phaseCompatibility)
+		view, err := rc.openWorker(ctx)
+		if err != nil {
+			return rc.failWorker(ctx, rec, phaseCompatibility, err)
+		}
+
+		rec.enterPhase(phaseConvergence)
+		if _, err := rc.prewarmTools(ctx, view, rec); err != nil {
+			return rc.failWorker(ctx, rec, phaseConvergence, err)
+		}
+
+		rec.enterPhase(phaseLock)
+		release, err := rc.holdWorkspaceLock(ctx, inv, rec)
+		if err != nil {
+			if cancelled := rc.cancellation(ctx, rec, phaseLock); cancelled != nil {
+				return rc.fail(rec, reasonPreCommandCancelled, cancelled)
+			}
+			return rc.fail(rec, reasonClientConfig, err)
+		}
+		defer release()
+
+		rec.enterPhase(phaseLayout)
+		if err := rc.client.EnsureDirs(ctx, view.worktree); err != nil {
+			return rc.fail(rec, reasonWorkerUnavailable, err)
+		}
+
+		syncer := sync.NewRoot(rc.root, rc.ws.Root, view.worktree, rc.remoteShell())
+		syncer.ResolveRemotePath = rc.client.ResolveUnderRoot
+		syncer.Stderr = os.Stderr
+
+		rec.enterPhase(phaseSync)
+		start := time.Now()
+		passes, err := syncer.Converge(ctx)
+		rec.observeSync(passes, time.Since(start))
+		if err != nil {
+			if cancelled := rc.cancellation(ctx, rec, phaseSync); cancelled != nil {
+				return rc.fail(rec, reasonPreCommandCancelled, cancelled)
+			}
+			return rc.fail(rec, reasonSyncFailure, fmt.Errorf("synchronization failed after %d pass(es): %w", passes, err))
+		}
+		fmt.Printf("synchronized %s:%s in %d pass(es)\n", rc.root.Remote.Host, view.worktree, passes)
+		return 0, nil
+	})
+}
+
+// prewarmTools converges the complete declared environment and records the
+// warm/installed split.
+func (rc *runContext) prewarmTools(ctx context.Context, view workerView, rec *runRecorder) (worker.Result, error) {
+	req, err := rc.toolRequest(view)
+	if err != nil {
+		return worker.Result{}, err
+	}
+	start := time.Now()
+	result, err := rc.converger(view).Converge(ctx, req)
+	rec.observeConverge(time.Since(start))
+	rec.observeTools(result)
+	return result, err
+}
+
+// ---- clean ----
+
+// cmdCleanTarget removes selected workspace-owned state after reporting what
+// the caller will have to recreate (FR-017, AW-004).
+func cmdCleanTarget(ctx context.Context, inv targetInvocation) (int, error) {
+	return runManaged(ctx, inv, runlog.ModeClean, func(ctx context.Context, rc *runContext, rec *runRecorder) (int, error) {
+		rec.enterPhase(phaseCompatibility)
+		view, err := rc.openWorker(ctx)
+		if err != nil {
+			return rc.failWorker(ctx, rec, phaseCompatibility, err)
+		}
+
+		rec.enterPhase(phaseLock)
+		release, err := rc.holdWorkspaceLock(ctx, inv, rec)
+		if err != nil {
+			return rc.fail(rec, reasonClientConfig, err)
+		}
+		defer release()
+
+		targets, err := rc.cleanTargets(ctx, inv, view)
+		if err != nil {
+			return rc.fail(rec, reasonWorkerUnavailable, err)
+		}
+		reportCleanConsequences(os.Stdout, rc.root.Project, view.worktree, targets)
+
+		for _, target := range targets {
+			fmt.Printf("removing %s:%s\n", rc.root.Remote.Host, target)
+			// The containment root is the worker's own workspaces root, so a
+			// removal can never reach the shared tool store, the receipts, the
+			// shared cache or another schema generation's roots (FR-012).
+			if err := rc.client.RemoveUnderRoot(ctx, view.compat.Layout.Workspaces, target); err != nil {
+				return rc.fail(rec, reasonWorkerUnavailable, err)
+			}
+		}
+		return 0, nil
+	})
+}
+
+// cleanTargets resolves which workspace paths a clean variant removes.
+//
+// The three variants divide one workspace directory and nothing else: the
+// mirror alone, the mutable project state beside the mirror, or the whole
+// workspace. The shared caches the worker reports are deliberately absent from
+// every variant — they are shared safe state that survives cleanup by
+// requirement (SPEC-8T82 FR-012).
+func (rc *runContext) cleanTargets(ctx context.Context, inv targetInvocation, view workerView) ([]string, error) {
+	switch {
+	case inv.opts.cleanAll:
+		return []string{view.workspace}, nil
+	case inv.opts.cleanCache:
+		// "Everything but the mirror" has to be enumerated remotely: the
+		// mutable dependency directories are created by the commands a
+		// repository runs, so the client cannot know their names.
+		entries, err := rc.workspaceEntries(ctx, view)
+		if err != nil {
+			return nil, err
+		}
+		targets := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			if entry == worktreeDirName {
+				continue
+			}
+			targets = append(targets, path.Join(view.workspace, entry))
+		}
+		return targets, nil
+	default:
+		return []string{view.worktree}, nil
+	}
+}
+
+// workspaceEntriesScript lists the immediate children of one workspace
+// directory, one name per line. Names carrying a newline are impossible to
+// report in a line-oriented protocol, so they are skipped rather than
+// misreported; a missing workspace lists nothing.
+const workspaceEntriesScript = `set -u
+dir="$1"
+[ -d "$dir" ] || exit 0
+for entry in "$dir"/* "$dir"/.[!.]*; do
+  [ -e "$entry" ] || continue
+  printf '%s\n' "${entry##*/}"
+done`
+
+func (rc *runContext) workspaceEntries(ctx context.Context, view workerView) ([]string, error) {
+	out, err := rc.control(ctx, "workspace-entries",
+		[]string{"sh", "-c", workspaceEntriesScript, "rexec-workspace-entries", view.workspace})
+	if err != nil {
+		return nil, err
+	}
+	var entries []string
+	for line := range strings.SplitSeq(out, "\n") {
+		name := strings.TrimSpace(line)
+		if name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
+			continue
+		}
+		entries = append(entries, name)
+	}
+	sort.Strings(entries)
+	return entries, nil
+}
+
+// reportCleanConsequences names the declared project roots the selected removal
+// will destroy, with the remedy that recreates each one.
+//
+// The remedy is printed exactly as declared and is never executed: cleanup that
+// silently reran a project's bootstrap would be a task runner, which this
+// program deliberately is not (FR-017, NG-002).
+func reportCleanConsequences(w io.Writer, requirements []config.Requirement, worktree string, targets []string) {
+	for _, req := range requirements {
+		// Requirement paths are relative to the synchronized project, which is
+		// the mirror rather than the workspace root that contains it; the same
+		// resolution is what the readiness probe checks, so a path reported as
+		// missing and a path reported as destroyed are the same path.
+		resolved := path.Join(worktree, req.Path)
+		if !anyContains(targets, resolved) {
+			continue
+		}
+		if req.Remedy == "" {
+			_, _ = fmt.Fprintf(w, "cleanup will require recreating %s\n", req.Path)
+			continue
+		}
+		_, _ = fmt.Fprintf(w, "cleanup will require recreating %s — remedy: %s\n", req.Path, req.Remedy)
+	}
+}
+
+// anyContains reports whether p is one of the targets or lies below one.
+func anyContains(targets []string, p string) bool {
+	for _, target := range targets {
+		clean := path.Clean(target)
+		if p == clean || strings.HasPrefix(p, clean+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// ---- storage and residue diagnostics ----
+
+// storageReport is the worker capacity and ownership picture FR-013 requires:
+// the volume totals plus a size for every ownership category, and the inactive
+// install residue classified by whether its owning process is still alive.
+type storageReport struct {
+	totalKiB int64
+	freeKiB  int64
+
+	// sizes is keyed by the category names printed in reports; the order is
+	// fixed by storageCategories so output is stable.
+	sizes   map[string]int64
+	residue []residueEntry
+}
+
+type residueEntry struct {
+	name string
+	kiB  int64
+
+	// live reports that the process which created this directory is still
+	// running. Only a proven orphan may be reclaimed (SPEC-8T82 FR-015).
+	live bool
+}
+
+// storageCategories fixes the report order and pairs each name with the layout
+// root that owns it.
+func storageCategories(l worker.Layout) []struct{ name, dir string } {
+	return []struct{ name, dir string }{
+		{"workspaces", l.Workspaces},
+		{"tools", l.Tools},
+		{"receipts", l.Receipts},
+		{"caches", l.Cache},
+		{"residue", l.Temp},
+	}
+}
+
+func (r storageReport) orphans() []residueEntry {
+	var out []residueEntry
+	for _, entry := range r.residue {
+		if !entry.live {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+func (r storageReport) liveOwned() int {
+	live := 0
+	for _, entry := range r.residue {
+		if entry.live {
+			live++
+		}
+	}
+	return live
+}
+
+// storageScript measures the owned roots and classifies inactive residue.
+//
+// It is strictly read-only: nothing is created, moved or removed, which is what
+// lets doctor and `setup --check` report residue without reclaiming it
+// (FR-015). Ownership is decided by the PID suffix the transaction's work
+// directory carries plus a signal-0 liveness test; a name without a usable PID
+// suffix is reported as an orphan, because a directory nobody can be shown to
+// own is exactly what reclamation exists for.
+//
+// Requirements: a POSIX shell plus coreutils `du` and `df`, which the
+// compatibility probe has already proven present on the baseline.
+const storageScript = `set -u
+tools="$1"; receipts="$2"; temp="$3"; workspaces="$4"; cache="$5"
+df -Pk -- "$tools" 2>/dev/null | awk 'NR==2 {printf "volume %s %s\n", $2, $4}'
+measure() {
+  if [ -d "$2" ]; then
+    printf 'size %s %s\n' "$1" "$(du -sk -- "$2" 2>/dev/null | awk 'END {print $1+0}')"
+  else
+    printf 'size %s 0\n' "$1"
+  fi
+}
+measure workspaces "$workspaces"
+measure tools "$tools"
+measure receipts "$receipts"
+measure caches "$cache"
+measure residue "$temp"
+if [ -d "$temp" ]; then
+  for d in "$temp"/*; do
+    [ -d "$d" ] || continue
+    base=${d##*/}
+    pid=${base##*.}
+    owner=orphan
+    case "$pid" in
+      ''|*[!0-9]*) ;;
+      *) if kill -0 "$pid" 2>/dev/null; then owner=live; fi ;;
+    esac
+    printf 'residue %s %s %s\n' "$owner" "$(du -sk -- "$d" 2>/dev/null | awk 'END {print $1+0}')" "$base"
+  done
+fi`
+
+func (rc *runContext) storage(ctx context.Context, l worker.Layout) (storageReport, error) {
+	out, err := rc.control(ctx, "storage", []string{
+		"sh", "-c", storageScript, "rexec-storage",
+		l.Tools, l.Receipts, l.Temp, l.Workspaces, l.Cache,
+	})
+	if err != nil {
+		return storageReport{}, err
+	}
+	report := storageReport{sizes: map[string]int64{}}
+	for line := range strings.SplitSeq(out, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		switch {
+		case len(fields) == 3 && fields[0] == "volume":
+			report.totalKiB = parseKiB(fields[1])
+			report.freeKiB = parseKiB(fields[2])
+		case len(fields) == 3 && fields[0] == "size":
+			report.sizes[fields[1]] = parseKiB(fields[2])
+		case len(fields) == 4 && fields[0] == "residue":
+			report.residue = append(report.residue, residueEntry{
+				name: fields[3],
+				kiB:  parseKiB(fields[2]),
+				live: fields[1] == "live",
+			})
+		}
+	}
+	sort.Slice(report.residue, func(i, j int) bool { return report.residue[i].name < report.residue[j].name })
+	return report, nil
+}
+
+func parseKiB(s string) int64 {
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+// formatKiB renders a KiB count in binary units. Sizes are reported in GiB once
+// they reach one, because the 5 GiB capacity floor is expressed that way and a
+// report that mixed decimal and binary units could not be compared with it.
+func formatKiB(kiB int64) string {
+	const gib = 1024 * 1024
+	if kiB >= gib {
+		return fmt.Sprintf("%.1f GiB", float64(kiB)/float64(gib))
+	}
+	return fmt.Sprintf("%.1f MiB", float64(kiB)/1024)
+}
+
+// reclaimScript removes proven-orphan residue under the worker mutation lock.
+//
+// Reclamation is the one place a management command deletes shared state, so
+// two guards are structural rather than advisory: the lock is taken before any
+// removal, and each name is refused unless it is a single path component, so
+// the removal cannot leave the temporary root even if the listing that produced
+// it were wrong (FR-015, NFR-001).
+const reclaimScript = `set -u
+lock="$1"; temp="$2"
+shift 2
+lockdir=${lock%/*}
+[ -d "$lockdir" ] || mkdir -p -- "$lockdir" || exit 6
+exec 9>"$lock" || exit 6
+flock 9 || exit 6
+for base in "$@"; do
+  case "$base" in ''|.|..|*/*) continue ;; esac
+  target="$temp/$base"
+  [ -d "$target" ] || continue
+  rm -rf -- "$target" && printf 'rexec-reclaimed %s\n' "$base"
+done`
+
+// reclaimResidue removes the named orphan directories and reports what went.
+func (rc *runContext) reclaimResidue(ctx context.Context, l worker.Layout, orphans []residueEntry) ([]string, error) {
+	if len(orphans) == 0 {
+		return nil, nil
+	}
+	argv := make([]string, 0, len(orphans)+5)
+	argv = append(argv, "sh", "-c", reclaimScript, "rexec-reclaim", l.LockPath, l.Temp)
+	for _, entry := range orphans {
+		argv = append(argv, entry.name)
+	}
+	out, err := rc.control(ctx, "rexec-reclaim", argv)
+	if err != nil {
+		return nil, err
+	}
+	var reclaimed []string
+	for line := range strings.SplitSeq(out, "\n") {
+		if name, ok := strings.CutPrefix(strings.TrimSpace(line), "rexec-reclaimed "); ok {
+			reclaimed = append(reclaimed, name)
+		}
+	}
+	return reclaimed, nil
+}
+
+// ---- project readiness ----
+
+// readinessScript reports whether each requested workspace-relative path
+// exists. Only the path is sent: a configured remedy never leaves this process
+// (FR-014).
+const readinessScript = `set -u
+worktree="$1"
+shift
+for rel in "$@"; do
+  if [ -e "$worktree/$rel" ]; then
+    printf 'present %s\n' "$rel"
+  else
+    printf 'absent %s\n' "$rel"
+  fi
+done`
+
+// readiness reports which declared project requirements exist on the worker.
+func (rc *runContext) readiness(ctx context.Context, view workerView) (map[string]bool, error) {
+	if len(rc.root.Project) == 0 {
+		return nil, nil
+	}
+	argv := make([]string, 0, len(rc.root.Project)+4)
+	argv = append(argv, "sh", "-c", readinessScript, "rexec-readiness", view.worktree)
+	for _, req := range rc.root.Project {
+		argv = append(argv, req.Path)
+	}
+	out, err := rc.control(ctx, "readiness", argv)
+	if err != nil {
+		return nil, err
+	}
+	present := make(map[string]bool, len(rc.root.Project))
+	for line := range strings.SplitSeq(out, "\n") {
+		state, rel, ok := strings.Cut(strings.TrimSpace(line), " ")
+		if !ok {
+			continue
+		}
+		present[rel] = state == "present"
+	}
+	return present, nil
+}
+
+// ---- doctor ----
+
+// checklist accumulates the doctor report and remembers whether any check
+// failed, so the command's status reflects the whole run rather than its last
+// line.
 type checklist struct {
 	out    io.Writer
 	failed bool
@@ -213,50 +784,47 @@ func (c *checklist) skip(format string, a ...any) {
 	c.write("[skip] %s\n", fmt.Sprintf(format, a...))
 }
 
-func (c *checklist) report(label string, err error, detail string) {
-	if err != nil {
-		c.fail("%s: %v", label, err)
-		return
-	}
-	c.ok("%s%s", label, detail)
-}
-
-// cmdDoctor runs the spec §16 checklist in order.
+// cmdDoctorTarget runs the read-only readiness checklist.
 //
-// It degrades rather than aborts: a failed local check still lets the remaining
-// local checks run, and a failed SSH connection short-circuits every remote
-// check with an explicit [skip] line, so the report always shows why the later
-// answers are missing.
-func cmdDoctor(ctx context.Context, inv invocation) (int, error) {
+// It degrades rather than aborts: a failed check still lets the remaining
+// independent checks run, and a check whose prerequisites are missing is
+// reported as skipped, so the report always explains why the later answers are
+// absent. Nothing here mutates anything at all (AW-002).
+func cmdDoctorTarget(ctx context.Context, inv targetInvocation) (int, error) {
 	c := &checklist{out: os.Stdout}
-
-	a, err := newApp()
-	if err != nil {
-		if a != nil {
-			rec := newManageRecorder(a, inv, runlog.ModeDoctor)
-			rec.enterPhase("configuration")
-			rec.finish(remote.ExitClientFailure, err)
-			rec.close()
-		}
-		c.fail("local workspace: %v", err)
-		c.write("\nnot ready\n")
-		return remote.ExitClientFailure, nil
-	}
-
-	rec := newManageRecorder(a, inv, runlog.ModeDoctor)
+	rc, cfgErr := newRunContext()
+	rec := rc.newManageRecorder(inv, runlog.ModeDoctor)
 	defer rec.close()
 	rec.enterPhase(runlog.ModeDoctor)
-	code, err := doctorChecks(ctx, a, c, rec)
-	if code != 0 && err == nil {
-		rec.observeReportedFailure("doctor", "client-failure", "environment checklist reported not ready")
+
+	if cfgErr != nil {
+		c.fail("root configuration: %v", cfgErr)
+		reportInactiveUserConfig(c, rc.ws.Root)
+		code, _ := doctorVerdict(c, rec)
+		rec.finish(code, nil)
+		return code, nil
 	}
-	rec.finish(code, err)
-	return code, err
+
+	doctorChecks(ctx, rc, c, rec)
+	code, _ := doctorVerdict(c, rec)
+	rec.finish(code, nil)
+	return code, nil
 }
 
-// doctorChecks is cmdDoctor's body, separated so the recorder wraps every exit
-// path exactly once.
-func doctorChecks(ctx context.Context, a *app, c *checklist, rec *runRecorder) (int, error) {
+// doctorVerdict prints the summary line and maps it onto a status. "not ready"
+// is a report rather than a rexec failure, so it returns a nil error and the
+// client/configuration status (IR-005).
+func doctorVerdict(c *checklist, rec *runRecorder) (int, error) {
+	if c.failed {
+		c.write("\nnot ready\n")
+		rec.observeReportedFailure(runlog.ModeDoctor, "client-failure", "readiness checklist reported not ready")
+		return statusClientOrCancelled, nil
+	}
+	c.write("\nready\n")
+	return 0, nil
+}
+
+func doctorChecks(ctx context.Context, rc *runContext, c *checklist, rec *runRecorder) {
 	for _, tool := range []string{"git", "rsync", "ssh"} {
 		if p, err := osexec.LookPath(tool); err != nil {
 			c.fail("%s available locally: %v", tool, err)
@@ -264,323 +832,365 @@ func doctorChecks(ctx context.Context, a *app, c *checklist, rec *runRecorder) (
 			c.ok("%s available locally (%s)", tool, p)
 		}
 	}
+	c.ok("root configuration %s (schema %d, worker %s)",
+		path.Join(rc.ws.Root, config.RootFileName), rc.root.Schema, rc.root.Remote.Host)
+	reportInactiveUserConfig(c, rc.ws.Root)
 
-	var req provision.Requirements
-	if a.cfg.Provision.Enabled {
-		var err error
-		req, err = provision.RequirementsFrom(a.cfg.Provision, a.cfg.RemoteStateRoot, a.cfg.RemoteCacheRoot)
-		if err != nil {
-			c.fail("provisioning requirements: %v", err)
-			c.skip("remaining remote checks (invalid provisioning declaration)")
-			return doctorResult(c)
-		}
-	}
-
-	rec.enterPhase("preflight")
 	preflightStart := time.Now()
-	preflightErr := a.client.Preflight(ctx)
+	preflightErr := rc.client.Preflight(ctx)
 	rec.observePreflight(time.Since(preflightStart))
 	if preflightErr != nil {
-		c.fail("ssh host %s reachable: %v", a.cfg.Host, preflightErr)
-		c.skip("remaining remote checks (no usable ssh connection to %s)", a.cfg.Host)
-		return doctorResult(c)
+		c.fail("worker %s reachable: %v", rc.root.Remote.Host, preflightErr)
+		c.skip("remaining worker checks (no usable ssh connection to %s)", rc.root.Remote.Host)
+		return
 	}
-	c.ok("ssh host %s reachable", a.cfg.Host)
-	// Preflight runs with BatchMode=yes, so reaching this point proves the host
-	// authenticates without a prompt (spec §15).
+	c.ok("worker %s reachable", rc.root.Remote.Host)
+	// Preflight runs with BatchMode=yes, so reaching this point proves the
+	// worker authenticates without a prompt.
 	c.ok("noninteractive ssh (BatchMode) works")
 
-	doctorRemote(ctx, a, c, req)
-	return doctorResult(c)
-}
-
-func doctorResult(c *checklist) (int, error) {
-	if c.failed {
-		c.write("\nnot ready\n")
-		return remote.ExitClientFailure, nil
+	view, err := rc.openWorker(ctx)
+	if err != nil {
+		c.fail("worker baseline compatible: %v", err)
+		c.skip("remaining worker checks (the baseline contract is not satisfied)")
+		return
 	}
-	c.write("\nready\n")
-	return 0, nil
+	c.ok("worker baseline compatible (baseline %s, store %s, mise %s, platform %s)",
+		view.compat.BaselineSchema, view.compat.StoreSchema, view.compat.MiseVersion, view.compat.Platform)
+	c.ok("worker roots reported (workspaces %s, tools %s, receipts %s, caches %s, residue %s)",
+		view.compat.Layout.Workspaces, view.compat.Layout.Tools, view.compat.Layout.Receipts,
+		view.compat.Layout.Cache, view.compat.Layout.Temp)
+
+	doctorStorage(ctx, rc, c, view)
+	doctorTools(ctx, rc, c, view)
+	doctorPackages(ctx, rc, c)
+	doctorProject(ctx, rc, c, view)
+
+	// FR-015: the mirror carries no Git metadata, and a report that stayed
+	// silent about it would leave a failing `git log` looking like a defect.
+	c.ok("remote git metadata is absent: only the synchronized working tree is present on %s, "+
+		"so commands that read history, branches or the index fail there", rc.root.Remote.Host)
 }
 
-// doctorRemote runs checks 6-16 of spec §16. Each check reports its own outcome;
-// a transport error inside one is reported and the checklist continues, because
-// a partial report is more useful than an early exit.
-func doctorRemote(ctx context.Context, a *app, c *checklist, req provision.Requirements) {
-	for _, tool := range []string{"rsync", "bash"} {
-		code, out, err := a.remoteStatus(ctx, []string{"command", "-v", tool})
-		switch {
-		case err != nil:
-			c.fail("%s available on %s: %v", tool, a.cfg.Host, err)
-		case code != 0:
-			c.fail("%s available on %s: not found", tool, a.cfg.Host)
-		default:
-			c.ok("%s available on %s (%s)", tool, a.cfg.Host, out)
+// reportInactiveUserConfig names a surviving v0.1 user-level configuration.
+//
+// It is reported as present so a migrating user can find and remove it, and as
+// inactive because schema 1 reads only the root document. None of its values is
+// parsed, let alone shown: reading it here would be the very authority DR-001
+// removes (FR-003).
+func reportInactiveUserConfig(c *checklist, repoRoot string) {
+	userConfig, err := userConfigPath()
+	if err != nil {
+		return
+	}
+	info, err := os.Lstat(userConfig)
+	if err != nil || info.IsDir() {
+		return
+	}
+	c.ok("user configuration %s is present but inactive: effective configuration comes only from %s "+
+		"and compiled defaults, so no value is read from it",
+		userConfig, path.Join(repoRoot, config.RootFileName))
+}
+
+func doctorStorage(ctx context.Context, rc *runContext, c *checklist, view workerView) {
+	report, err := rc.storage(ctx, view.compat.Layout)
+	if err != nil {
+		c.fail("storage on the worker tool volume: %v", err)
+		return
+	}
+	c.ok("storage on the worker tool volume: %s total, %s free (shared mutation requires %s free)",
+		formatKiB(report.totalKiB), formatKiB(report.freeKiB), formatKiB(worker.MinFreeKiB))
+	if report.freeKiB < worker.MinFreeKiB {
+		c.fail("free space is below the %s shared-mutation floor; `rexec setup` will abort before acquisition",
+			formatKiB(worker.MinFreeKiB))
+	}
+
+	var parts []string
+	for _, category := range storageCategories(view.compat.Layout) {
+		parts = append(parts, fmt.Sprintf("%s %s", category.name, formatKiB(report.sizes[category.name])))
+	}
+	c.ok("worker storage by owner: %s", strings.Join(parts, ", "))
+
+	orphans := report.orphans()
+	switch {
+	case len(report.residue) == 0:
+		c.ok("inactive install residue: none")
+	case len(orphans) == 0:
+		c.ok("inactive install residue: %d with a live owner, 0 orphan (nothing is reclaimable yet)", report.liveOwned())
+	default:
+		c.ok("inactive install residue: %d orphan reclaimable by `rexec setup`, %d with a live owner",
+			len(orphans), report.liveOwned())
+	}
+}
+
+// doctorTools reports the declared environment from published receipts only.
+// The lookup is the read-only warm path, so it takes no lock and installs
+// nothing (FR-008, NFR-003).
+func doctorTools(ctx context.Context, rc *runContext, c *checklist, view workerView) {
+	if len(rc.root.Tools) == 0 {
+		c.ok("declared tools: none")
+		return
+	}
+	req, err := rc.toolRequest(view)
+	if err != nil {
+		c.fail("declared tools: %v", err)
+		return
+	}
+	found, _, err := rc.converger(view).Warm(ctx, req)
+	if err != nil {
+		c.fail("declared tools: %v", err)
+		return
+	}
+	var missing []string
+	for _, id := range req.Identities {
+		if _, ok := found[id.Digest()]; !ok {
+			missing = append(missing, id.Canonical())
 		}
 	}
-
-	paths, err := a.paths(ctx)
-	if err != nil {
-		c.fail("resolve remote layout: %v", err)
-		c.skip("remaining remote checks")
+	if len(missing) == 0 {
+		c.ok("declared tools converged (%d)", len(req.Identities))
 		return
 	}
-
-	err = a.client.EnsureDirs(ctx, paths.Worktree, paths.CacheDir)
-	c.report("remote state and cache directories exist", err, "")
-
-	for _, check := range []struct{ label, dir string }{
-		{"state", paths.WorkspaceState},
-		{"cache", paths.CacheDir},
-	} {
-		code, _, err := a.remoteStatus(ctx, []string{"test", "-w", check.dir})
-		switch {
-		case err != nil:
-			c.fail("remote %s root writable: %v", check.label, err)
-		case code != 0:
-			c.fail("remote %s root writable: %s is not writable", check.label, check.dir)
-		default:
-			c.ok("remote %s root writable (%s)", check.label, check.dir)
-		}
-	}
-
-	if avail, err := remoteFreeSpace(ctx, a, paths.StateRoot); err != nil {
-		c.fail("remote disk space for %s: %v", paths.StateRoot, err)
-	} else {
-		c.ok("remote disk space for %s: %s", paths.StateRoot, avail)
-	}
-
-	// /etc/os-release is read and parsed rather than sourced with `.`, matching
-	// internal/provision.DetectOS. The file is data, and sourcing it would make
-	// this the one place rexec evaluates remote file content as shell — a rule the
-	// provisioner states explicitly and doctor should not quietly contradict.
-	if out, err := a.remoteOutput(ctx, []string{"cat", "--", "/etc/os-release"}); err != nil {
-		c.fail("remote OS: %v", err)
-	} else if info, parseErr := provision.ParseOSRelease(out); parseErr != nil {
-		c.fail("remote OS: %v", parseErr)
-	} else {
-		c.ok("remote OS: %s", info)
-	}
-	if out, err := a.remoteOutput(ctx, []string{"uname", "-m"}); err != nil {
-		c.fail("remote arch: %v", err)
-	} else {
-		c.ok("remote arch: %s", strings.TrimSpace(out))
-	}
-	if cpus, err := a.client.DetectCPUs(ctx); err != nil {
-		c.fail("remote logical CPUs: %v", err)
-	} else {
-		c.ok("remote logical CPUs: %d", cpus)
-	}
-
-	doctorProvisioning(ctx, a, c, req)
+	c.fail("declared tools not converged: %s (run `rexec setup`)", strings.Join(missing, ", "))
 }
 
-// doctorProvisioning covers checks 13-16: the declared baseline, the declared
-// shared tools, this repository's contribution to them, and whether `rexec
-// setup` would change the host. It uses the same Plan the setup command does,
-// so the report cannot drift from what setup would actually do.
-func doctorProvisioning(ctx context.Context, a *app, c *checklist, req provision.Requirements) {
-	if !a.cfg.Provision.Enabled {
-		c.ok("provisioning disabled ([provision] enabled = false)")
+// doctorPackages reports Debian package drift with an unprivileged query. It
+// never installs: only explicit setup may (SPEC-8T82 FR-003).
+func doctorPackages(ctx context.Context, rc *runContext, c *checklist) {
+	if len(rc.root.Debian.Packages) == 0 {
+		c.ok("declared debian packages: none")
 		return
 	}
-
-	provider, info, err := selectProvider(ctx, a, false)
+	provider, family, err := rc.selectProvider(ctx, false)
 	if err != nil {
-		c.fail("provisioning provider: %v", err)
+		c.fail("worker package family: %v", err)
 		return
+	}
+	if family != provision.FamilyDebian {
+		c.fail("declared [provision.debian] packages need a Debian worker, but %s was detected", family)
+		return
+	}
+	req, err := provision.DebianRequirements(rc.root.Debian.Packages)
+	if err != nil {
+		c.fail("declared debian packages: %v", err)
+		return
+	}
+	plan, err := provider.Plan(ctx, req, provision.PlanOptions{})
+	if err != nil {
+		c.fail("declared debian packages: %v", err)
+		return
+	}
+	if len(plan.MissingPackages) == 0 {
+		c.ok("declared debian packages installed (%d)", len(plan.SatisfiedPackages))
+		return
+	}
+	c.fail("declared debian packages missing: %s (run `rexec setup`)", strings.Join(plan.MissingPackages, ", "))
+}
+
+// doctorProject reports project readiness separately from tool readiness,
+// because a converged toolchain says nothing about whether a project's own
+// dependencies exist (FR-014). Remedies are printed, never run.
+func doctorProject(ctx context.Context, rc *runContext, c *checklist, view workerView) {
+	if len(rc.root.Project) == 0 {
+		return
+	}
+	present, err := rc.readiness(ctx, view)
+	if err != nil {
+		c.fail("project requirements: %v", err)
+		return
+	}
+	for _, req := range rc.root.Project {
+		if present[req.Path] {
+			c.ok("project requirement present: %s", req.Path)
+			continue
+		}
+		if req.Remedy == "" {
+			c.fail("project requirement missing: %s", req.Path)
+			continue
+		}
+		c.fail("project requirement missing: %s — remedy: %s", req.Path, req.Remedy)
+	}
+}
+
+// selectProvider detects the worker distribution and returns the typed provider
+// that owns it.
+//
+// Detection precedes selection because choosing a package manager before
+// knowing the distribution would mean aiming privileged commands at a host
+// whose semantics rexec has not confirmed. It is read-only, and interactive is
+// threaded down to the ssh base rather than decided here: only the caller knows
+// whether the commands it is about to run may prompt.
+func (rc *runContext) selectProvider(ctx context.Context, interactive bool) (provision.Provider, provision.Family, error) {
+	runner := provision.NewSSHRunner(rc.provisionBase(interactive))
+	info, err := provision.DetectOS(ctx, runner)
+	if err != nil {
+		return nil, "", err
 	}
 	family, err := provision.FamilyFor(info)
 	if err != nil {
-		c.fail("provisioning provider: %v", err)
-		return
-	}
-
-	// The count is the family-appropriate list, not the cross-family union:
-	// Requirements.Packages exists for reporting across families, and quoting it
-	// here would tell a Debian host it needs the Fedora package names too.
-	packages, skipped := req.PackagesFor(family)
-	c.ok("declared requirements: %d package(s), %d tool(s) for %s", len(packages), len(req.Tools), family)
-	if len(skipped) > 0 {
-		c.ok("not applicable on this host family: %s", strings.Join(skipped, ", "))
-	}
-
-	plan, err := provider.Plan(ctx, req, provision.PlanOptions{})
-	if err != nil {
-		c.fail("provisioning plan: %v", err)
-		return
-	}
-
-	if len(plan.MissingPackages) == 0 {
-		c.ok("baseline system packages installed (%d)", len(plan.SatisfiedPackages))
-	} else {
-		c.fail("baseline system packages missing: %s", strings.Join(plan.MissingPackages, ", "))
-	}
-	if len(plan.MissingTools) == 0 {
-		c.ok("shared toolchain commands present (%d)", len(plan.SatisfiedTools))
-	} else {
-		c.fail("shared toolchain commands missing: %s", strings.Join(plan.MissingTools, ", "))
-	}
-	if plan.ChangesHost() {
-		c.fail("`rexec setup` would change %s", a.cfg.Host)
-	} else {
-		c.ok("`rexec setup` would make no changes")
-	}
-}
-
-// selectProvider detects the remote distribution and returns the provider that
-// owns it, together with the detected OS for reporting.
-//
-// Detection is a separate step from provisioning because rexec supports more
-// than one host family: choosing a package manager before knowing the OS would
-// mean aiming privileged commands at a host whose semantics rexec has not
-// confirmed. An unsupported distribution is refused by name rather than guessed
-// at (internal/provision.ProviderFor).
-// interactive is threaded down to the ssh base rather than decided here: only
-// the caller knows whether the commands it is about to run may prompt for a
-// sudo password, and doctor's read-only probes never do.
-func selectProvider(ctx context.Context, a *app, interactive bool) (provision.Provider, provision.OSInfo, error) {
-	runner := provision.NewSSHRunner(a.sshBase(interactive))
-	info, err := provision.DetectOS(ctx, runner)
-	if err != nil {
-		return nil, provision.OSInfo{}, err
+		return nil, "", fmt.Errorf("%w (detected on %s)", err, rc.root.Remote.Host)
 	}
 	provider, err := provision.ProviderFor(info, runner)
 	if err != nil {
-		return nil, info, fmt.Errorf("%w (detected ID=%q on %s)", err, info.ID, a.cfg.Host)
+		return nil, family, err
 	}
-	return provider, info, nil
+	return provider, family, nil
 }
 
-// remoteFreeSpace reports the space available on the filesystem holding dir.
-//
-// `df -Pk` is used because the POSIX output format is stable and its unit is
-// fixed at 1 KiB blocks; the human-readable -h output varies between coreutils
-// versions and locales. The value is reported in binary GiB.
-func remoteFreeSpace(ctx context.Context, a *app, dir string) (string, error) {
-	out, err := a.remoteOutput(ctx, []string{"df", "-Pk", "--", dir})
-	if err != nil {
-		return "", err
-	}
-	lines := strings.Split(strings.TrimSpace(out), "\n")
-	if len(lines) < 2 {
-		return "", fmt.Errorf("unexpected df output: %q", out)
-	}
-	fields := strings.Fields(lines[len(lines)-1])
-	if len(fields) < 4 {
-		return "", fmt.Errorf("unexpected df output: %q", lines[len(lines)-1])
-	}
-	kib, err := strconv.ParseFloat(fields[3], 64)
-	if err != nil {
-		return "", fmt.Errorf("unexpected df available field %q: %w", fields[3], err)
-	}
-	return fmt.Sprintf("%.1f GiB available", kib/(1024*1024)), nil
-}
+// ---- setup ----
 
-// cmdSetup converges the remote host to the declared baseline (spec §17.1).
+// cmdSetupTarget implements `setup`, `setup --check` and `setup --upgrade`.
 //
-// It is the only command allowed to install anything, and it never runs when
-// provisioning is disabled. --check is strictly non-mutating (AC-26) and
-// reports drift through exitSetupDrift rather than a failure code.
-func cmdSetup(ctx context.Context, inv invocation) (int, error) {
-	return runRecorded(ctx, inv, runlog.ModeSetup, func(ctx context.Context, a *app, rec *runRecorder) (int, error) {
-		return setupHost(ctx, a, inv, rec)
+// It is the only command permitted to change the worker's Debian packages or
+// its shared tool store. --check is strictly non-mutating and reports drift
+// through statusCheckDrift rather than a failure status (FR-011, AW-002).
+func cmdSetupTarget(ctx context.Context, inv targetInvocation) (int, error) {
+	return runManaged(ctx, inv, runlog.ModeSetup, func(ctx context.Context, rc *runContext, rec *runRecorder) (int, error) {
+		req, err := provision.DebianRequirements(rc.root.Debian.Packages)
+		if err != nil {
+			return rc.fail(rec, reasonClientConfig, err)
+		}
+
+		rec.enterPhase(phaseCompatibility)
+		view, err := rc.openWorker(ctx)
+		if err != nil {
+			return rc.failWorker(ctx, rec, phaseCompatibility, err)
+		}
+
+		// --check never mutates, so it can never prompt; anything else may reach
+		// a sudo password prompt, which is answerable only when a human is
+		// attached to this process's stdin (FR-010).
+		interactive := !inv.opts.setupCheck && stdinIsTerminal()
+
+		state, err := rc.surveySetup(ctx, inv, view, req, interactive)
+		if err != nil {
+			return rc.failWorker(ctx, rec, phaseCompatibility, err)
+		}
+		state.print(os.Stdout, rc.root.Remote.Host)
+
+		if inv.opts.setupCheck {
+			if state.changesWorker() {
+				fmt.Println("drift: `rexec setup` would change this worker")
+				return rc.fail(rec, reasonCheckDrift, nil)
+			}
+			fmt.Println("converged")
+			return 0, nil
+		}
+		return rc.setupApply(ctx, inv, view, state, rec)
 	})
 }
 
-func setupHost(ctx context.Context, a *app, inv invocation, rec *runRecorder) (int, error) {
-	if !a.cfg.Provision.Enabled {
-		return remote.ExitClientFailure, errors.New("provisioning is disabled ([provision] enabled = false); no host changes were attempted")
-	}
+// setupState is everything one setup decision needs, gathered read-only.
+type setupState struct {
+	requirements provision.Requirements
+	provider     provision.Provider
+	family       provision.Family
+	plan         provision.Plan
 
-	req, err := provision.RequirementsFrom(a.cfg.Provision, a.cfg.RemoteStateRoot, a.cfg.RemoteCacheRoot)
-	if err != nil {
-		return remote.ExitClientFailure, err
-	}
-	if err := managementPreflight(ctx, a, rec); err != nil {
-		return classify(err), err
-	}
+	// packagesApply reports whether the declared packages apply to the detected
+	// worker family at all.
+	packagesApply bool
 
-	// --check never mutates, so it can never prompt; anything else may reach a
-	// sudo password prompt, which is answerable only when a human is attached to
-	// this process's stdin (spec §6.3.2, §27.6). The tty that -t allocates makes
-	// the remote probes report CRLF line endings, which every parser in
-	// internal/provision already tolerates by trimming each line.
-	interactive := !inv.opts.setupCheck && stdinIsTerminal()
-
-	provider, _, err := selectProvider(ctx, a, interactive)
-	if err != nil {
-		return classify(err), err
-	}
-
-	plan, err := provider.Plan(ctx, req, provision.PlanOptions{Upgrade: inv.opts.setupUpgrade})
-	if err != nil {
-		return classify(err), err
-	}
-	printPlan(os.Stdout, a.cfg.Host, plan)
-
-	if inv.opts.setupCheck {
-		if plan.ChangesHost() {
-			fmt.Println("drift: `rexec setup` would change this host")
-			return exitSetupDrift, nil
-		}
-		fmt.Println("converged")
-		return 0, nil
-	}
-
-	applyErr := provider.Apply(ctx, plan, provision.ApplyOptions{
-		Interactive: interactive,
-		Stdout:      os.Stdout,
-		Stderr:      os.Stderr,
-	})
-	var unsatisfied *provision.UnsatisfiedToolsError
-	switch {
-	case errors.As(applyErr, &unsatisfied):
-		// Packages converged; what remains has no typed install recipe, which is
-		// a configuration gap rather than a failed operation.
-		fmt.Fprintf(os.Stderr,
-			"rexec: package convergence succeeded, but these declared tools are still absent on %s: %s\n",
-			a.cfg.Host, strings.Join(unsatisfied.Tools, ", "))
-		fmt.Fprintln(os.Stderr,
-			"rexec: install them manually, or declare a package that provides them under [provision.<family>].")
-		return exitSetupUnsatisfied, nil
-	case applyErr != nil:
-		return classify(applyErr), applyErr
-	}
-
-	results, err := provider.Verify(ctx, req)
-	if err != nil {
-		return classify(err), err
-	}
-	unresolved := 0
-	for _, r := range results {
-		if r.Satisfied {
-			fmt.Printf("[ok] %s %s: %s\n", r.Kind, r.Name, r.Detail)
-			continue
-		}
-		unresolved++
-		fmt.Printf("[fail] %s %s: %s\n", r.Kind, r.Name, r.Detail)
-	}
-	if unresolved > 0 {
-		return exitSetupUnsatisfied, fmt.Errorf("%d declared requirement(s) remain unsatisfied on %s", unresolved, a.cfg.Host)
-	}
-	fmt.Printf("%s is converged\n", a.cfg.Host)
-	return 0, nil
+	missingTools []string
+	storage      storageReport
+	interactive  bool
 }
 
-// printPlan renders what setup would do, before it does it.
-func printPlan(w io.Writer, host string, plan provision.Plan) {
-	_, _ = fmt.Fprintf(w, "host %s: %s (%s family)\n", host, plan.OS, plan.Family)
-	// Declared packages belonging to another family are reported rather than
-	// dropped: a user who declared them deserves to see that this host does not
-	// need them, not to wonder why they never appear.
-	printPlanList(w, "not applicable on this host family", plan.SkippedPackages)
-	printPlanList(w, "install packages", plan.MissingPackages)
-	printPlanList(w, "upgrade packages", plan.UpgradePackages)
-	printPlanList(w, "already installed", plan.SatisfiedPackages)
-	printPlanList(w, "missing tools", plan.MissingTools)
-	printPlanList(w, "present tools", plan.SatisfiedTools)
-	printPlanList(w, "directories", plan.Directories)
+// surveySetup gathers the complete picture without changing anything, so that
+// `--check` and a real setup are decided from identical evidence and cannot
+// drift apart.
+func (rc *runContext) surveySetup(
+	ctx context.Context,
+	inv targetInvocation,
+	view workerView,
+	req provision.Requirements,
+	interactive bool,
+) (setupState, error) {
+	state := setupState{requirements: req, interactive: interactive}
+
+	if len(req.DebianPackages) > 0 {
+		provider, family, err := rc.selectProvider(ctx, interactive)
+		if err != nil {
+			return setupState{}, err
+		}
+		state.provider, state.family = provider, family
+		state.packagesApply = family == provision.FamilyDebian
+		if state.packagesApply {
+			plan, err := provider.Plan(ctx, req, provision.PlanOptions{Upgrade: inv.opts.setupUpgrade})
+			if err != nil {
+				return setupState{}, err
+			}
+			state.plan = plan
+		}
+	}
+
+	if len(rc.root.Tools) > 0 {
+		request, err := rc.toolRequest(view)
+		if err != nil {
+			return setupState{}, err
+		}
+		// The warm lookup is read-only and takes no lock, which is what lets
+		// --check answer "what would change" without mutating anything.
+		found, _, err := rc.converger(view).Warm(ctx, request)
+		if err != nil {
+			return setupState{}, err
+		}
+		for _, id := range request.Identities {
+			if _, ok := found[id.Digest()]; !ok {
+				state.missingTools = append(state.missingTools, id.Canonical())
+			}
+		}
+	}
+
+	report, err := rc.storage(ctx, view.compat.Layout)
+	if err != nil {
+		return setupState{}, err
+	}
+	state.storage = report
+	return state, nil
+}
+
+// changesWorker reports whether setup would change anything, which is exactly
+// what `--check` returns as drift.
+func (s setupState) changesWorker() bool {
+	return len(s.plan.MissingPackages) > 0 ||
+		len(s.plan.UpgradePackages) > 0 ||
+		len(s.missingTools) > 0 ||
+		len(s.storage.orphans()) > 0
+}
+
+// print renders what setup would do, before it does it.
+func (s setupState) print(w io.Writer, host string) {
+	_, _ = fmt.Fprintf(w, "worker %s: %s\n", host, s.workerDescription())
+	printPlanList(w, "install packages", s.plan.MissingPackages)
+	printPlanList(w, "upgrade packages", s.plan.UpgradePackages)
+	printPlanList(w, "already installed", s.plan.SatisfiedPackages)
+	printPlanList(w, "tools to install", s.missingTools)
+	if orphans := s.storage.orphans(); len(orphans) > 0 {
+		names := make([]string, 0, len(orphans))
+		for _, entry := range orphans {
+			names = append(names, fmt.Sprintf("%s (%s)", entry.name, formatKiB(entry.kiB)))
+		}
+		printPlanList(w, "reclaimable install residue", names)
+	}
+	if live := s.storage.liveOwned(); live > 0 {
+		_, _ = fmt.Fprintf(w, "  install residue with a live owner, preserved: %d\n", live)
+	}
+	_, _ = fmt.Fprintf(w, "  free space on the tool volume: %s (shared mutation requires %s)\n",
+		formatKiB(s.storage.freeKiB), formatKiB(worker.MinFreeKiB))
+	if len(s.requirements.DebianPackages) > 0 && !s.packagesApply {
+		_, _ = fmt.Fprintf(w, "  declared [provision.debian] packages are not applicable to a %s worker\n", s.family)
+	}
+}
+
+func (s setupState) workerDescription() string {
+	if s.plan.OS.ID != "" {
+		return fmt.Sprintf("%s (%s family)", s.plan.OS, s.plan.Family)
+	}
+	if s.family != "" {
+		return string(s.family) + " family"
+	}
+	return "no declared system packages"
 }
 
 func printPlanList(w io.Writer, label string, items []string) {
@@ -588,4 +1198,111 @@ func printPlanList(w io.Writer, label string, items []string) {
 		return
 	}
 	_, _ = fmt.Fprintf(w, "  %s: %s\n", label, strings.Join(items, ", "))
+}
+
+// setupApply performs the mutation, in the one order the requirements permit.
+//
+// The capacity precondition comes first: a worker below the 5 GiB floor must
+// abort before acquisition begins rather than fail partway through an install
+// and leave more residue behind (FR-013, ERR-006). Residue reclamation comes
+// last, and only over the orphans observed before this invocation started its
+// own installs, so a directory this setup is still using can never be a
+// candidate (FR-015).
+func (rc *runContext) setupApply(
+	ctx context.Context,
+	inv targetInvocation,
+	view workerView,
+	state setupState,
+	rec *runRecorder,
+) (int, error) {
+	if view.compat.FreeBytes < worker.MinFreeKiB*1024 {
+		return rc.fail(rec, reasonSetupUnsatisfied, fmt.Errorf(
+			"the worker has %s free on its tool volume but shared mutation requires %s; nothing was changed",
+			formatKiB(view.compat.FreeBytes/1024), formatKiB(worker.MinFreeKiB)))
+	}
+
+	if state.packagesApply && (len(state.plan.MissingPackages) > 0 || len(state.plan.UpgradePackages) > 0) {
+		// The lock file's directory is worker-owned but may not exist yet on a
+		// freshly built baseline; flock cannot create a path, only a file.
+		if err := rc.client.EnsureDirs(ctx, path.Dir(view.compat.Layout.LockPath)); err != nil {
+			return rc.fail(rec, reasonWorkerUnavailable, err)
+		}
+		if err := rc.applyPackages(ctx, view, state); err != nil {
+			return rc.fail(rec, setupFailureReason(err), err)
+		}
+	}
+
+	rec.enterPhase(phaseConvergence)
+	result, err := rc.prewarmTools(ctx, view, rec)
+	if err != nil {
+		return rc.fail(rec, setupFailureReason(err), err)
+	}
+	for _, entry := range result.Entries {
+		fmt.Printf("[ok] tool %s: %s\n", entry.Canonical, entry.Status)
+	}
+
+	reclaimed, err := rc.reclaimResidue(ctx, view.compat.Layout, state.storage.orphans())
+	if err != nil {
+		return rc.fail(rec, reasonWorkerUnavailable, err)
+	}
+	for _, name := range reclaimed {
+		fmt.Printf("reclaimed inactive install residue: %s\n", name)
+	}
+
+	if state.packagesApply {
+		results, verifyErr := state.provider.Verify(ctx, state.requirements)
+		if verifyErr != nil {
+			return rc.fail(rec, setupFailureReason(verifyErr), verifyErr)
+		}
+		unresolved := 0
+		for _, r := range results {
+			if r.Satisfied {
+				fmt.Printf("[ok] %s %s: %s\n", r.Kind, r.Name, r.Detail)
+				continue
+			}
+			unresolved++
+			fmt.Printf("[fail] %s %s: %s\n", r.Kind, r.Name, r.Detail)
+		}
+		if unresolved > 0 {
+			return rc.fail(rec, reasonSetupUnsatisfied,
+				fmt.Errorf("%d declared requirement(s) remain unsatisfied on %s", unresolved, rc.root.Remote.Host))
+		}
+	}
+
+	fmt.Printf("%s is converged\n", rc.root.Remote.Host)
+	return 0, nil
+}
+
+// applyPackages runs the typed apt convergence under the worker mutation lock.
+func (rc *runContext) applyPackages(ctx context.Context, view workerView, state setupState) error {
+	locked := lockedRunner{
+		inner:    provision.NewSSHRunner(rc.provisionBase(state.interactive)),
+		lockPath: view.compat.Layout.LockPath,
+	}
+	// The provider is rebuilt on the locking runner: the surveyed provider was
+	// deliberately built on the read-only one, so no probe could ever have
+	// taken the mutation lock.
+	provider := provision.NewDebian(locked)
+	return provider.Apply(ctx, state.plan, provision.ApplyOptions{
+		Interactive: state.interactive,
+		Stdout:      os.Stdout,
+		Stderr:      os.Stderr,
+	})
+}
+
+// setupFailureReason separates a worker that cannot be reached from a worker
+// that refused the change. Both stop setup, but only the second is a
+// declaration or package problem the caller can act on (ERR-005).
+func setupFailureReason(err error) outcomeReason {
+	switch {
+	case remote.KindOf(err) == remote.RemoteUnavailable:
+		return reasonWorkerUnavailable
+	case worker.ReasonOf(err) != "":
+		// A classified protocol failure keeps the lifecycle's own mapping, so
+		// compatibility and transport faults are named the same way in every
+		// command.
+		return workerFailureReason(err)
+	default:
+		return reasonSetupUnsatisfied
+	}
 }

@@ -339,6 +339,24 @@ func RequirementsFrom(cfg config.ProvisionConfig, dirs ...string) (Requirements,
 	return req, nil
 }
 
+// DebianRequirements builds the requirements a schema-1 root configuration
+// declares.
+//
+// Schema 1 has exactly one package table, `[provision.debian]`, because the
+// worker specification defines one Debian worker baseline; there is no tool
+// probe table and no rexec-owned directory creation any more, since the worker
+// reports its own roots and the operator owns their creation (SPEC-8T82 IR-004,
+// FR-011). Names are validated here so an unusable declaration is refused
+// before any command that could carry it exists.
+func DebianRequirements(packages []string) (Requirements, error) {
+	req := Requirements{DebianPackages: slices.Clone(packages)}
+	if err := ValidateNames(req.DebianPackages); err != nil {
+		return Requirements{}, err
+	}
+	req.Packages = unionPackages(req.DebianPackages)
+	return req, nil
+}
+
 // PackagesFor selects the package list that applies to family, and reports the
 // declared packages belonging to the other families.
 //

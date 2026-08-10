@@ -369,6 +369,7 @@ func (h host) mutate(ctx context.Context, argv []string, opts ApplyOptions) erro
 	code, err := h.runner.Run(ctx, Command{
 		Argv:        argv,
 		Interactive: opts.Interactive,
+		Privileged:  true,
 		Stdout:      opts.Stdout,
 		Stderr:      opts.Stderr,
 	})

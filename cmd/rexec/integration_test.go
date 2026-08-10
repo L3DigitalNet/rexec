@@ -7,8 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/L3DigitalNet/remote-execution/internal/workspace"
 )
 
 // rexecBinary is the path to the binary built once for the whole package.
@@ -195,26 +193,20 @@ func TestBuiltBinaryNeverExecutesLocally(t *testing.T) {
 	}
 }
 
-func TestPathPrintsWorkspacePath(t *testing.T) {
+// The worker owns its layout, so the released binary must not be able to print a
+// workspace path it has not been told: with no reachable worker there is no
+// answer, and inventing one from local configuration is exactly the authority
+// schema 1 removed (IR-004).
+func TestPathRequiresAWorkerForItsAnswer(t *testing.T) {
 	s := newSandbox(t)
+	s.unreachableRootConfig(t)
 
 	got := s.run(t, "path")
-	if got.code != 0 {
-		t.Fatalf("exit status = %d, want 0 (stderr: %s)", got.code, got.stderr)
+	if got.code != statusWorkerUnavailable {
+		t.Fatalf("exit status = %d, want %d (stderr: %s)", got.code, statusWorkerUnavailable, got.stderr)
 	}
-
-	host, err := os.Hostname()
-	if err != nil {
-		t.Fatalf("hostname: %v", err)
-	}
-	id := workspace.ID(workspace.SanitizeHostname(host), s.repo)
-
-	line := strings.TrimSpace(got.stdout)
-	if !strings.Contains(line, id) {
-		t.Errorf("path = %q, want it to contain workspace id %q", line, id)
-	}
-	if !strings.HasSuffix(line, "/worktree") {
-		t.Errorf("path = %q, want it to end in /worktree", line)
+	if strings.TrimSpace(got.stdout) != "" {
+		t.Errorf("stdout = %q, want no path when the worker never answered", got.stdout)
 	}
 }
 

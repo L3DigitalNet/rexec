@@ -378,15 +378,10 @@ the other family are reported as not applicable rather than installed or silentl
 dropped. Declare both lists when a repository must build on either family.
 
 ----------------------------------------------------------------------------------------
-USER CONFIG: ~/.config/rexec/config.toml
+ROOT CONFIG: <repository-root>/.rexec.toml
 ----------------------------------------------------------------------------------------
 
-` + userConfigTemplate + `
-----------------------------------------------------------------------------------------
-REPOSITORY CONFIG: <repository-root>/.rexec.toml
-----------------------------------------------------------------------------------------
-
-` + repoConfigTemplate + `
+` + rootConfigTemplate + `
 Related topics: rexec help caches for the placeholder values, rexec help ignore for
 .rexecignore, rexec help parallel for [execution].
 `

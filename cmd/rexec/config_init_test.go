@@ -10,108 +10,112 @@ import (
 	"github.com/L3DigitalNet/remote-execution/internal/config"
 )
 
-// TestConfigTemplatesParse is the template/parser drift guard. The templates are
-// documentation and generated file in one, so a key spelled the way the docs
+// TestRootTemplateParses is the template/parser drift guard. The template is
+// documentation and generated file in one, so a key spelled the way the prose
 // would like it rather than the way internal/config decodes it would hand the
 // user a file rexec itself rejects.
-func TestConfigTemplatesParse(t *testing.T) {
+func TestRootTemplateParses(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
-	userPath := filepath.Join(dir, "config.toml")
-	repoRoot := filepath.Join(dir, "repo")
-	if err := os.MkdirAll(repoRoot, 0o750); err != nil {
-		t.Fatalf("create repo dir: %v", err)
-	}
-	write := func(path, content string) {
-		t.Helper()
-		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-			t.Fatalf("write %s: %v", path, err)
-		}
-	}
-	write(userPath, userConfigTemplate)
-	write(filepath.Join(repoRoot, ".rexec.toml"), repoConfigTemplate)
-
-	cfg, err := config.Load(userPath, repoRoot)
+	root := writeTemplate(t, rootConfigTemplate)
+	cfg, err := config.LoadRoot(root)
 	if err != nil {
-		t.Fatalf("config.Load on the written templates failed: %v", err)
+		t.Fatalf("LoadRoot on the written template failed: %v", err)
 	}
 
-	// The one active key must survive the round trip, and every commented key
-	// must leave the built-in default in place.
-	if cfg.Host != "rexec" {
-		t.Errorf("Host = %q, want the template's active host", cfg.Host)
+	// The two active declarations must survive the round trip, and every
+	// commented key must leave its compiled default in place.
+	if cfg.Schema != config.SchemaVersion || cfg.Remote.Host != "rexec" {
+		t.Errorf("schema/host = %d/%q, want the template's active declarations", cfg.Schema, cfg.Remote.Host)
 	}
-	defaults := config.Defaults()
-	if cfg.MaxSyncPasses != defaults.MaxSyncPasses || cfg.Execution.Jobs != defaults.Execution.Jobs {
+	defaults := config.RootDefaults()
+	if cfg.Sync.MaxPasses != defaults.Sync.MaxPasses || cfg.Execution.Jobs != defaults.Execution.Jobs {
 		t.Errorf("a commented template key changed a default: %+v", cfg)
 	}
-	if !cfg.Execution.AutoParallel || !cfg.LockWait || !cfg.FallbackToLocal {
+	if !cfg.Execution.AutoParallel || !cfg.Sync.LockWait || !cfg.Logging.Enabled || !cfg.SSH.BatchMode {
 		t.Errorf("a commented template key disabled a default: %+v", cfg)
 	}
 }
 
-func TestConfigTemplatesCoverEveryConfigurationSection(t *testing.T) {
+// The template documents every section schema 1 accepts, because it is what a
+// user reads before writing a configuration by hand.
+func TestRootTemplateCoversEverySection(t *testing.T) {
 	t.Parallel()
 
-	required := []string{
+	for _, section := range []string{
+		"schema = 1",
+		"[remote]",
+		"[ssh]",
+		"[tools]",
 		"[env]",
 		"[sync]",
-		"[ssh]",
 		"[execution]",
 		"[logging]",
-		"[provision]",
-		"[provision.fedora]",
 		"[provision.debian]",
-		"[provision.tools]",
-	}
-	for name, template := range map[string]string{
-		"user":       userConfigTemplate,
-		"repository": repoConfigTemplate,
+		"[project.requirements]",
 	} {
-		for _, section := range required {
-			if !strings.Contains(template, section) {
-				t.Errorf("%s template does not document %s", name, section)
-			}
+		if !strings.Contains(rootConfigTemplate, section) {
+			t.Errorf("the root template does not document %s", section)
 		}
 	}
 }
 
-// Uncommenting the templates must also parse: the keys they suggest are the ones
-// a user will actually enable, so a misspelled commented key is just as broken as
-// a misspelled active one.
-func TestConfigTemplatesParseWhenUncommented(t *testing.T) {
+// The template must not resurrect a removed authority: a user who uncommented a
+// legacy key would get a file the parser rejects. Only key spellings are
+// forbidden — the prose deliberately names `.rexecignore` and the user-level
+// file in order to say that neither is read any more.
+func TestRootTemplateNamesNoRemovedAuthority(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
-	repoRoot := filepath.Join(dir, "repo")
-	if err := os.MkdirAll(repoRoot, 0o750); err != nil {
-		t.Fatalf("create repo dir: %v", err)
+	for _, removed := range []string{
+		"remote_state_root",
+		"remote_cache_root",
+		"fallback_to_local",
+		"[provision.fedora]",
+		"[provision.tools]",
+		"[default]",
+	} {
+		if strings.Contains(rootConfigTemplate, removed) {
+			t.Errorf("the root template still names the removed %q", removed)
+		}
 	}
-	userPath := filepath.Join(dir, "config.toml")
-	if err := os.WriteFile(userPath, []byte(uncomment(userConfigTemplate)), 0o600); err != nil {
-		t.Fatalf("write user config: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(repoRoot, ".rexec.toml"), []byte(uncomment(repoConfigTemplate)), 0o600); err != nil {
-		t.Fatalf("write repo config: %v", err)
-	}
+}
 
-	cfg, err := config.Load(userPath, repoRoot)
+// Uncommenting the template must also parse: the keys it suggests are the ones a
+// user will actually enable, so a misspelled commented key is just as broken as
+// a misspelled active one.
+func TestRootTemplateParsesWhenUncommented(t *testing.T) {
+	t.Parallel()
+
+	root := writeTemplate(t, uncomment(rootConfigTemplate))
+	cfg, err := config.LoadRoot(root)
 	if err != nil {
-		t.Fatalf("config.Load on the uncommented templates failed: %v", err)
+		t.Fatalf("LoadRoot on the uncommented template failed: %v", err)
 	}
 	if cfg.Execution.Jobs != 24 {
-		t.Errorf("Execution.Jobs = %d, want the template's suggested 24", cfg.Execution.Jobs)
+		t.Errorf("execution.jobs = %d, want the template's suggested 24", cfg.Execution.Jobs)
 	}
 	if cfg.Env["UV_CACHE_DIR"] != "{remote_cache}/uv" {
-		t.Errorf("Env[UV_CACHE_DIR] = %q, want the template's placeholder value", cfg.Env["UV_CACHE_DIR"])
+		t.Errorf("env[UV_CACHE_DIR] = %q, want the template's placeholder value", cfg.Env["UV_CACHE_DIR"])
 	}
-	if len(cfg.Provision.Tools) == 0 {
-		t.Error("the templates document no [provision.tools] entry that actually decodes")
+	if len(cfg.Tools) == 0 {
+		t.Error("the template documents no [tools] declaration that actually decodes")
 	}
-	if len(cfg.Provision.Fedora.Packages) == 0 {
-		t.Error("the templates document no [provision.fedora] packages that actually decode")
+	if len(cfg.Debian.Packages) == 0 {
+		t.Error("the template documents no [provision.debian] packages that actually decode")
 	}
+	if len(cfg.Project) == 0 {
+		t.Error("the template documents no [project.requirements] entry that actually decodes")
+	}
+}
+
+func writeTemplate(t *testing.T, body string) string {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, config.RootFileName), []byte(body), 0o600); err != nil {
+		t.Fatalf("write template: %v", err)
+	}
+	return root
 }
 
 // uncomment turns every commented configuration line ("#key = value") back into
@@ -127,39 +131,33 @@ func uncomment(template string) string {
 	return strings.Join(lines, "\n")
 }
 
-func TestConfigInitWritesUserConfig(t *testing.T) {
+func TestConfigInitWritesTheTemplateItDocuments(t *testing.T) {
 	p := newInproc(t)
-
-	// The harness pre-writes a configuration, so the fresh-file path needs it
-	// gone first; removing it also proves the parent directory is reused.
-	target := filepath.Join(p.config, "rexec", "config.toml")
-	if err := os.Remove(target); err != nil {
-		t.Fatalf("remove seeded config: %v", err)
-	}
 
 	if code := run([]string{"config", "init"}); code != 0 {
 		t.Fatalf("run(config init) = %d, want 0", code)
 	}
+	target := filepath.Join(p.repo, config.RootFileName)
 	stdout, _ := p.output()
 	if !strings.Contains(stdout, target) {
 		t.Errorf("stdout = %q, want the written path %q", stdout, target)
 	}
-
 	written, err := os.ReadFile(target) // #nosec G304 -- the path is inside the test sandbox.
 	if err != nil {
 		t.Fatalf("read written config: %v", err)
 	}
-	if string(written) != userConfigTemplate {
+	if string(written) != rootConfigTemplate {
 		t.Error("the written file is not the template rexec help config prints")
 	}
-	if _, err := config.Load(target, ""); err != nil {
-		t.Errorf("rexec cannot load the file it just wrote: %v", err)
+	if got := p.sshCommands(t); got != "" {
+		t.Errorf("config init contacted the worker: %q", got)
 	}
 }
 
 func TestConfigInitRefusesToOverwrite(t *testing.T) {
 	p := newInproc(t)
-	target := filepath.Join(p.config, "rexec", "config.toml")
+	p.rootConfig(t, "")
+	target := filepath.Join(p.repo, config.RootFileName)
 
 	before, err := os.ReadFile(target) // #nosec G304 -- the path is inside the test sandbox.
 	if err != nil {
@@ -185,17 +183,49 @@ func TestConfigInitRefusesToOverwrite(t *testing.T) {
 
 func TestConfigInitForceOverwrites(t *testing.T) {
 	p := newInproc(t)
-	target := filepath.Join(p.config, "rexec", "config.toml")
+	p.rootConfig(t, "")
 
 	if code := run([]string{"config", "init", "--force"}); code != 0 {
 		t.Fatalf("run(config init --force) = %d, want 0", code)
 	}
-	written, err := os.ReadFile(target) // #nosec G304 -- the path is inside the test sandbox.
+	written, err := os.ReadFile(filepath.Join(p.repo, config.RootFileName)) // #nosec G304 -- test sandbox path.
 	if err != nil {
 		t.Fatalf("read written config: %v", err)
 	}
-	if string(written) != userConfigTemplate {
+	if string(written) != rootConfigTemplate {
 		t.Error("--force did not replace the file with the template")
+	}
+}
+
+// There is no user-level scope any more, so the removed flag must be rejected
+// with guidance rather than quietly writing a second file.
+func TestConfigInitRejectsTheRemovedRepoScope(t *testing.T) {
+	p := newInproc(t)
+
+	if code := run([]string{"config", "init", "--repo"}); code != exitUsage {
+		t.Fatalf("run(config init --repo) = %d, want %d", code, exitUsage)
+	}
+	_, stderr := p.output()
+	if !strings.Contains(stderr, "--repo") {
+		t.Errorf("stderr = %q, want the removed-flag diagnostic", stderr)
+	}
+	if _, err := os.Stat(filepath.Join(p.repo, config.RootFileName)); !os.IsNotExist(err) {
+		t.Errorf("a rejected config init wrote a configuration (stat error: %v)", err)
+	}
+}
+
+// Outside a repository there is no root to write into, so init must say so
+// rather than writing a file into whatever directory the user happened to be in.
+func TestConfigInitOutsideARepository(t *testing.T) {
+	p := newInproc(t)
+	t.Chdir(t.TempDir())
+
+	if code := run([]string{"config", "init"}); code == 0 {
+		t.Fatal("run(config init) succeeded outside a git repository")
+	}
+	_, stderr := p.output()
+	if !strings.Contains(stderr, "Git repository") {
+		t.Errorf("stderr = %q, want an explanation naming the missing repository", stderr)
 	}
 }
 
@@ -217,7 +247,7 @@ func TestWriteConfigTemplateRefusesSymlinks(t *testing.T) {
 
 			dir := t.TempDir()
 			target := filepath.Join(dir, "target.toml")
-			link := filepath.Join(dir, "config.toml")
+			link := filepath.Join(dir, config.RootFileName)
 			original := "keep this"
 			if !tc.dangling {
 				if err := os.WriteFile(target, []byte(original), 0o600); err != nil {
@@ -249,46 +279,7 @@ func TestWriteConfigTemplateRefusesSymlinks(t *testing.T) {
 	}
 }
 
-func TestConfigInitRepoScope(t *testing.T) {
-	p := newInproc(t)
-
-	if code := run([]string{"config", "init", "--repo"}); code != 0 {
-		t.Fatalf("run(config init --repo) = %d, want 0", code)
-	}
-
-	target := filepath.Join(p.repo, ".rexec.toml")
-	written, err := os.ReadFile(target) // #nosec G304 -- the path is inside the test sandbox.
-	if err != nil {
-		t.Fatalf("read written repository config: %v", err)
-	}
-	if string(written) != repoConfigTemplate {
-		t.Error("--repo did not write the repository template")
-	}
-	stdout, _ := p.output()
-	if !strings.Contains(stdout, target) {
-		t.Errorf("stdout = %q, want the written path %q", stdout, target)
-	}
-	if _, err := config.Load("", p.repo); err != nil {
-		t.Errorf("rexec cannot load the repository file it just wrote: %v", err)
-	}
-}
-
-// --repo needs a repository root; outside one it must say so rather than writing
-// a file into whatever directory the user happened to be in.
-func TestConfigInitRepoScopeOutsideRepository(t *testing.T) {
-	p := newInproc(t)
-	t.Chdir(t.TempDir())
-
-	if code := run([]string{"config", "init", "--repo"}); code == 0 {
-		t.Fatal("run(config init --repo) succeeded outside a git repository")
-	}
-	_, stderr := p.output()
-	if !strings.Contains(stderr, "Git repository") {
-		t.Errorf("stderr = %q, want an explanation naming the missing repository", stderr)
-	}
-}
-
-func TestConfigInitRejectsBadActions(t *testing.T) {
+func TestConfigRejectsBadActions(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
@@ -301,9 +292,9 @@ func TestConfigInitRejectsBadActions(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := parse(tc.args)
+			_, err := parseTarget(tc.args)
 			if err == nil {
-				t.Fatalf("parse(%q) succeeded, want a usage error", tc.args)
+				t.Fatalf("parseTarget(%q) succeeded, want a usage error", tc.args)
 			}
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("error = %q, want it to contain %q", err, tc.want)
@@ -312,21 +303,6 @@ func TestConfigInitRejectsBadActions(t *testing.T) {
 				t.Errorf("classify = %d, want %d", classify(err), exitUsage)
 			}
 		})
-	}
-}
-
-func TestParseConfigInitFlags(t *testing.T) {
-	t.Parallel()
-
-	inv, err := parse([]string{"config", "init", "--repo", "--force"})
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	if inv.sub != "config" || inv.action != "init" {
-		t.Fatalf("sub/action = %q/%q, want config/init", inv.sub, inv.action)
-	}
-	if !inv.opts.configRepo || !inv.opts.configForce {
-		t.Errorf("opts = %+v, want both --repo and --force recorded", inv.opts)
 	}
 }
 

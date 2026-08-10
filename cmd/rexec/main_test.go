@@ -17,13 +17,15 @@ func TestRunRejectsUnusableCommandLines(t *testing.T) {
 		{"no arguments", nil},
 		{"missing separator", []string{"make"}},
 		{"unknown subcommand", []string{"deploy"}},
-		{"mutually exclusive modes", []string{"--remote-only", "--local", "--", "make"}},
+		{"removed local flag", []string{"--local", "--", "make"}},
+		{"removed remote-only flag", []string{"--remote-only", "--", "make"}},
+		{"removed config scope", []string{"config", "init", "--repo"}},
 		{"zero jobs", []string{"--jobs", "0", "--", "make"}},
 		{"empty shell expression", []string{"--shell", "   "}},
 		{"malformed env", []string{"--env", "NOT-A-NAME=1", "--", "make"}},
 		{"traversing pull", []string{"--pull", "../escape", "--", "make"}},
 		{"positional after subcommand", []string{"doctor", "extra"}},
-		{"run option on subcommand", []string{"--local", "doctor"}},
+		{"run option on subcommand", []string{"--jobs", "2", "doctor"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newInproc(t)
@@ -58,10 +60,11 @@ func TestRunVersionPrintsVersionOnly(t *testing.T) {
 // command itself reported none, which is what run's classify fallback does.
 func TestRunReportsDispatchFailure(t *testing.T) {
 	p := newInproc(t)
+	p.rootConfig(t, "")
 	t.Setenv("REXEC_TEST_SSH_FAIL", "1")
 
-	if code := run([]string{"-v", "sync"}); code != 20 {
-		t.Errorf("run(sync) = %d, want 20 (ExitRemoteUnavailable)", code)
+	if code := run([]string{"-v", "sync"}); code != statusWorkerUnavailable {
+		t.Errorf("run(sync) = %d, want %d (worker unavailable)", code, statusWorkerUnavailable)
 	}
 	_, stderr := p.output()
 	if !strings.Contains(stderr, "rexec: ") {
@@ -76,13 +79,60 @@ func TestRunReportsDispatchFailure(t *testing.T) {
 // The parser rejects unknown subcommands, so dispatch's default branch is a
 // routing guard rather than a reachable command line; it is exercised directly.
 func TestDispatchRejectsUnknownSubcommand(t *testing.T) {
-	code, err := dispatch(context.Background(), invocation{sub: "deploy"})
+	code, err := dispatch(context.Background(), targetInvocation{sub: "deploy"})
 	if code != exitUsage {
 		t.Errorf("code = %d, want %d", code, exitUsage)
 	}
 	var ue *usageError
 	if !errors.As(err, &ue) {
 		t.Errorf("err = %v, want a usageError", err)
+	}
+}
+
+// FR-015: a direct Git invocation is warned about and still runs, because a
+// context-free `git --version` is legitimate. The detection is deliberately
+// limited to the argv's own executable name.
+func TestDirectGitCommandsAreWarnedAboutButNotBlocked(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		inv      targetInvocation
+		wantWarn bool
+	}{
+		{name: "direct git", inv: targetInvocation{argv: []string{"git", "--version"}}, wantWarn: true},
+		{name: "absolute git", inv: targetInvocation{argv: []string{"/usr/bin/git", "log"}}, wantWarn: true},
+		{name: "other command", inv: targetInvocation{argv: []string{"make", "test"}}},
+		{
+			name: "shell expression is never parsed",
+			inv:  targetInvocation{opts: targetOptions{shell: "git log", shellSet: true}},
+		},
+		{name: "indirect invocation is not guessed at", inv: targetInvocation{argv: []string{"make", "git"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			warnDirectGit(&out, tc.inv)
+			if warned := strings.Contains(out.String(), "no Git metadata"); warned != tc.wantWarn {
+				t.Errorf("warning = %q, want warned = %v", out.String(), tc.wantWarn)
+			}
+		})
+	}
+}
+
+// The warning accompanies the command rather than replacing it: the requested
+// Git command still reaches the worker and returns its own status.
+func TestDirectGitCommandStillRuns(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	installFakeWorker(t)
+
+	if code := run([]string{"--", "git", "--version"}); code != 0 {
+		t.Fatalf("exit status = %d, want git's own 0", code)
+	}
+	_, stderr := p.output()
+	if !strings.Contains(stderr, "no Git metadata") {
+		t.Errorf("stderr = %q, want the Git limitation warning", stderr)
+	}
+	if !strings.Contains(p.sshCommands(t), "git") {
+		t.Errorf("ssh log = %q, want the Git command to have run remotely", p.sshCommands(t))
 	}
 }
 
