@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -211,6 +212,75 @@ case "$target" in
   "$root"/*) printf '%s\n' "$target" ;;
   *) printf 'rexec: refusing path outside %s: %s\n' "$root" "$target" >&2; exit 1 ;;
 esac`
+
+// Termination bounds for TerminateGroup. The grace is what the remote script
+// spends between TERM and KILL; the timeout additionally covers connecting to a
+// host that has just dropped a connection, which is the only situation this call
+// is ever made in.
+const (
+	terminateGroupGrace   = 5
+	terminateGroupTimeout = 20 * time.Second
+)
+
+// TerminateGroup signals the remote process group pgid, escalating from TERM to
+// KILL, over a connection of its own.
+//
+// It exists because a command started over ssh without a PTY is not signalled
+// when the channel closes: sshd notifies only the session shell, and a command
+// that never reads stdin or writes stdout — `sleep 300`, a compiler — never
+// notices the closed pipes either. Observed live on the worker (2026-08-10): a
+// cancelled `rexec -- sleep 300` left the remote sleep orphaned to PPID 1. The
+// client therefore has to reconnect and kill the group explicitly.
+//
+// The context is deliberately detached from the caller's: every call site is a
+// cancellation or transport-loss path, so inheriting the cancelled context would
+// make the kill a guaranteed no-op. The internal timeout is what bounds it.
+//
+// The result is diagnostic only. Callers on the cancellation path must not let a
+// failure here change the invocation's classification: the command's completion
+// was already unknown before the kill was attempted, and it still is after.
+func (c *Client) TerminateGroup(ctx context.Context, pgid int) error {
+	// A negative pid is how the kernel addresses a process group, so pgid 1 would
+	// become `kill -TERM -1`: every process the remote user owns. 0 addresses the
+	// killer's own group. Neither can ever be a legitimate command group, so both
+	// are refused before a command string exists at all.
+	if pgid <= 1 {
+		return &Error{
+			Kind: ClientFailure,
+			Op:   "terminate",
+			Host: c.Host,
+			Err:  fmt.Errorf("%w: remote process group %d is not addressable", ErrInvalidCommand, pgid),
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), terminateGroupTimeout)
+	defer cancel()
+
+	slog.Info("terminating remote process group", "host", c.Host, "pgid", pgid)
+	cmd := shell.QuoteCommand([]string{
+		"sh", "-c", terminateGroupScript, "rexec-terminate",
+		strconv.Itoa(pgid), strconv.Itoa(terminateGroupGrace),
+	})
+	return c.runControl(ctx, "terminate", cmd)
+}
+
+// terminateGroupScript runs on the remote host. It polls for the group's death
+// rather than sleeping out the whole grace, so an ordinary termination returns
+// in about a second; the final KILL is unconditional because a group that is
+// already gone makes it a harmless no-op.
+//
+// Every kill is silenced and the script always succeeds: a group that exited on
+// its own between the client's decision and this connection is the expected
+// case, not a failure worth reporting.
+const terminateGroupScript = `pg="$1"; grace="$2"
+kill -TERM -"$pg" 2>/dev/null
+waited=0
+while [ "$waited" -lt "$grace" ] && kill -0 -"$pg" 2>/dev/null; do
+  sleep 1
+  waited=$(( waited + 1 ))
+done
+kill -KILL -"$pg" 2>/dev/null
+exit 0`
 
 // Run executes r on the remote host, streaming its output, and returns the
 // remote command's exit status.

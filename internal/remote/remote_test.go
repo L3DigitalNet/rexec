@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"reflect"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -667,6 +668,43 @@ func TestEnsureDirsClassification(t *testing.T) {
 				t.Errorf("kind = %v (err %v), want %v", got, err, tc.want)
 			}
 		})
+	}
+}
+
+// A group id of 0 or 1 must never reach the remote `kill -TERM -"$pg"`: the
+// kernel reads 1 as "every process this user owns" and 0 as the caller's own
+// group, so a lost or misparsed preamble would escalate a cancelled command into
+// a worker-wide kill.
+func TestTerminateGroupRefusesUnaddressableGroups(t *testing.T) {
+	for _, pgid := range []int{-1, 0, 1} {
+		t.Run(strconv.Itoa(pgid), func(t *testing.T) {
+			f := &fakeRunner{}
+			err := testClient(f).TerminateGroup(context.Background(), pgid)
+			if KindOf(err) != ClientFailure {
+				t.Fatalf("err = %v, want ClientFailure", err)
+			}
+			if len(f.calls) != 0 {
+				t.Fatalf("a kill was built for group %d: %q", pgid, f.calls[0].Argv)
+			}
+		})
+	}
+}
+
+// The kill has to survive the cancellation that prompted it: it is only ever
+// called after the caller's context is done.
+func TestTerminateGroupRunsWithACancelledCallerContext(t *testing.T) {
+	f := &fakeRunner{responses: []response{{code: 0}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := testClient(f).TerminateGroup(ctx, 4242); err != nil {
+		t.Fatalf("TerminateGroup() = %v", err)
+	}
+	got := f.lastRemoteCommand(t)
+	for _, want := range []string{`kill -TERM -"$pg"`, `kill -KILL -"$pg"`, "rexec-terminate 4242 "} {
+		if !strings.Contains(got, want) {
+			t.Errorf("command does not contain %q: %q", want, got)
+		}
 	}
 }
 

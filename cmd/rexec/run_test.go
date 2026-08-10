@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -21,6 +22,7 @@ import (
 	"github.com/L3DigitalNet/remote-execution/internal/lock"
 	"github.com/L3DigitalNet/remote-execution/internal/remote"
 	"github.com/L3DigitalNet/remote-execution/internal/runlog"
+	"github.com/L3DigitalNet/remote-execution/internal/shell"
 	"github.com/L3DigitalNet/remote-execution/internal/worker"
 )
 
@@ -670,6 +672,80 @@ func TestStdinReachesTheCommandUnchanged(t *testing.T) {
 	}
 }
 
+// The process-group preamble the run wrapper writes ahead of the command must
+// leave the caller's stdout holding exactly the command's own bytes (FR-010).
+//
+// The payload deliberately imitates the preamble and ends without a newline: the
+// wrapper's line is already consumed by the time the command writes, so a
+// command line that looks identical to it must still arrive intact, and the
+// filter must never withhold a final unterminated line.
+func TestCommandStdoutKeepsExactlyItsOwnBytes(t *testing.T) {
+	payload := runGroupSentinel + "4242\nplain output, unterminated"
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "argv", args: []string{"--", "printf", "%s", payload}, want: payload},
+		{name: "shell", args: []string{"--shell", "printf '%s' '" + payload + "'"}, want: payload},
+		{name: "silent", args: []string{"--", "true"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newInproc(t)
+			p.rootConfig(t, "")
+			installFakeWorker(t)
+
+			if code := run(tc.args); code != 0 {
+				t.Fatalf("exit status = %d, want 0", code)
+			}
+			stdout, _ := p.output()
+			if stdout != tc.want {
+				t.Errorf("stdout = %q, want exactly the command's %q", stdout, tc.want)
+			}
+		})
+	}
+}
+
+// The run wrapper must keep the command's own exit status even when the shell
+// that runs it is a process-group leader (IR-005, FR-010).
+//
+// That is the production position, not a corner case: sshd's session shell is a
+// session leader, and dash execs the last command of the remote command string
+// in place, so the wrapper's shell inherits leadership. setsid forks instead of
+// exec'ing when it is already a group leader, and its parent then exits
+// immediately — a wrapper that ran setsid last would report that parent's 0 for
+// every command. Observed live on the worker before the fix:
+// `rexec -- sh -c 'exit 7'` returned 0.
+//
+// `setsid sh -c '<one simple command>'` reproduces the position exactly, because
+// a shell execs a lone simple command in -c form rather than forking for it.
+func TestRunWrapperKeepsCommandStatusUnderASessionLeader(t *testing.T) {
+	wrapped := shell.QuoteCommand(groupedArgv([]string{"sh", "-c", `printf 'out\n'; exit 7`}))
+
+	var out strings.Builder
+	preamble := &groupPreamble{dst: &out}
+	cmd := exec.Command("setsid", "sh", "-c", wrapped) // #nosec G204 -- the argv is built by the code under test.
+	cmd.Stdout = preamble
+	err := cmd.Run()
+	if flushErr := preamble.flush(); flushErr != nil {
+		t.Fatalf("flush: %v", flushErr)
+	}
+
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("wrapped command returned %v, want the command's own exit 7", err)
+	}
+	if exitErr.ExitCode() != 7 {
+		t.Errorf("exit status = %d, want the command's 7", exitErr.ExitCode())
+	}
+	if out.String() != "out\n" {
+		t.Errorf("stdout = %q, want exactly %q", out.String(), "out\n")
+	}
+	if preamble.groupID() <= 1 {
+		t.Errorf("reported process group = %d, want a real group", preamble.groupID())
+	}
+}
+
 // The requested command's status is returned unchanged even when it collides
 // with a rexec failure status; the correlated reason is the discriminator
 // (IR-005, EC-003).
@@ -759,6 +835,77 @@ func TestCancellationAfterPossibleStartTerminatesTheProcessGroup(t *testing.T) {
 	}
 	if pid := readPID(t, pidFile); pid > 0 && processAlive(pid) {
 		t.Errorf("remote process %d survived cancellation; the process group was not terminated", pid)
+	}
+	rec := onlyRecord(t, p)
+	if rec.Outcome != string(reasonCompletionUnknownCancelled) || rec.RemoteExecution != "possibly-started" {
+		t.Errorf("record = %+v, want a completion-unknown cancellation", rec)
+	}
+}
+
+// detachedSSH is the fake transport that mirrors OpenSSH without a PTY: the
+// remote command runs in a session of its own, so killing this client — which
+// is all that closing the channel does — never signals the command or anything
+// it forked.
+//
+// The default fakeSSH cannot express that defect. It evaluates the remote
+// command as an ordinary child, so it shares the local ssh process group and
+// dies with it, which is precisely why the fixture proof of "the remote group is
+// terminated" passed while `rexec -- sleep 300` left an orphan on worker
+// (2026-08-10). Only a transport that refuses to relay the death can prove the
+// client drives the kill itself.
+const detachedSSH = `#!/bin/sh
+set -u
+for cmd; do :; done
+printf '%s\n' "$cmd" >> "$REXEC_TEST_SSH_LOG"
+setsid sh -c 'eval "$1"' rexec-fake-sshd "$cmd" &
+wait $!
+`
+
+// ERR-009 on a transport that does not relay the client's death: cancelling
+// after the command may have started still has to terminate the remote command's
+// process group, and the invocation still reports completion-unknown.
+func TestPostStartCancellationTerminatesTheDetachedRemoteGroup(t *testing.T) {
+	p := newInproc(t)
+	p.script(t, "ssh", detachedSSH)
+	p.rootConfig(t, "")
+	installFakeWorker(t)
+
+	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		waitForFile(pidFile)
+		cancel()
+	}()
+
+	// The grandchild is a separate process in the command's group that never
+	// touches stdio, so nothing but a signal addressed to that group can end it.
+	expr := "sh -c 'sleep 30 & printf %s $! > " + pidFile + "; wait' "
+	code, err := cmdRunTarget(ctx, targetInvocation{
+		opts: targetOptions{shell: expr, shellSet: true, pull: []string{"dist"}},
+	})
+
+	pid := readPID(t, pidFile)
+	if pid == 0 {
+		t.Fatal("the remote command never reported its grandchild; the fixture did not reach the execute phase")
+	}
+	// Reaping the leak matters even when the assertion below fails: a surviving
+	// `sleep 30` outlives the whole test binary otherwise.
+	t.Cleanup(func() {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	})
+
+	if processAlive(pid) {
+		t.Errorf("remote process %d survived cancellation; the client never terminated the remote command group", pid)
+	}
+	if code != statusCompletionUnknown {
+		t.Errorf("exit status = %d, want %d", code, statusCompletionUnknown)
+	}
+	if err == nil {
+		t.Fatal("a cancelled command reported no diagnostic")
+	}
+	if strings.Contains(p.rsyncCommands(t), "dist") {
+		t.Error("artifacts were pulled after an unknown completion")
 	}
 	rec := onlyRecord(t, p)
 	if rec.Outcome != string(reasonCompletionUnknownCancelled) || rec.RemoteExecution != "possibly-started" {

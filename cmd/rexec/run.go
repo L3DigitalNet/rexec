@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,8 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	// The internal mirror package owns the unqualified name in this file.
+	stdsync "sync"
 	"time"
 
 	"github.com/L3DigitalNet/remote-execution/internal/lock"
@@ -312,14 +315,21 @@ func (rc *runContext) execute(
 
 	rec.enterPhase(phaseExecute)
 	execStart := time.Now()
+	stdout := &groupPreamble{dst: os.Stdout}
 	code, runErr := rc.client.Run(ctx, remote.Command{
 		Dir:    paths.workDir,
 		Env:    env,
-		Argv:   activated,
+		Argv:   groupedArgv(activated),
 		Stdin:  os.Stdin,
-		Stdout: os.Stdout,
+		Stdout: stdout,
 		Stderr: os.Stderr,
 	})
+	// The preamble filter holds bytes back only until it can decide whether they
+	// are the wrapper's line; a run that ended before that decision (a transport
+	// killed mid-line) must still surrender them to the caller's stdout.
+	if err := stdout.flush(); err != nil {
+		slog.Warn("flushing remote command output", "error", err)
+	}
 	rec.observeExec(time.Since(execStart))
 	if runErr != nil {
 		if remote.KindOf(runErr) == remote.ClientFailure {
@@ -333,6 +343,7 @@ func (rc *runContext) execute(
 		// copied back would look authoritative, and a retry could duplicate side
 		// effects the worker has already had (FR-011, ERR-006).
 		rec.observeRemoteUncertain()
+		rc.terminateRemoteGroup(ctx, stdout.groupID())
 		if ctx.Err() != nil {
 			return rc.fail(rec, reasonCompletionUnknownCancelled, runErr)
 		}
@@ -345,6 +356,203 @@ func (rc *runContext) execute(
 		rc.reportMissingTool(final, inv.opts.shellSet)
 	}
 	return rc.pull(ctx, syncer, inv, code, rec)
+}
+
+// The remote command group contract (ERR-009).
+//
+// Closing an ssh channel does not signal the remote command when no PTY was
+// allocated: sshd signals the session shell, and a command that never reads
+// stdin or writes stdout — `sleep 300`, a linker — never notices the closed
+// pipes either. Observed live on the worker (2026-08-10): a cancelled
+// `rexec -- sleep 300` exited 23 correctly while the remote sleep survived,
+// orphaned to PPID 1. rexec must therefore know the command's remote process
+// group and kill it over a second connection; allocating a PTY instead is
+// refused because it would merge the command's stdout and stderr and rewrite its
+// bytes (FR-010).
+//
+// The wrapper is two shells deep, and the depth is load-bearing.
+//
+// runGroupLeaderScript is the inner one: setsid makes it a session leader, so
+// its own $$ is the process group id of everything the command goes on to fork,
+// and it reports that id before exec'ing the command — the id is therefore on
+// the wire before the command can produce a single byte, however instantly it
+// exits or however empty it is. Reading the id from the leader rather than
+// observing a pid from outside is also what makes the later kill safe: a pid
+// that is not a group leader would name some other group, possibly the worker's
+// own login session.
+//
+// runGroupScript is the outer one, and it exists solely to keep setsid out of
+// leader position. setsid forks instead of exec'ing when it is already a process
+// group leader, and its parent then exits immediately, so ssh reports that
+// parent's status rather than the command's: `rexec -- sh -c 'exit 7'` returned
+// 0 against the worker while the wrapper ran setsid directly (observed
+// 2026-08-10). Leadership is not hypothetical there — sshd's session shell is a
+// session leader and dash execs the last command of the remote command string in
+// place — so the outer script runs setsid as a non-final command and propagates
+// its status explicitly. A future edit that makes the setsid line the last
+// command of this script reintroduces exactly that lost status.
+//
+// The preamble printf runs in a subshell so the bytes reach the channel through
+// a process exit, which no shell can lose the way an unflushed stdio buffer can
+// be lost across exec.
+//
+// Cross-file contract with [groupPreamble], which strips exactly this line from
+// the command's stdout, and with [remote.Client.TerminateGroup], which signals
+// the reported id as a group. Changing the sentinel, the field order or the
+// stream requires changing both counterparts in the same commit.
+const (
+	runGroupSentinel = "rexec-run-pgid "
+
+	runGroupScript = `inner=$1; sentinel=$2; shift 2
+setsid sh -c "$inner" rexec-group "$sentinel" "$@"
+status=$?
+exit "$status"`
+
+	runGroupLeaderScript = `pgid=$$
+( printf '%s%s\n' "$1" "$pgid" )
+shift
+exec "$@"`
+)
+
+// groupedArgv wraps argv in the process-group reporter above.
+//
+// setsid is baseline-guaranteed: the compatibility probe refuses a worker
+// without it (internal/worker, SPEC-8T82 FR-001). Argument boundaries survive
+// because argv arrives as separate operands and is passed on and re-executed
+// with "$@" at both levels, and stdin is untouched because neither shell
+// redirects it and the inner one execs the command in place.
+func groupedArgv(argv []string) []string {
+	wrapped := make([]string, 0, len(argv)+6)
+	wrapped = append(wrapped, "sh", "-c", runGroupScript, "rexec-run", runGroupLeaderScript, runGroupSentinel)
+	return append(wrapped, argv...)
+}
+
+// maxGroupPreamble bounds how many bytes may be withheld while the preamble is
+// still undecided. It is far above the longest well-formed line and exists only
+// so that a transport writing a long unterminated first line cannot stall the
+// caller's stdout indefinitely.
+const maxGroupPreamble = 256
+
+// groupPreamble forwards the remote command's stdout to dst after removing the
+// single line [runGroupLeaderScript] writes ahead of it, and records the process
+// group id that line carries.
+//
+// The caller's stdout must receive exactly the command's own bytes, so this is a
+// filter rather than a parser of command output: it inspects only the bytes
+// before the wrapper's first newline, and any stream that does not begin with
+// the sentinel is passed through untouched — including one where the wrapper
+// never ran because the transport failed first.
+//
+// The mutex is not decorative. os/exec copies the child's output on its own
+// goroutine, while groupID and flush are called from the goroutine that drove
+// Run once it returns.
+type groupPreamble struct {
+	dst io.Writer
+
+	mu stdsync.Mutex
+	// buf holds the bytes withheld while the preamble is still undecided; it is
+	// empty once resolved is true.
+	buf []byte
+	// resolved records that the leading bytes have been classified, after which
+	// every write goes straight through.
+	resolved bool
+	pgid     int
+}
+
+func (g *groupPreamble) Write(p []byte) (int, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.resolved {
+		return g.dst.Write(p)
+	}
+
+	g.buf = append(g.buf, p...)
+	if !g.resolve() {
+		return len(p), nil
+	}
+	rest := g.buf
+	g.buf = nil
+	if len(rest) == 0 {
+		return len(p), nil
+	}
+	// The count reported is always the caller's own, because the buffered bytes
+	// it is now paying for were already acknowledged by an earlier call.
+	_, err := g.dst.Write(rest)
+	return len(p), err
+}
+
+// resolve classifies the withheld bytes, reporting whether a decision was
+// reached. When it returns true, buf holds exactly the bytes still owed to dst:
+// empty or the remainder after a consumed preamble line, and the whole buffer
+// for any stream that turned out not to carry one.
+func (g *groupPreamble) resolve() bool {
+	sentinel := []byte(runGroupSentinel)
+	switch {
+	case len(g.buf) < len(sentinel):
+		// Still a possible prefix of the sentinel: withhold and wait for more.
+		if bytes.HasPrefix(sentinel, g.buf) {
+			return false
+		}
+	case bytes.HasPrefix(g.buf, sentinel):
+		end := bytes.IndexByte(g.buf, '\n')
+		if end < 0 {
+			if len(g.buf) <= maxGroupPreamble {
+				return false
+			}
+			break
+		}
+		// A malformed id is not worth a diagnostic: the line is forwarded like
+		// any other output and the invocation simply has no group to kill.
+		if pgid, err := strconv.Atoi(string(g.buf[len(sentinel):end])); err == nil {
+			g.pgid = pgid
+			g.buf = g.buf[end+1:]
+		}
+	}
+	g.resolved = true
+	return true
+}
+
+// flush releases any withheld bytes. It must be called once the run has ended,
+// because a stream that stopped mid-preamble leaves bytes the command did write
+// still buffered here.
+func (g *groupPreamble) flush() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	rest := g.buf
+	g.buf, g.resolved = nil, true
+	if len(rest) == 0 {
+		return nil
+	}
+	_, err := g.dst.Write(rest)
+	return err
+}
+
+// groupID reports the remote process group the wrapper announced, or zero when
+// no preamble arrived.
+func (g *groupPreamble) groupID() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.pgid
+}
+
+// terminateRemoteGroup makes the bounded best-effort attempt to stop a command
+// whose completion is already unknown.
+//
+// Nothing it observes may change the invocation's outcome: the caller has
+// already classified the run as completion-unknown, and a kill that fails, or a
+// group that had exited on its own, leaves that classification exactly as true
+// as it was. A missing group id is the one case worth a warning, because it is
+// the only one where rexec knowingly leaves a command it cannot address.
+func (rc *runContext) terminateRemoteGroup(ctx context.Context, pgid int) {
+	if pgid <= 0 {
+		slog.Warn("the remote command never reported its process group; it may still be running",
+			"host", rc.root.Remote.Host)
+		return
+	}
+	if err := rc.client.TerminateGroup(ctx, pgid); err != nil {
+		slog.Warn("terminating the remote command group failed",
+			"host", rc.root.Remote.Host, "pgid", pgid, "error", err)
+	}
 }
 
 // pull retrieves the requested outputs after the command completed, whether it
