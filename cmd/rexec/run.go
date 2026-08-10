@@ -203,8 +203,40 @@ func (rc *runContext) converge(ctx context.Context, transport worker.Transport, 
 	if err != nil {
 		return worker.Activation{}, result, err
 	}
+	activation.PathEntries = activationPathEntries(result)
 	rc.cpus = effectiveWorkerCPUs(compat)
 	return activation, result, nil
+}
+
+// activationPathEntries reduces a convergence result to the PATH the command
+// runs under: exactly one entry per converged identity, in the result's own
+// deterministic order.
+//
+// The fallback to the install directory is the point. [worker.Entry.BinPath] is
+// set only when the receipt recorded has_bin, and aqua- and github-backed
+// installs put their executable at the install root with no bin/ directory at
+// all (observed on the worker: installs/aqua-mikefarah-yq/4.53.3/yq and the same
+// shape for fd). Activation's own PathEntries carry only bin paths, which drops
+// those identities after convergence has already reported them satisfied, so
+// the run claims a complete environment and the command then fails with 127.
+// Widening the rule here rather than narrowing what may be converged keeps the
+// receipt schema untouched.
+//
+// Cross-file contract with internal/worker: BinPath is set exactly when the
+// receipt records has_bin, and InstallPath is always the receipt's install
+// directory. An entry carrying neither is a failed identity, which cannot reach
+// this function because Activate refuses an incomplete result.
+func activationPathEntries(result worker.Result) []string {
+	entries := make([]string, 0, len(result.Entries))
+	for _, e := range result.Entries {
+		switch {
+		case e.BinPath != "":
+			entries = append(entries, e.BinPath)
+		case e.InstallPath != "":
+			entries = append(entries, e.InstallPath)
+		}
+	}
+	return entries
 }
 
 // runPaths is the resolved worker layout for one invocation. Every path below
@@ -310,7 +342,7 @@ func (rc *runContext) execute(
 	rec.observeCommandResult(code, "started")
 	rec.observeOutcome(reasonCommandExit)
 	if code == exitCommandNotFound {
-		rc.reportMissingTool(final)
+		rc.reportMissingTool(final, inv.opts.shellSet)
 	}
 	return rc.pull(ctx, syncer, inv, code, rec)
 }
@@ -358,15 +390,28 @@ func (rc *runContext) pull(ctx context.Context, syncer *sync.Syncer, inv targetI
 const exitCommandNotFound = 127
 
 // reportMissingTool augments a command-not-found status with the actionable
-// part: whether the missing executable is one the root configuration already
-// declares, in which case the convergence contract — not the caller's PATH — is
-// what needs fixing.
-func (rc *runContext) reportMissingTool(argv []string) {
-	if len(argv) == 0 {
+// part: whether the root configuration already declares a tool by the name the
+// caller invoked, in which case the convergence contract — not the caller's
+// PATH — is what needs fixing.
+//
+// The status is all rexec actually observed, so the diagnostic states only
+// that. Naming argv[0] as the missing program is a claim the transport never
+// proved: a shell expression, a wrapper script or a Makefile recipe reaches
+// exit 127 from a lookup that failed several levels inside a program that ran
+// perfectly well. That misreport was observed live (worker): a shell run
+// printed `"sh" was not found` while sh was the one program demonstrably
+// present, sending the operator after the wrong thing entirely.
+//
+// shellMode suppresses the declared-tool hint, because in shell mode argv[0] is
+// rexec's own `sh` wrapper rather than anything the caller named.
+func (rc *runContext) reportMissingTool(argv []string, shellMode bool) {
+	fmt.Fprintf(os.Stderr,
+		"rexec: the command exited 127 on %s; a shell reports that status when a program it tried to run could not be found\n",
+		rc.root.Remote.Host)
+	if shellMode || len(argv) == 0 {
 		return
 	}
 	name := commandBase(argv[0])
-	fmt.Fprintf(os.Stderr, "rexec: %q was not found on %s (exit 127)\n", name, rc.root.Remote.Host)
 	for _, t := range rc.root.Tools {
 		if t.Name == name {
 			fmt.Fprintf(os.Stderr, "rexec: %q is declared in [tools]; run `rexec doctor` to inspect the converged environment\n", name)
@@ -474,8 +519,8 @@ func (rc *runContext) commandEnv(a worker.Activation, paths runPaths, jobs jobsD
 	return env, nil
 }
 
-// activationScript prepends the converged tools' bin directories to PATH and
-// then execs the requested command.
+// activationScript prepends the converged tools' PATH entries (see
+// [activationPathEntries]) to PATH and then execs the requested command.
 //
 // A shell wrapper is required rather than an environment assignment because the
 // prefix has to be joined onto the worker's own non-interactive PATH, which the

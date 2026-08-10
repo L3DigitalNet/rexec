@@ -60,6 +60,14 @@ type fakeWorker struct {
 	installs int
 	ops      []string
 
+	// layouts overrides the store shape a cold transaction reports, keyed by the
+	// identity's mise key; anything absent gets defaultStoreLayout.
+	layouts map[string]storeLayout
+	// entries records the PATH entry each cold transaction materialized, in
+	// convergence order, so a test can assert on the activated PATH without
+	// recomputing identity digests.
+	entries []string
+
 	// compatOverrides replaces individual record fields to simulate a drifted
 	// or hostile baseline.
 	compatOverrides map[string]string
@@ -174,17 +182,79 @@ func (w *fakeWorker) warm(op worker.Op) (int, error) {
 	return 0, nil
 }
 
+// storeLayout is the on-disk shape one identity takes in the fixture store.
+//
+// Both shapes seen on a real worker are expressible. mise's own installs put
+// the executables in a bin/ directory, which the receipt records as has_bin;
+// aqua- and github-backed installs leave the executable at the install root
+// with no bin/ at all (observed on the worker, 2026-08-10:
+// installs/aqua-mikefarah-yq/4.53.3/yq and the same shape for fd). exe, when
+// set, is materialized inside the resulting PATH entry so a test can invoke the
+// tool for real through the fake transport.
+type storeLayout struct {
+	rel    string
+	hasBin bool
+	exe    string
+}
+
+// defaultStoreLayout is the mise-style layout every identity gets unless a test
+// declares otherwise.
+var defaultStoreLayout = storeLayout{rel: "installs/tool/1.0", hasBin: true}
+
+func (w *fakeWorker) layoutFor(miseKey string) storeLayout {
+	if l, ok := w.layouts[miseKey]; ok {
+		return l
+	}
+	return defaultStoreLayout
+}
+
+// materialize creates the identity's install tree and returns the single PATH
+// entry that identity is expected to contribute.
+func (w *fakeWorker) materialize(digest string, l storeLayout) string {
+	w.t.Helper()
+	root, err := w.layout.ToolPath(digest)
+	if err != nil {
+		w.t.Fatalf("tool path for %s: %v", digest, err)
+	}
+	entry := filepath.Join(root, filepath.FromSlash(l.rel))
+	if l.hasBin {
+		entry = filepath.Join(entry, "bin")
+	}
+	if err := os.MkdirAll(entry, 0o700); err != nil {
+		w.t.Fatalf("create install tree: %v", err)
+	}
+	if l.exe != "" {
+		body := "#!/bin/sh\nprintf '%s ran\\n' " + l.exe + "\n"
+		if err := os.WriteFile(filepath.Join(entry, l.exe), []byte(body), 0o700); err != nil { // #nosec G306 -- the fixture tool must be executable by the test's own user.
+			w.t.Fatalf("install fixture tool %s: %v", l.exe, err)
+		}
+	}
+	return entry
+}
+
+// pathEntries returns the PATH entries the fixture materialized, in the order
+// the identities converged.
+func (w *fakeWorker) pathEntries() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.entries)
+}
+
 // converge performs the cold handshake exactly as the production script does:
 // consume the generated configuration, report the install location, ask the
 // client to author a receipt, then publish whatever it returns.
 func (w *fakeWorker) converge(op worker.Op) (int, error) {
 	digest := op.Argv[9]
+	// Argv positions mirror worker.ConvergeArgv: the digest is element 9 and the
+	// identity's mise key element 14.
+	layout := w.layoutFor(op.Argv[14])
 	reader := newLineReader(op.Stdin)
 	if _, err := reader.line(); err != nil {
 		return 7, nil // statusProtocol
 	}
-	rel := base64.StdEncoding.EncodeToString([]byte("installs/tool/1.0"))
-	writef(op.Stdout, "rexec-install %s true\n", rel)
+	entry := w.materialize(digest, layout)
+	rel := base64.StdEncoding.EncodeToString([]byte(layout.rel))
+	writef(op.Stdout, "rexec-install %s %t\n", rel, layout.hasBin)
 	writef(op.Stdout, "rexec-ready %s\n", digest)
 
 	payload, err := reader.line()
@@ -197,6 +267,7 @@ func (w *fakeWorker) converge(op worker.Op) (int, error) {
 	w.mu.Lock()
 	w.receipts[digest] = payload
 	w.installs++
+	w.entries = append(w.entries, entry)
 	w.mu.Unlock()
 	writef(op.Stdout, "rexec-status installed\n")
 	writef(op.Stdout, "rexec-receipt %s %s\n", digest, payload)
@@ -326,6 +397,71 @@ func TestRemoteRunActivatesTheConvergedEnvironment(t *testing.T) {
 	}
 	if !strings.Contains(stdout, filepath.Join(w.layout.Tools)) {
 		t.Errorf("stdout = %q, want the converged tool bin directory on PATH", stdout)
+	}
+}
+
+// The github-backed declaration the binless-layout tests converge, modelled on
+// the fd install observed on the worker. A declared checksum resolves it to the
+// declared_checksum mechanism, so the fixture publishes its receipt without
+// having to emit verification evidence.
+const (
+	binlessToolConfig  = "\"github:sharkdp/fd\" = { version = \"10.2.0\", checksum = \"sha256:" + binlessChecksumHex + "\" }\n"
+	binlessToolMiseKey = "github:sharkdp/fd"
+	binlessChecksumHex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+)
+
+// Every converged receipt contributes exactly one PATH entry, whichever store
+// layout it recorded — the bin directory when the receipt records has_bin, the
+// install directory itself otherwise.
+//
+// This pins the worker regression: yq and fd converged and were receipted, the
+// run reported one activated tool, and both remained unusable because
+// activation kept only bin paths.
+func TestActivationCoversEveryReceiptLayout(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "\n[tools]\ngo = \"1.26.5\"\n"+binlessToolConfig)
+	w := installFakeWorker(t)
+	w.layouts = map[string]storeLayout{
+		binlessToolMiseKey: {rel: "installs/github-sharkdp-fd/10.2.0", exe: "fd"},
+	}
+
+	if code := run([]string{"--shell", `printf '%s\n' "$PATH"`}); code != 0 {
+		t.Fatalf("exit status = %d, want 0", code)
+	}
+	stdout, _ := p.output()
+	remotePath, _, _ := strings.Cut(strings.TrimSpace(stdout), "\n")
+
+	want := w.pathEntries()
+	if len(want) != 2 {
+		t.Fatalf("the fixture converged %d identities, want 2: %v", len(want), want)
+	}
+	// The whole prepended prefix is compared, not just membership: it proves
+	// both that no receipt was dropped and that the entries keep the result's
+	// deterministic order.
+	if prefix := strings.Join(want, ":") + ":"; !strings.HasPrefix(remotePath, prefix) {
+		t.Errorf("remote PATH = %q, want it to start with %q", remotePath, prefix)
+	}
+}
+
+// A tool whose executable sits at the install root is invocable in the
+// activated environment, end to end through the transport.
+func TestBinlessToolIsInvocableRemotely(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "\n[tools]\n"+binlessToolConfig)
+	w := installFakeWorker(t)
+	w.layouts = map[string]storeLayout{
+		// The name is deliberately not a real command: nothing on the developer's
+		// PATH can answer for it, so only activation can make the run succeed.
+		binlessToolMiseKey: {rel: "installs/github-sharkdp-fd/10.2.0", exe: "rexec-binless-fixture"},
+	}
+
+	if code := run([]string{"--", "rexec-binless-fixture"}); code != 0 {
+		_, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0 (stderr %q)", code, stderr)
+	}
+	stdout, _ := p.output()
+	if !strings.Contains(stdout, "rexec-binless-fixture ran") {
+		t.Errorf("stdout = %q, want the binless tool's own output", stdout)
 	}
 }
 
@@ -997,30 +1133,61 @@ printf 'pytest args: %s\n' "$*"
 
 // ---- diagnostics ----
 
-// Exit 127 passes through unchanged, augmented with a diagnostic that names the
-// declared tool when the missing executable is one.
-func TestMissingRemoteToolIsReported(t *testing.T) {
+// Exit 127 passes through unchanged, augmented with a diagnostic that reports
+// only what the status proves and points at the declared tool when the command
+// named one.
+//
+// The forbidden strings pin the worker misreport: a shell expression that ran
+// fine and exited 127 from an inner lookup was reported as `"sh" was not found`,
+// which sent the operator after the one program that demonstrably existed.
+func TestExit127IsReportedWithoutBlamingTheWrongProgram(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		extra      string
-		command    string
+		args       []string
+		shim       string
 		wantAdvice bool
+		forbidden  []string
 	}{
-		{name: "undeclared tool", command: "rexec-absent-tool"},
-		{name: "declared tool", extra: "\n[tools]\ngo = \"1.26.5\"\n", command: "go", wantAdvice: true},
+		{
+			name:      "undeclared tool",
+			args:      []string{"--", "rexec-absent-tool"},
+			shim:      "rexec-absent-tool",
+			forbidden: []string{"was not found on"},
+		},
+		{
+			name:       "declared tool",
+			extra:      "\n[tools]\ngo = \"1.26.5\"\n",
+			args:       []string{"--", "go"},
+			shim:       "go",
+			wantAdvice: true,
+			forbidden:  []string{"was not found on"},
+		},
+		{
+			name: "shell expression whose inner lookup failed",
+			args: []string{"--shell", "rexec-absent-tool --version"},
+			shim: "rexec-absent-tool",
+			// The shell itself ran: naming it, in any phrasing, is the defect.
+			forbidden: []string{`"sh"`, "was not found on"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newInproc(t)
 			p.rootConfig(t, tc.extra)
 			installFakeWorker(t)
-			restrictCommand(t, p, tc.command)
+			restrictCommand(t, p, tc.shim)
 
-			if code := run([]string{"--", tc.command}); code != exitCommandNotFound {
+			if code := run(tc.args); code != exitCommandNotFound {
 				t.Errorf("exit status = %d, want %d", code, exitCommandNotFound)
 			}
 			_, stderr := p.output()
-			if !strings.Contains(stderr, "was not found on "+fakeHost) {
-				t.Errorf("stderr = %q, want the missing-tool diagnostic", stderr)
+			if !strings.Contains(stderr, "exited 127 on "+fakeHost) {
+				t.Errorf("stderr = %q, want the exit-127 diagnostic", stderr)
+			}
+			for _, forbidden := range tc.forbidden {
+				if strings.Contains(stderr, forbidden) {
+					t.Errorf("stderr = %q, must not claim %q", stderr, forbidden)
+				}
 			}
 			if advised := strings.Contains(stderr, "declared in [tools]"); advised != tc.wantAdvice {
 				t.Errorf("stderr = %q: declared-tool advice = %v, want %v", stderr, advised, tc.wantAdvice)
