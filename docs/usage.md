@@ -2,7 +2,7 @@
 
 ## NAME
 
-`rexec` — run a repository's own commands on the `worker` host, transparently, with local fallback.
+`rexec` — run a repository's own commands on the `rexec` host, transparently, with local fallback.
 
 ## SYNOPSIS
 
