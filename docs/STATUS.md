@@ -2,7 +2,7 @@
 
 ## Current snapshot
 
-- `rexec` v0.1.2 is released via the self-hosted release workflow; linux-amd64/darwin-arm64 binaries and `SHA256SUMS` are verified.
+- `rexec` v0.1.3 is released via the self-hosted workflow; linux-amd64/darwin-arm64 binaries and `SHA256SUMS` are verified.
 - The full CLI and failure matrix is live-verified on `rexec` (Debian 13, 40 CPUs), including provisioning, transport loss, logging, and cleanup.
 - Installed for use: `laptop` has `~/.local/bin/rexec` symlinked to this repo's `bin/rexec` (clone+symlink install model).
 - Twelve `internal/*` packages plus `cmd/rexec` implement the full CLI surface; see `docs/handoff/architecture.md`.
@@ -16,10 +16,10 @@
 - `docs/specs/remote-execution.md` is a living specification with AC-34 updated for append-only, correlated diagnostics and expanded history records.
 - No canonical Project Spec conversion has started; `docs/usage.md` documents the built CLI.
 - AC-32 Debian parity is live-verified (apt install of ccache on a Debian 13 target); all acceptance criteria now pass on live hardware.
-- Unreleased review fixes harden SSH/config boundaries, canonical path containment, execution logs, cancellation, and concurrent logging.
+- Released review fixes harden SSH/config boundaries, canonical path containment, execution logs, cancellation, and concurrent logging.
 - A full-codebase Go style review closed twelve findings; the stuttering `remote.RemoteCommand` is now `remote.Command`.
 - `golangci-lint` enables `modernize`, so the Go gate covers `min`/`max`, `maps.Copy`, and `strings.SplitSeq` idioms.
 - Runnable `Example` functions document `shell.Quote`, `parallel.Transform`, `safety.ValidateUnderRoot`, and `ValidateRelativeArtifact`.
 - `doctor` parses `/etc/os-release` instead of sourcing it, so no rexec path evaluates remote file content as shell.
 - The built-in host and generated config default to `rexec`; `docs/usage.md` and embedded help match the live-tested behavior.
-- A fresh binary passed the full Go gate and live E2E matrix; the final clean-version rebuild follows this change's commit.
+- The installed clean `v0.1.3` binary passed a final live `rexec` smoke and doctor check after the full dirty-tree E2E matrix.
