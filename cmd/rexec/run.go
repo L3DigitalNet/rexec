@@ -63,65 +63,6 @@ var newWorkerTransport = func(c *remote.Client) worker.Transport {
 // shorten the deadline; production uses the specified bounds.
 var convergeParams = worker.DefaultConvergeParams()
 
-// cmdRun is the entry point the pre-cutover router in main.go still calls.
-//
-// It exists only to bridge the v0.1 parser to the target lifecycle until the
-// management cutover switches dispatch onto parseTarget. Legacy-only intent
-// that the old parser still accepts is rejected here with the removed-flag
-// guidance rather than being honored: `--local` must never reach a local start,
-// and `--remote-only` must not imply that remote-only is optional.
-//
-// After the router flip, call [cmdRunTarget] directly.
-func cmdRun(ctx context.Context, inv invocation) (int, error) {
-	target, err := targetFromLegacy(inv)
-	if err != nil {
-		return exitUsage, err
-	}
-	return cmdRunTarget(ctx, target)
-}
-
-// targetFromLegacy converts a v0.1 parse result into the target invocation,
-// refusing every option the hard cut removed.
-func targetFromLegacy(inv invocation) (targetInvocation, error) {
-	for _, removed := range []struct {
-		set  bool
-		name string
-	}{
-		{inv.opts.local, "local"},
-		{inv.opts.remoteOnly, "remote-only"},
-		{inv.opts.configRepo, "repo"},
-	} {
-		if removed.set {
-			return targetInvocation{}, usagef("option --%s was removed in rexec v0.2: %s", removed.name, removedFlags[removed.name])
-		}
-	}
-	return targetInvocation{
-		sub:    inv.sub,
-		action: inv.action,
-		topic:  inv.topic,
-		argv:   inv.argv,
-		opts: targetOptions{
-			jobs:           inv.opts.jobs,
-			jobsSet:        inv.opts.jobsSet,
-			noAutoParallel: inv.opts.noAutoParallel,
-			env:            inv.opts.env,
-			pull:           inv.opts.pull,
-			noWait:         inv.opts.noWait,
-			shell:          inv.opts.shell,
-			shellSet:       inv.opts.shellSet,
-			version:        inv.opts.version,
-			verbose:        inv.opts.verbose,
-			veryVerbose:    inv.opts.veryVerbose,
-			help:           inv.opts.help,
-			setupCheck:     inv.opts.setupCheck,
-			setupUpgrade:   inv.opts.setupUpgrade,
-			cleanCache:     inv.opts.cleanCache,
-			cleanAll:       inv.opts.cleanAll,
-			configForce:    inv.opts.configForce,
-		},
-	}, nil
-}
-
 // commandArgv is the argv the caller asked for, before any parallelism
 // rewriting. Shell mode is expressed as an explicit `sh -c` argv so that both
 // modes carry one representation, and the expression stays a single argument

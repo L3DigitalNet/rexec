@@ -1,13 +1,11 @@
 package main
 
 import (
-	"context"
 	"log/slog"
 	"os"
 	"time"
 
 	"github.com/L3DigitalNet/remote-execution/internal/config"
-	"github.com/L3DigitalNet/remote-execution/internal/remote"
 	"github.com/L3DigitalNet/remote-execution/internal/runlog"
 	"github.com/L3DigitalNet/remote-execution/internal/worker"
 )
@@ -23,8 +21,8 @@ import (
 // The recorder is attached after workspace discovery, because the log lives at
 // the repository root and nothing before discovery knows where that is. The few
 // diagnostics emitted before attachment (workspace discovery itself) therefore
-// reach the terminal but not diagnostics.log, which is why cmdRun re-states the
-// run's identity immediately after attaching.
+// reach the terminal but not diagnostics.log, which is why cmdRunTarget
+// re-states the run's identity immediately after attaching.
 type runRecorder struct {
 	logger  *runlog.Logger
 	file    *os.File
@@ -86,83 +84,6 @@ func (o targetOptions) logLevel() slog.Level {
 	default:
 		return slog.LevelWarn
 	}
-}
-
-// newManageRecorder prepares logging for one management subcommand.
-//
-// The management commands are logged for the same reason a run is (spec §19.2):
-// "why did `rexec sync` fail on that machine last week" is answerable only from
-// the diagnostics the run left behind. The record's mode names the subcommand,
-// and the argv is reconstructed from the parsed invocation rather than from
-// os.Args so that no flag value — an --env entry above all — can reach a file
-// that lives in a working tree.
-func newManageRecorder(a *app, inv invocation, mode string) *runRecorder {
-	return newRecorderIn(recorderEnv{
-		repoRoot:     a.ws.Root,
-		relDir:       a.ws.RelDir,
-		workspaceID:  a.id,
-		host:         a.cfg.Host,
-		invocationID: runlog.NewInvocationID(),
-		logging: config.LoggingPolicy{
-			Enabled:         a.cfg.Logging.Enabled,
-			HistoryMaxBytes: a.cfg.Logging.HistoryMaxBytes,
-		},
-		level: inv.opts.logLevel(),
-	}, runlog.Record{Mode: mode, Argv: manageArgv(inv)})
-}
-
-// manageArgv describes a management invocation as the subcommand plus the
-// switches that changed what it did. Only valueless flags appear, so the record
-// carries no user-supplied string.
-func manageArgv(inv invocation) []string {
-	argv := []string{"rexec", inv.sub}
-	if inv.action != "" {
-		argv = append(argv, inv.action)
-	}
-	for _, f := range []struct {
-		set  bool
-		name string
-	}{
-		{inv.opts.setupCheck, "--check"},
-		{inv.opts.setupUpgrade, "--upgrade"},
-		{inv.opts.cleanCache, "--cache"},
-		{inv.opts.cleanAll, "--all"},
-		{inv.opts.noWait, "--no-wait"},
-	} {
-		if f.set {
-			argv = append(argv, f.name)
-		}
-	}
-	return argv
-}
-
-// runRecorded wraps a management subcommand in the same best-effort logging a
-// run gets: the workspace is discovered once, the recorder owns diagnostics.log for
-// the command's duration, and exactly one history record is appended with the
-// status the caller sees.
-func runRecorded(ctx context.Context, inv invocation, mode string, body func(context.Context, *app, *runRecorder) (int, error)) (int, error) {
-	a, err := newApp()
-	if err != nil {
-		if a != nil {
-			rec := newManageRecorder(a, inv, mode)
-			rec.enterPhase("configuration")
-			rec.finish(remote.ExitClientFailure, err)
-			rec.close()
-		}
-		// Discovery failures have no repository root where evidence could live.
-		return remote.ExitClientFailure, err
-	}
-
-	rec := newManageRecorder(a, inv, mode)
-	defer rec.close()
-	rec.enterPhase(mode)
-	// Restated after the recorder attaches, for the same reason cmdRun does it:
-	// workspace discovery necessarily precedes the log it would be written to.
-	slog.Debug(mode, "host", a.cfg.Host, "workspace_id", a.id, "repo_root", a.ws.Root)
-
-	code, err := body(ctx, a, rec)
-	rec.finish(code, err)
-	return code, err
 }
 
 // recorderEnv is the identity and logging policy one record needs, independent
