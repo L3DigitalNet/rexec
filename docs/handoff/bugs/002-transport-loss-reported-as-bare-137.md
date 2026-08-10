@@ -16,7 +16,7 @@ A signal-killed local fallback command still returns `128+N`, and a signal-kille
 
 ## Verification
 
-Re-verified live on `worker` 2026-08-09: SIGKILLing the `ssh` child now produces exit `23` with the completion-unknown diagnostic, no local re-run, and no artifact pull. See spec `docs/specs/remote-execution.md` AC-13 and the exit-code table (around line 879).
+Re-verified live on `worker` 2026-08-09: SIGKILLing the `ssh` child now produces exit `23` with the completion-unknown diagnostic, no local re-run, and no artifact pull. The target contract is `SPEC-IUFN:FR-011` in `docs/specs/rexec-tool.md`.
 
 ## Lesson
 

@@ -4,4 +4,6 @@
 
 | Artifact | Status | Purpose |
 | --- | --- | --- |
-| `docs/specs/remote-execution.md` | Living implementation specification (AC-30..35 added, per-criterion live-verification status) | Defines `rexec`, its remote-execution model, safety boundaries, and v1 scope. |
+| `docs/designs/2026-08-09-lxc-toolchain-environments-design.md` | Approved | Source design for the hard-cut tool and worker contracts. |
+| `docs/specs/rexec-tool.md` (`SPEC-IUFN`) | Review | Target CLI, config, sync, execution, diagnostics, and migration contract. |
+| `docs/specs/rexec-worker-lxc.md` (`SPEC-8T82`) | Review | Target Debian LXC baseline, exact-tool store, capacity, and recovery contract. |

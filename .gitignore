@@ -37,6 +37,9 @@ go.work.sum
 # Orchestration scratch directory.
 .workflow/
 
+# Design and implementation pipeline working state.
+/.project-pipeline/
+
 # Distributable binaries produced by `make go-release-build`.
 dist/
 

@@ -13,8 +13,8 @@
 - The race-enabled suite is green; package coverage ranges from 81.2% (`internal/runlog`) to 100%.
 - legacy tooling 5.17.0 is adopted with ADR, Markdown Tooling, Project Spec, CLI Documentation, and maintainer handoff.
 - The Go tooling lane uses Go 1.26.5, Make targets, golangci-lint 2.12.2, and govulncheck 1.6.0.
-- `docs/specs/remote-execution.md` is a living specification with AC-34 updated for append-only, correlated diagnostics and expanded history records.
-- No canonical Project Spec conversion has started; `docs/usage.md` documents the built CLI.
+- `docs/specs/rexec-tool.md` and `docs/specs/rexec-worker-lxc.md` are canonical Standard-profile target specifications in review.
+- The legacy single-file specification is fully superseded; `docs/usage.md` still documents the built v0.1.3 CLI.
 - AC-32 Debian parity is live-verified (apt install of ccache on a Debian 13 target); all acceptance criteria now pass on live hardware.
 - Released review fixes harden SSH/config boundaries, canonical path containment, execution logs, cancellation, and concurrent logging.
 - A full-codebase Go style review closed twelve findings; the stuttering `remote.RemoteCommand` is now `remote.Command`.
@@ -23,3 +23,6 @@
 - `doctor` parses `/etc/os-release` instead of sourcing it, so no rexec path evaluates remote file content as shell.
 - The built-in host and generated config default to `rexec`; `docs/usage.md` and embedded help match the live-tested behavior.
 - The installed clean `v0.1.3` binary passed a final live `rexec` smoke and doctor check after the full dirty-tree E2E matrix.
+- `docs/designs/2026-08-09-lxc-toolchain-environments-design.md` is approved and formalized by the two target specifications.
+- The target selects mandatory root config, remote-only execution, pinned mise, shared exact tools, and diagnostic dependency/Git boundaries.
+- The target is not implemented; usage documentation, worker baseline, CLI, and adopting repository configs remain on the v0.1.3 contract.

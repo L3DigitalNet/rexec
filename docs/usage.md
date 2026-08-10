@@ -14,7 +14,7 @@ rexec <subcommand> [options]
 
 ## DESCRIPTION
 
-`rexec` finds the Git repository containing the current directory, synchronizes it to `rexec` over `rsync`, runs the given command there over `ssh`, streams its output back, and normally exits with the requested command's own exit code. If a successful command's required artifact cannot be pulled, `rexec` exits `24`; if the command already failed, its status is retained and both problems are reported. When the remote host is unavailable it falls back to running the command locally unless `--remote-only` is given or `fallback_to_local` is disabled. See `docs/specs/remote-execution.md` for the full specification this implementation follows.
+`rexec` finds the Git repository containing the current directory, synchronizes it to `rexec` over `rsync`, runs the given command there over `ssh`, streams its output back, and normally exits with the requested command's own exit code. If a successful command's required artifact cannot be pulled, `rexec` exits `24`; if the command already failed, its status is retained and both problems are reported. When the remote host is unavailable it falls back to running the command locally unless `--remote-only` is given or `fallback_to_local` is disabled. This page describes released v0.1.3 behavior; the target hard-cut behavior is specified in `docs/specs/rexec-tool.md` and `docs/specs/rexec-worker-lxc.md`.
 
 ## PREREQUISITES
 
@@ -373,4 +373,4 @@ Logging is best-effort: if the log cannot be written — an unwritable repositor
 
 ## SEE ALSO
 
-`rexec --help` and `rexec help <topic>` (the manual embedded in the binary), `docs/specs/remote-execution.md` (full specification), `docs/handoff/architecture.md` (package structure).
+`rexec --help` and `rexec help <topic>` (the manual embedded in the binary), `docs/specs/rexec-tool.md` and `docs/specs/rexec-worker-lxc.md` (target specifications), `docs/handoff/architecture.md` (package structure).

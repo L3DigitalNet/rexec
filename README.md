@@ -56,7 +56,7 @@ rexec -- uv run pytest
 
 `rexec --help` prints the complete manual, and `rexec help <topic>` covers `config`, `ignore`, `parallel`, `caches`, `logging`, and `exit-codes`; the binary carries its own documentation.
 
-See `docs/usage.md` for the full CLI reference (flags, subcommands, configuration layers, exit codes) and `docs/specs/remote-execution.md` for the specification this implementation follows.
+See `docs/usage.md` for the released v0.1.3 CLI reference. The target hard-cut contract is split between `docs/specs/rexec-tool.md` and `docs/specs/rexec-worker-lxc.md`.
 
 ## Development
 
