@@ -2,10 +2,14 @@ package main
 
 import (
 	"errors"
+	"flag"
 	"log/slog"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
+
+	"github.com/L3DigitalNet/remote-execution/internal/config"
 )
 
 func TestParseRunForms(t *testing.T) {
@@ -283,6 +287,399 @@ func TestParseSubcommandKeepsGlobalFlags(t *testing.T) {
 			}
 			if !optionsEqual(got.opts, tc.want) {
 				t.Errorf("opts = %+v, want %+v", got.opts, tc.want)
+			}
+		})
+	}
+}
+
+// TestTargetParserAcceptsTheRunSurface pins the run-mode inventory of IR-001.
+func TestTargetParserAcceptsTheRunSurface(t *testing.T) {
+	t.Parallel()
+
+	inv, err := parseTarget([]string{
+		"-v", "--jobs", "4", "--no-auto-parallel",
+		"--env", "A=1", "--env", "B=2",
+		"--pull", "dist/report.xml", "--pull", "coverage",
+		"--no-wait", "--", "make", "-C", "sub", "test",
+	})
+	if err != nil {
+		t.Fatalf("parseTarget: %v", err)
+	}
+	if !inv.isRun() {
+		t.Fatalf("invocation is not a run: sub=%q", inv.sub)
+	}
+	if got, want := strings.Join(inv.argv, " "), "make -C sub test"; got != want {
+		t.Errorf("argv = %q, want %q", got, want)
+	}
+	if !inv.opts.jobsSet || inv.opts.jobs != 4 || !inv.opts.noAutoParallel || !inv.opts.noWait || !inv.opts.verbose {
+		t.Errorf("options = %+v, want the declared run options", inv.opts)
+	}
+	if len(inv.opts.env) != 2 || len(inv.opts.pull) != 2 {
+		t.Errorf("repeatable options = env %v pull %v, want both repeated twice", inv.opts.env, inv.opts.pull)
+	}
+
+	shellInv, err := parseTarget([]string{"--shell", "make test | tee log"})
+	if err != nil {
+		t.Fatalf("parseTarget --shell: %v", err)
+	}
+	if !shellInv.opts.shellSet || shellInv.opts.shell != "make test | tee log" {
+		t.Errorf("shell invocation = %+v, want the expression preserved verbatim", shellInv.opts)
+	}
+
+	versionInv, err := parseTarget([]string{"--version"})
+	if err != nil {
+		t.Fatalf("parseTarget --version: %v", err)
+	}
+	if !versionInv.opts.version {
+		t.Error("--version did not set the version option")
+	}
+}
+
+// TestTargetParserSubcommandInventory pins every retained subcommand and its
+// mode-specific options, including the `config show` operation v0.1 lacked.
+func TestTargetParserSubcommandInventory(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		args       []string
+		wantSub    string
+		wantAction string
+		check      func(t *testing.T, inv targetInvocation)
+	}{
+		{args: []string{"setup"}, wantSub: "setup"},
+		{args: []string{"setup", "--check"}, wantSub: "setup", check: func(t *testing.T, inv targetInvocation) {
+			if !inv.opts.setupCheck {
+				t.Error("setup --check did not set setupCheck")
+			}
+		}},
+		{args: []string{"setup", "--upgrade"}, wantSub: "setup", check: func(t *testing.T, inv targetInvocation) {
+			if !inv.opts.setupUpgrade {
+				t.Error("setup --upgrade did not set setupUpgrade")
+			}
+		}},
+		{args: []string{"doctor"}, wantSub: "doctor"},
+		{args: []string{"sync", "--no-wait"}, wantSub: "sync", check: func(t *testing.T, inv targetInvocation) {
+			if !inv.opts.noWait {
+				t.Error("sync --no-wait did not set noWait")
+			}
+		}},
+		{args: []string{"path"}, wantSub: "path"},
+		{args: []string{"clean", "--cache"}, wantSub: "clean"},
+		{args: []string{"clean", "--all", "--no-wait"}, wantSub: "clean"},
+		{args: []string{"config", "init"}, wantSub: "config", wantAction: "init"},
+		{args: []string{"config", "init", "--force"}, wantSub: "config", wantAction: "init", check: func(t *testing.T, inv targetInvocation) {
+			if !inv.opts.configForce {
+				t.Error("config init --force did not set configForce")
+			}
+		}},
+		{args: []string{"config", "show"}, wantSub: "config", wantAction: "show"},
+		{args: []string{"help"}, wantSub: "help"},
+	}
+
+	for _, tc := range cases {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			t.Parallel()
+			inv, err := parseTarget(tc.args)
+			if err != nil {
+				t.Fatalf("parseTarget(%v): %v", tc.args, err)
+			}
+			if inv.sub != tc.wantSub {
+				t.Errorf("sub = %q, want %q", inv.sub, tc.wantSub)
+			}
+			if inv.action != tc.wantAction {
+				t.Errorf("action = %q, want %q", inv.action, tc.wantAction)
+			}
+			if tc.check != nil {
+				tc.check(t, inv)
+			}
+		})
+	}
+}
+
+// TestTargetParserGlobalOptionScope pins that -v/-vv/-h are valid everywhere,
+// which is the half of IR-001 a per-subcommand flag set most easily loses.
+func TestTargetParserGlobalOptionScope(t *testing.T) {
+	t.Parallel()
+
+	for _, sub := range targetSubcommands {
+		// `config` is the one subcommand that also requires an action word, so
+		// its cases carry the read-only one.
+		tail := []string{sub}
+		if sub == "config" {
+			tail = []string{sub, "show"}
+		}
+		for _, args := range [][]string{
+			append([]string{"-v"}, tail...),
+			append(append([]string{}, tail...), "-v"),
+			append([]string{"-vv"}, tail...),
+			append(append([]string{}, tail...), "-vv"),
+		} {
+			inv, err := parseTarget(args)
+			if err != nil {
+				t.Fatalf("parseTarget(%v): %v", args, err)
+			}
+			if !inv.opts.verbose && !inv.opts.veryVerbose {
+				t.Errorf("parseTarget(%v) recorded no verbosity: %+v", args, inv.opts)
+			}
+		}
+		inv, err := parseTarget(append(append([]string{}, tail...), "--help"))
+		if err != nil {
+			t.Fatalf("parseTarget(%v --help): %v", sub, err)
+		}
+		if !inv.opts.help {
+			t.Errorf("parseTarget(%q --help) did not request help", sub)
+		}
+	}
+
+	inv, err := parseTarget([]string{"-vv", "--", "true"})
+	if err != nil {
+		t.Fatalf("parseTarget run -vv: %v", err)
+	}
+	if !inv.opts.veryVerbose {
+		t.Error("run mode did not accept the global -vv option")
+	}
+}
+
+// TestTargetParserRejectsRemovedSurface is the hard-cut guard: each removed
+// option must fail with guidance rather than be silently ignored or accepted.
+func TestTargetParserRejectsRemovedSurface(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		args        []string
+		wantMessage string
+	}{
+		{args: []string{"--local", "--", "true"}, wantMessage: "local"},
+		{args: []string{"--remote-only", "--", "true"}, wantMessage: "remote-only"},
+		{args: []string{"--no-fallback", "--", "true"}, wantMessage: "fallback"},
+		{args: []string{"--fallback-to-local", "--", "true"}, wantMessage: "fallback"},
+		{args: []string{"config", "init", "--repo"}, wantMessage: "root .rexec.toml"},
+		{args: []string{"config", "init", "--user"}, wantMessage: "user-level"},
+		{args: []string{"--local", "doctor"}, wantMessage: "local"},
+	}
+
+	for _, tc := range cases {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			t.Parallel()
+			_, err := parseTarget(tc.args)
+			if err == nil {
+				t.Fatalf("parseTarget(%v) succeeded; the option is removed", tc.args)
+			}
+			var ue *usageError
+			if !errors.As(err, &ue) {
+				t.Errorf("error %v is not a *usageError", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantMessage) {
+				t.Errorf("error %q does not explain the removal (want %q)", err.Error(), tc.wantMessage)
+			}
+		})
+	}
+}
+
+// TestTargetParserRejectsOutOfScopeOptions pins that a mode-specific option
+// outside its named mode fails instead of being ignored.
+func TestTargetParserRejectsOutOfScopeOptions(t *testing.T) {
+	t.Parallel()
+
+	cases := [][]string{
+		{"--jobs", "2", "doctor"},
+		{"doctor", "--jobs", "2"},
+		{"--pull", "dist", "doctor"},
+		{"--env", "A=1", "path"},
+		{"--no-wait", "doctor"},
+		{"--check", "--", "true"},
+		{"--cache", "--", "true"},
+		{"sync", "--cache"},
+		{"clean", "--check"},
+		{"path", "--force"},
+		{"--shell", "true", "doctor"},
+		{"--no-auto-parallel", "path"},
+	}
+
+	for _, args := range cases {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			t.Parallel()
+			if _, err := parseTarget(args); err == nil {
+				t.Fatalf("parseTarget(%v) succeeded; the option is out of scope", args)
+			}
+		})
+	}
+}
+
+// TestTargetParserRejectsAmbiguousRunRequests keeps the argv/shell boundary and
+// the value rules the flag package cannot express.
+func TestTargetParserRejectsAmbiguousRunRequests(t *testing.T) {
+	t.Parallel()
+
+	cases := [][]string{
+		{},
+		{"--"},
+		{"--shell", "make", "--", "make"},
+		{"--shell", "   "},
+		{"--jobs", "0", "--", "true"},
+		{"--jobs", "-1", "--", "true"},
+		{"--env", "NOTANASSIGNMENT", "--", "true"},
+		{"--env", "BAD NAME=1", "--", "true"},
+		{"--pull", "../escape", "--", "true"},
+		{"--pull", "/etc/passwd", "--", "true"},
+		{"setup", "--check", "--upgrade"},
+		{"clean", "--cache", "--all"},
+		{"config"},
+		{"config", "reload"},
+		{"help", "nonexistent-topic"},
+		{"nonsense"},
+		{"doctor", "extra"},
+	}
+
+	for _, args := range cases {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			t.Parallel()
+			if _, err := parseTarget(args); err == nil {
+				t.Fatalf("parseTarget(%v) succeeded; want a usage rejection", args)
+			}
+		})
+	}
+}
+
+// TestTargetFlagsAreNotSilentlyAccepted proves the target flag sets register no
+// removed option, so an accidental re-addition fails here rather than in help.
+func TestTargetFlagsAreNotSilentlyAccepted(t *testing.T) {
+	t.Parallel()
+
+	var o targetOptions
+	sets := []*flag.FlagSet{newTargetGlobalFlagSet(&o)}
+	for _, sub := range targetSubcommands {
+		fs, ok := newTargetSubcommandFlagSet(sub, &o)
+		if !ok {
+			t.Fatalf("newTargetSubcommandFlagSet(%q) reported an unknown subcommand", sub)
+		}
+		sets = append(sets, fs)
+	}
+	for _, fs := range sets {
+		fs.VisitAll(func(f *flag.Flag) {
+			if _, removed := removedFlags[f.Name]; removed {
+				t.Errorf("flag set %q registers removed flag -%s", fs.Name(), f.Name)
+			}
+		})
+	}
+}
+
+// TestOutcomeTaxonomy pins every rexec status/reason pair and the pass-through
+// rule for the statuses a completed command can share with them (OQ-002).
+func TestOutcomeTaxonomy(t *testing.T) {
+	t.Parallel()
+
+	want := map[outcomeReason]int{
+		reasonUsage:                      statusUsage,
+		reasonCheckDrift:                 statusCheckDrift,
+		reasonWorkerUnavailable:          statusWorkerUnavailable,
+		reasonClientConfig:               statusClientOrCancelled,
+		reasonPreCommandCancelled:        statusClientOrCancelled,
+		reasonSyncFailure:                statusSyncFailure,
+		reasonCompletionUnknown:          statusCompletionUnknown,
+		reasonCompletionUnknownCancelled: statusCompletionUnknown,
+		reasonPullFailure:                statusPullOnly,
+		reasonPullCancelled:              statusPullOnly,
+		reasonSetupUnsatisfied:           statusSetupUnsatisfied,
+	}
+	for reason, wantStatus := range want {
+		got, ok := statusForReason(reason)
+		if !ok {
+			t.Errorf("statusForReason(%q) reported no fixed status", reason)
+			continue
+		}
+		if got != wantStatus {
+			t.Errorf("statusForReason(%q) = %d, want %d", reason, got, wantStatus)
+		}
+	}
+
+	if _, ok := statusForReason(reasonCommandExit); ok {
+		t.Error("statusForReason(command_exit) claimed a fixed status; the command owns it")
+	}
+
+	// Numeric values rexec also uses for its own failures must survive as the
+	// command's own result, disambiguated only by the reason.
+	for _, status := range []int{0, 1, 2, 3, 20, 21, 22, 23, 24, 25, 127, 137} {
+		gotStatus, gotReason := commandOutcome(status)
+		if gotStatus != status {
+			t.Errorf("commandOutcome(%d) status = %d, want it unchanged", status, gotStatus)
+		}
+		if gotReason != reasonCommandExit {
+			t.Errorf("commandOutcome(%d) reason = %q, want %q", status, gotReason, reasonCommandExit)
+		}
+	}
+}
+
+// TestTargetEffectiveJobsPrecedence pins FR-018: flag over configuration over
+// detection, with probe failure degrading the optimization rather than the run.
+func TestTargetEffectiveJobsPrecedence(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		opts       targetOptions
+		cfg        config.ExecutionPolicy
+		detected   int
+		detectedOK bool
+		want       jobsDecision
+	}{
+		{
+			name:       "flag outranks configuration and detection",
+			opts:       targetOptions{jobs: 3, jobsSet: true},
+			cfg:        config.ExecutionPolicy{Jobs: 8, AutoParallel: true},
+			detected:   16,
+			detectedOK: true,
+			want:       jobsDecision{Count: 3, ExportJobs: true, RewriteArgv: true},
+		},
+		{
+			name:       "configuration outranks detection",
+			cfg:        config.ExecutionPolicy{Jobs: 8, AutoParallel: true},
+			detected:   16,
+			detectedOK: true,
+			want:       jobsDecision{Count: 8, ExportJobs: true, RewriteArgv: true},
+		},
+		{
+			name:       "detection is the fallback",
+			cfg:        config.ExecutionPolicy{AutoParallel: true},
+			detected:   16,
+			detectedOK: true,
+			want:       jobsDecision{Count: 16, ExportJobs: true, RewriteArgv: true},
+		},
+		{
+			name: "failed detection leaves the variable unset and disables rewriting",
+			cfg:  config.ExecutionPolicy{AutoParallel: true},
+			want: jobsDecision{},
+		},
+		{
+			name:       "failed detection still honors an explicit count",
+			opts:       targetOptions{jobs: 2, jobsSet: true},
+			cfg:        config.ExecutionPolicy{AutoParallel: true},
+			detectedOK: false,
+			want:       jobsDecision{Count: 2, ExportJobs: true, RewriteArgv: true},
+		},
+		{
+			name:       "--no-auto-parallel suppresses rewriting but not the variable",
+			opts:       targetOptions{noAutoParallel: true},
+			cfg:        config.ExecutionPolicy{Jobs: 4, AutoParallel: true},
+			detected:   16,
+			detectedOK: true,
+			want:       jobsDecision{Count: 4, ExportJobs: true, RewriteArgv: false},
+		},
+		{
+			name:       "configured auto_parallel=false suppresses rewriting",
+			cfg:        config.ExecutionPolicy{Jobs: 4},
+			detected:   16,
+			detectedOK: true,
+			want:       jobsDecision{Count: 4, ExportJobs: true, RewriteArgv: false},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := targetEffectiveJobs(tc.opts, tc.cfg, tc.detected, tc.detectedOK)
+			if got != tc.want {
+				t.Errorf("targetEffectiveJobs = %+v, want %+v", got, tc.want)
 			}
 		})
 	}

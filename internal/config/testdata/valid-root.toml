@@ -1,0 +1,51 @@
+# Schema-1 contract fixture: every section this release accepts, using one
+# declaration per backend class so the round-trip test also pins canonical
+# identity and verification mechanism for all of them.
+schema = 1
+
+[remote]
+host = "rexec"
+
+[ssh]
+batch_mode = true
+connect_timeout_seconds = 7
+server_alive_interval_seconds = 20
+server_alive_count_max = 4
+
+[tools]
+go = "1.26.5"
+node = "22.11.0"
+python = "3.13.1"
+ruby = "3.4.1"
+rust = "1.83.0"
+"aqua:cli/cli" = { version = "2.62.0", verify = "cosign" }
+"github:jqlang/jq" = { version = "1.7.1", checksum = "sha256:5942c9b0934e510ee61eb3e30273f1b3fe2590df93933a93d7c58b81d19c8ff5" }
+"cargo:ripgrep" = "14.1.1"
+"npm:typescript" = "5.7.2"
+"pipx:ruff" = "0.8.4"
+"go:golang.org/x/tools/cmd/goimports" = "0.28.0"
+"gem:rubocop" = "1.69.2"
+"http:shellcheck" = { version = "0.10.0", url = "https://example.invalid/shellcheck-0.10.0.tar.xz", checksum = "sha256:1f9f1b0aa77e2f8f4bfd2e1a04d99d3a2e9a9b6a2f1d6d4de8d0f7f3aeb1cf2d" }
+
+[provision.debian]
+packages = ["build-essential", "pkg-config"]
+
+[project.requirements]
+"node_modules" = { remedy = "npm ci" }
+".venv" = { remedy = "uv sync" }
+
+[env]
+UV_CACHE_DIR = "{remote_cache}/uv"
+
+[sync]
+exclude = ["dist/", "/coverage"]
+max_passes = 4
+lock_wait = false
+
+[logging]
+enabled = true
+history_max_bytes = 1048576
+
+[execution]
+jobs = 6
+auto_parallel = false

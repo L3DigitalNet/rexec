@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 
+	"github.com/L3DigitalNet/remote-execution/internal/config"
 	"github.com/L3DigitalNet/remote-execution/internal/safety"
 )
 
@@ -436,6 +437,488 @@ func isShellName(name string) bool {
 		}
 	}
 	return true
+}
+
+// ---- v0.2 target surface (target-cli-v1, exit-reason-map-v1) ----
+//
+// Everything below is the frozen target CLI and outcome contract. It exists
+// beside the v0.1 parser above only until the lifecycle and management cutover
+// switches dispatch onto it; the legacy parser keeps `--local`,
+// `--remote-only` and `config init --repo` alive for code that has not been
+// cut over yet and carries no authority. Nothing here may grow a removed
+// surface back: the removed-flag table is a contract, not a convenience.
+
+// targetOptions holds every option the target CLI accepts. The removed
+// fallback and user-config controls have no field, so no consumer can reach
+// them by accident.
+type targetOptions struct {
+	jobs           int
+	jobsSet        bool
+	noAutoParallel bool
+	env            []string
+	pull           []string
+	noWait         bool
+	shell          string
+	shellSet       bool
+	version        bool
+
+	verbose     bool
+	veryVerbose bool
+	help        bool
+
+	setupCheck   bool
+	setupUpgrade bool
+	cleanCache   bool
+	cleanAll     bool
+	configForce  bool
+}
+
+// targetInvocation is one parsed target command line.
+type targetInvocation struct {
+	// sub is the subcommand name, empty for a run invocation.
+	sub string
+
+	// action is the word a subcommand requires, such as the "show" in
+	// `rexec config show`.
+	action string
+
+	// topic is the optional argument of `rexec help <topic>`.
+	topic string
+
+	// argv is the requested command from `--`; a shell invocation carries its
+	// expression in opts.shell instead.
+	argv []string
+
+	opts targetOptions
+}
+
+func (inv targetInvocation) isRun() bool { return inv.sub == "" }
+
+// targetSubcommands is the complete target subcommand inventory (IR-001).
+var targetSubcommands = []string{"setup", "doctor", "sync", "path", "clean", "config", "help"}
+
+// removedFlags names each v0.1 option the hard cut deletes, with the guidance
+// its rejection must carry. They are matched before flag parsing so the error
+// explains the removal instead of the flag package's bare "not defined": a
+// caller whose script still passes --local needs to know rexec no longer has a
+// local path at all, not that a name was misspelled.
+var removedFlags = map[string]string{
+	"local":             "rexec has no local execution path in v0.2; run the command directly to execute it locally",
+	"remote-only":       "remote-only execution is now the only rexec policy, so the flag has no meaning",
+	"fallback":          "automatic local fallback is removed; a worker failure now fails the invocation",
+	"no-fallback":       "automatic local fallback is removed; a worker failure now fails the invocation",
+	"fallback-to-local": "automatic local fallback is removed; a worker failure now fails the invocation",
+	"repo":              "`rexec config init` writes only the root .rexec.toml, so --repo is redundant",
+	"user":              "there is no user-level rexec configuration in v0.2",
+}
+
+// registerTargetCommon registers the global options, which IR-001 makes valid
+// in run mode and on every subcommand alike.
+func registerTargetCommon(fs *flag.FlagSet, o *targetOptions) {
+	fs.BoolVar(&o.verbose, "v", false, "info-level diagnostics")
+	fs.BoolVar(&o.veryVerbose, "vv", false, "debug-level diagnostics")
+}
+
+// newTargetGlobalFlagSet builds the run-mode flag set: global options plus the
+// options IR-001 scopes to a run invocation.
+func newTargetGlobalFlagSet(o *targetOptions) *flag.FlagSet {
+	fs := flag.NewFlagSet("rexec", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	registerTargetCommon(fs, o)
+	fs.IntVar(&o.jobs, "jobs", 0, "remote job count")
+	fs.BoolVar(&o.noAutoParallel, "no-auto-parallel", false, "do not rewrite argv")
+	fs.Var((*stringList)(&o.env), "env", "forward NAME=value remotely")
+	fs.StringVar(&o.shell, "shell", "", "remote shell expression")
+	fs.Var((*stringList)(&o.pull), "pull", "artifact to copy back")
+	fs.BoolVar(&o.noWait, "no-wait", false, "fail when the workspace is busy")
+	fs.BoolVar(&o.version, "version", false, "print the rexec version")
+	return fs
+}
+
+// newTargetSubcommandFlagSet builds one subcommand's flag set, reporting false
+// for a name that is not a target subcommand.
+func newTargetSubcommandFlagSet(sub string, o *targetOptions) (*flag.FlagSet, bool) {
+	fs := flag.NewFlagSet("rexec "+sub, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	registerTargetCommon(fs, o)
+
+	switch sub {
+	case "setup":
+		fs.BoolVar(&o.setupCheck, "check", false, "report drift without changing the worker")
+		fs.BoolVar(&o.setupUpgrade, "upgrade", false, "upgrade the declared packages")
+	case "sync":
+		fs.BoolVar(&o.noWait, "no-wait", false, "fail when the workspace is busy")
+	case "clean":
+		fs.BoolVar(&o.cleanCache, "cache", false, "remove the workspace cache directory")
+		fs.BoolVar(&o.cleanAll, "all", false, "remove both worktree and cache")
+		fs.BoolVar(&o.noWait, "no-wait", false, "fail when the workspace is busy")
+	case "config":
+		fs.BoolVar(&o.configForce, "force", false, "replace an existing root configuration")
+	case "doctor", "path", "help":
+	default:
+		return nil, false
+	}
+	return fs, true
+}
+
+// targetValueFlags are the target options that consume the following argument.
+// The removed-flag scan needs them so that a value which happens to look like a
+// removed option (`--pull --local`) is not misread as one.
+var targetValueFlags = map[string]bool{"jobs": true, "env": true, "pull": true, "shell": true}
+
+// rejectRemovedFlags reports the first removed v0.1 option on the command line.
+//
+// It runs before flag parsing so the diagnostic can explain the removal. The
+// scan stops at the `--` separator: everything after it belongs to the
+// requested command, and rexec never reinterprets a caller's argv.
+func rejectRemovedFlags(args []string) error {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			return nil
+		}
+		if len(arg) < 2 || arg[0] != '-' {
+			continue
+		}
+		name := strings.TrimLeft(arg, "-")
+		name, hasValue := cutFlagValue(name)
+		if guidance, removed := removedFlags[name]; removed {
+			return usagef("option --%s was removed in rexec v0.2: %s", name, guidance)
+		}
+		if !hasValue && targetValueFlags[name] {
+			i++
+		}
+	}
+	return nil
+}
+
+func cutFlagValue(name string) (string, bool) {
+	if before, _, ok := strings.Cut(name, "="); ok {
+		return before, true
+	}
+	return name, false
+}
+
+// parseTarget interprets a target command line. Like parse it performs no I/O,
+// so every scope and inventory rule is unit-testable without a worker.
+//
+// The `--` separator is recovered by position for the same reason the v0.1
+// parser does it: the flag package consumes the terminator without reporting
+// it, and scanning for the first literal "--" would misread it when it is the
+// value of a preceding option.
+func parseTarget(args []string) (targetInvocation, error) {
+	if err := rejectRemovedFlags(args); err != nil {
+		return targetInvocation{}, err
+	}
+
+	var inv targetInvocation
+	o := &inv.opts
+	fs := newTargetGlobalFlagSet(o)
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			o.help = true
+			return inv, nil
+		}
+		return targetInvocation{}, usagef("%v", err)
+	}
+
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	o.jobsSet = set["jobs"]
+	o.shellSet = set["shell"]
+
+	rest := fs.Args()
+	sepIndex := len(args) - len(rest) - 1
+	hasSeparator := sepIndex >= 0 && args[sepIndex] == "--"
+
+	if o.version {
+		if hasSeparator || len(rest) > 0 {
+			return targetInvocation{}, usagef("--version takes no other arguments")
+		}
+		return inv, nil
+	}
+
+	switch {
+	case hasSeparator:
+		if len(rest) == 0 {
+			return targetInvocation{}, usagef("no command given after `--`")
+		}
+		inv.argv = rest
+	case len(rest) > 0:
+		inv.sub = rest[0]
+		if err := parseTargetSubcommand(&inv, rest[1:], set); err != nil {
+			return targetInvocation{}, err
+		}
+		if inv.sub == "help" {
+			inv.opts.help = true
+		}
+	case o.shellSet:
+		// The shell expression itself is the command; nothing follows it.
+	default:
+		return targetInvocation{}, usagef("missing `--` before the command (try `rexec -- <command> [args...]`)")
+	}
+
+	if inv.opts.help {
+		return inv, nil
+	}
+	if err := validateTarget(inv, hasSeparator); err != nil {
+		return targetInvocation{}, err
+	}
+	return inv, nil
+}
+
+// parseTargetSubcommand parses what follows a subcommand name and rejects every
+// run-mode option that reached the top-level flag set first: the flag package
+// stops at the first non-flag argument, so `rexec --jobs 2 doctor` would
+// otherwise parse --jobs and silently ignore it.
+func parseTargetSubcommand(inv *targetInvocation, args []string, globalSet map[string]bool) error {
+	o := &inv.opts
+
+	for name := range globalSet {
+		switch name {
+		case "v", "vv":
+		case "no-wait":
+			if inv.sub != "sync" && inv.sub != "clean" {
+				return usagef("option --no-wait is not valid with subcommand %q", inv.sub)
+			}
+		default:
+			return usagef("option --%s is not valid with subcommand %q", name, inv.sub)
+		}
+	}
+
+	// flag.BoolVar writes its default as it registers, so re-registering the
+	// global flags on the subcommand set would erase what the top-level set
+	// already parsed out of `rexec -v doctor`.
+	before := *o
+
+	args = peelTargetAction(inv, args)
+
+	fs, ok := newTargetSubcommandFlagSet(inv.sub, o)
+	if !ok {
+		return usagef("unknown subcommand %q (expected one of: %s)", inv.sub, strings.Join(targetSubcommands, ", "))
+	}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			o.help = true
+			return nil
+		}
+		return usagef("%v", err)
+	}
+	o.verbose = o.verbose || before.verbose
+	o.veryVerbose = o.veryVerbose || before.veryVerbose
+	o.noWait = o.noWait || before.noWait
+	if fs.NArg() > 0 {
+		return usagef("subcommand %q takes no positional arguments (got %q)", inv.sub, fs.Arg(0))
+	}
+	return validateTargetSubcommand(inv)
+}
+
+// peelTargetAction removes the leading positional word of the two subcommands
+// that take one. It is peeled before parsing because the flag package stops at
+// the first non-flag argument, which would leave `--force` unparsed in
+// `config init --force`.
+func peelTargetAction(inv *targetInvocation, args []string) []string {
+	switch inv.sub {
+	case "config", "help":
+	default:
+		return args
+	}
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return args
+	}
+	switch inv.sub {
+	case "config":
+		inv.action = args[0]
+	case "help":
+		inv.topic = args[0]
+	}
+	return args[1:]
+}
+
+func validateTargetSubcommand(inv *targetInvocation) error {
+	if inv.opts.help {
+		return nil
+	}
+	switch inv.sub {
+	case "config":
+		switch inv.action {
+		case "init":
+		case "show":
+			if inv.opts.configForce {
+				return usagef("--force applies only to `rexec config init`")
+			}
+		case "":
+			return usagef("`rexec config` requires an action (expected: init, show)")
+		default:
+			return usagef("unknown config action %q (expected: init, show)", inv.action)
+		}
+	case "help":
+		if inv.topic == "" {
+			return nil
+		}
+		if _, ok := lookupTopic(inv.topic); !ok {
+			return usagef("unknown help topic %q (expected one of: %s)", inv.topic, strings.Join(topicNames(), ", "))
+		}
+	}
+	return nil
+}
+
+// validateTarget enforces the exclusions and value rules the flag package
+// cannot express. Every check here runs before any worker contact, so an
+// unusable command line never reaches SSH (FR-003, NFR-002).
+func validateTarget(inv targetInvocation, hasSeparator bool) error {
+	o := inv.opts
+
+	if o.setupCheck && o.setupUpgrade {
+		return usagef("--check and --upgrade are mutually exclusive")
+	}
+	if o.cleanCache && o.cleanAll {
+		return usagef("--cache and --all are mutually exclusive")
+	}
+	if o.shellSet {
+		if hasSeparator {
+			return usagef("--shell and `-- <command>` are mutually exclusive")
+		}
+		if inv.sub != "" {
+			return usagef("--shell is not valid with subcommand %q", inv.sub)
+		}
+		if strings.TrimSpace(o.shell) == "" {
+			return usagef("--shell requires a non-empty expression")
+		}
+	}
+	if o.jobsSet && o.jobs < 1 {
+		return usagef("--jobs must be at least 1 (got %d)", o.jobs)
+	}
+	for _, e := range o.env {
+		if err := validateEnvAssignment(e); err != nil {
+			return err
+		}
+	}
+	for _, p := range o.pull {
+		// Rejecting traversal here keeps a bad --pull from reaching the worker
+		// at all; internal/sync validates again at transfer time.
+		if _, err := safety.ValidateRelativeArtifact(p); err != nil {
+			return usagef("--pull %q: %v", p, err)
+		}
+	}
+	return nil
+}
+
+// Target client exit statuses (IR-005, plan OQ-002).
+//
+// A completed command's own status is returned unchanged even when it collides
+// with one of these, so the numeric status alone never identifies a rexec
+// failure: the correlated reason does.
+const (
+	statusUsage             = 2
+	statusCheckDrift        = 3
+	statusWorkerUnavailable = 20
+	statusClientOrCancelled = 21
+	statusSyncFailure       = 22
+	statusCompletionUnknown = 23
+	statusPullOnly          = 24
+	statusSetupUnsatisfied  = 25
+)
+
+// outcomeReason is the correlated classification recorded with every outcome.
+// It is the disambiguator for a colliding status, so the vocabulary is closed
+// and stable across releases.
+type outcomeReason string
+
+const (
+	// reasonCommandExit means the requested command ran to completion and its
+	// own status is being returned, whatever that status is.
+	reasonCommandExit outcomeReason = "command_exit"
+
+	reasonUsage             outcomeReason = "usage"
+	reasonCheckDrift        outcomeReason = "check_drift"
+	reasonWorkerUnavailable outcomeReason = "worker_unavailable"
+	reasonClientConfig      outcomeReason = "client_config"
+
+	// reasonPreCommandCancelled and reasonCompletionUnknownCancelled sit on
+	// opposite sides of the command-start boundary: the first guarantees the
+	// command never started, the second guarantees only that completion was
+	// never observed, which is why it forbids retry and pull (ERR-008,
+	// ERR-009).
+	reasonPreCommandCancelled        outcomeReason = "pre_command_cancelled"
+	reasonSyncFailure                outcomeReason = "sync_failure"
+	reasonCompletionUnknown          outcomeReason = "completion_unknown"
+	reasonCompletionUnknownCancelled outcomeReason = "completion_unknown_cancelled"
+	reasonPullFailure                outcomeReason = "pull_failure"
+	reasonPullCancelled              outcomeReason = "pull_cancelled"
+	reasonSetupUnsatisfied           outcomeReason = "setup_unsatisfied"
+)
+
+// statusForReason returns the fixed client status a rexec failure reason
+// carries. It reports false for reasonCommandExit, whose status comes from the
+// executed program rather than from this table.
+func statusForReason(r outcomeReason) (int, bool) {
+	switch r {
+	case reasonUsage:
+		return statusUsage, true
+	case reasonCheckDrift:
+		return statusCheckDrift, true
+	case reasonWorkerUnavailable:
+		return statusWorkerUnavailable, true
+	case reasonClientConfig, reasonPreCommandCancelled:
+		return statusClientOrCancelled, true
+	case reasonSyncFailure:
+		return statusSyncFailure, true
+	case reasonCompletionUnknown, reasonCompletionUnknownCancelled:
+		return statusCompletionUnknown, true
+	case reasonPullFailure, reasonPullCancelled:
+		return statusPullOnly, true
+	case reasonSetupUnsatisfied:
+		return statusSetupUnsatisfied, true
+	default:
+		return 0, false
+	}
+}
+
+// commandOutcome classifies a completed command's status. It always passes the
+// status through with reasonCommandExit, including for the values rexec also
+// uses for its own failures (EC-003).
+func commandOutcome(status int) (int, outcomeReason) {
+	return status, reasonCommandExit
+}
+
+// jobsDecision is the effective parallelism contract for one invocation
+// (FR-018).
+type jobsDecision struct {
+	// Count is the effective job count; zero means REXEC_JOBS stays unset.
+	Count int
+
+	// ExportJobs reports whether REXEC_JOBS is exported.
+	ExportJobs bool
+
+	// RewriteArgv reports whether conservative concurrency flags may be added.
+	RewriteArgv bool
+}
+
+// targetEffectiveJobs applies the FR-018 precedence: --jobs over [execution].jobs
+// over detected worker CPUs. detectedOK is false when CPU detection failed,
+// which degrades the probe rather than the invocation: with no explicit or
+// configured count the variable stays unset and rewriting is disabled, instead
+// of the run failing over an optional optimization.
+func targetEffectiveJobs(o targetOptions, cfg config.ExecutionPolicy, detected int, detectedOK bool) jobsDecision {
+	count := 0
+	switch {
+	case o.jobsSet && o.jobs > 0:
+		count = o.jobs
+	case cfg.Jobs > 0:
+		count = cfg.Jobs
+	case detectedOK && detected > 0:
+		count = detected
+	}
+	if count <= 0 {
+		return jobsDecision{}
+	}
+	return jobsDecision{
+		Count:       count,
+		ExportJobs:  true,
+		RewriteArgv: cfg.AutoParallel && !o.noAutoParallel,
+	}
 }
 
 // envMap turns the validated --env list into the map internal/remote expects.

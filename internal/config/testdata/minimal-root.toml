@@ -1,0 +1,7 @@
+# The smallest accepted schema-1 document: schema plus the SSH alias. Every
+# other effective value must come from a compiled default, which is what the
+# effective-output test asserts.
+schema = 1
+
+[remote]
+host = "rexec"

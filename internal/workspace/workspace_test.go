@@ -5,6 +5,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"github.com/L3DigitalNet/remote-execution/internal/config"
 )
 
 // TestID_PinnedFormat pins ID's exact output for a known input so the
@@ -183,5 +185,45 @@ func TestDiscover_OutsideGitRepo(t *testing.T) {
 	_, err := Discover(dir)
 	if err == nil {
 		t.Fatalf("Discover(%q) succeeded, want error outside a Git repository", dir)
+	}
+}
+
+// TestDiscover_FeedsRootConfigAuthority pins the boundary between Git-root
+// discovery and configuration authority: the root Discover returns is the only
+// directory whose .rexec.toml participates. A nested invocation must not reach
+// a configuration above the repository, which is how a v0.1 layered setup would
+// have silently kept working after the hard cut (SPEC-IUFN FR-002, DR-001).
+func TestDiscover_FeedsRootConfigAuthority(t *testing.T) {
+	root := initGitRepo(t)
+	sub := filepath.Join(root, "services", "api")
+	if err := os.MkdirAll(sub, 0o750); err != nil {
+		t.Fatalf("MkdirAll(%q): %v", sub, err)
+	}
+	valid := "schema = 1\n[remote]\nhost = \"rexec\"\n"
+	if err := os.WriteFile(filepath.Join(filepath.Dir(root), config.RootFileName), []byte(valid), 0o600); err != nil {
+		t.Fatalf("write parent config: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, config.RootFileName), []byte(valid), 0o600); err != nil {
+		t.Fatalf("write subdirectory config: %v", err)
+	}
+
+	ws, err := Discover(sub)
+	if err != nil {
+		t.Fatalf("Discover(%q): %v", sub, err)
+	}
+	if _, err := config.LoadRoot(ws.Root); config.ReasonOf(err) != config.ReasonMissing {
+		t.Fatalf("LoadRoot(%q) reason = %q, want %q: only the Git root's own file has authority",
+			ws.Root, config.ReasonOf(err), config.ReasonMissing)
+	}
+
+	if err := os.WriteFile(filepath.Join(root, config.RootFileName), []byte(valid), 0o600); err != nil {
+		t.Fatalf("write root config: %v", err)
+	}
+	cfg, err := config.LoadRoot(ws.Root)
+	if err != nil {
+		t.Fatalf("LoadRoot(%q) after adding the root file: %v", ws.Root, err)
+	}
+	if cfg.Remote.Host != "rexec" {
+		t.Errorf("Remote.Host = %q, want the root file's value", cfg.Remote.Host)
 	}
 }

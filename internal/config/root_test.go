@@ -1,0 +1,515 @@
+package config_test
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/L3DigitalNet/remote-execution/internal/config"
+)
+
+// writeRoot materializes one repository root for a contract case. Files are
+// written rather than read from testdata for the negative cases so that each
+// case shows the exact bytes that must be rejected.
+func writeRoot(t *testing.T, files map[string]string) string {
+	t.Helper()
+	root := t.TempDir()
+	for name, content := range files {
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			t.Fatalf("mkdir for %s: %v", name, err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	return root
+}
+
+func fixture(t *testing.T, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", name)) // #nosec G304 -- the path is this package's own testdata fixture.
+	if err != nil {
+		t.Fatalf("read fixture %s: %v", name, err)
+	}
+	return string(data)
+}
+
+// effective indexes Effective() by key so assertions name one setting.
+func effective(t *testing.T, r config.Root) map[string]config.Setting {
+	t.Helper()
+	out := map[string]config.Setting{}
+	for _, s := range r.Effective() {
+		if _, dup := out[s.Key]; dup {
+			t.Errorf("Effective reported key %q twice", s.Key)
+		}
+		out[s.Key] = s
+	}
+	return out
+}
+
+func TestLoadRootValidSchemaRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	root := writeRoot(t, map[string]string{config.RootFileName: fixture(t, "valid-root.toml")})
+	cfg, err := config.LoadRoot(root)
+	if err != nil {
+		t.Fatalf("LoadRoot: %v", err)
+	}
+
+	if cfg.Schema != config.SchemaVersion {
+		t.Errorf("Schema = %d, want %d", cfg.Schema, config.SchemaVersion)
+	}
+	if cfg.Remote.Host != "rexec" {
+		t.Errorf("Remote.Host = %q, want %q", cfg.Remote.Host, "rexec")
+	}
+	if got := cfg.SSH; got.ConnectTimeoutSeconds != 7 || got.ServerAliveIntervalSeconds != 20 || got.ServerAliveCountMax != 4 || !got.BatchMode {
+		t.Errorf("SSH = %+v, want the declared bounded policy", got)
+	}
+	if cfg.Execution.Jobs != 6 || cfg.Execution.AutoParallel {
+		t.Errorf("Execution = %+v, want jobs 6 and auto_parallel false", cfg.Execution)
+	}
+	if cfg.Sync.MaxPasses != 4 || cfg.Sync.LockWait {
+		t.Errorf("Sync = %+v, want max_passes 4 and lock_wait false", cfg.Sync)
+	}
+	if want := []string{"dist/", "/coverage"}; !equalStrings(cfg.Sync.Exclude, want) {
+		t.Errorf("Sync.Exclude = %v, want %v (declared order preserved)", cfg.Sync.Exclude, want)
+	}
+	if !equalStrings(cfg.Debian.Packages, []string{"build-essential", "pkg-config"}) {
+		t.Errorf("Debian.Packages = %v", cfg.Debian.Packages)
+	}
+	if cfg.Logging.HistoryMaxBytes != 1048576 || !cfg.Logging.Enabled {
+		t.Errorf("Logging = %+v", cfg.Logging)
+	}
+	if cfg.Env["UV_CACHE_DIR"] != "{remote_cache}/uv" {
+		t.Errorf("Env[UV_CACHE_DIR] = %q, want the placeholder left intact", cfg.Env["UV_CACHE_DIR"])
+	}
+
+	wantProject := []config.Requirement{
+		{Path: ".venv", Remedy: "uv sync"},
+		{Path: "node_modules", Remedy: "npm ci"},
+	}
+	if len(cfg.Project) != len(wantProject) {
+		t.Fatalf("Project = %+v, want %+v", cfg.Project, wantProject)
+	}
+	for i, want := range wantProject {
+		if cfg.Project[i] != want {
+			t.Errorf("Project[%d] = %+v, want %+v (sorted by path)", i, cfg.Project[i], want)
+		}
+	}
+
+	wantTools := map[string]string{
+		"core:go@1.26.5":                             config.MechanismBackendRegistry,
+		"core:node@22.11.0":                          config.MechanismBackendRegistry,
+		"core:python@3.13.1":                         config.MechanismBackendRegistry,
+		"core:ruby@3.4.1":                            config.MechanismBackendRegistry,
+		"core:rust@1.83.0":                           config.MechanismBackendRegistry,
+		"aqua:cli/cli@2.62.0":                        config.MechanismNative,
+		"github:jqlang/jq@1.7.1":                     config.MechanismDeclaredChecksum,
+		"cargo:ripgrep@14.1.1":                       config.MechanismBackendRegistry,
+		"npm:typescript@5.7.2":                       config.MechanismBackendRegistry,
+		"pipx:ruff@0.8.4":                            config.MechanismBackendRegistry,
+		"go:golang.org/x/tools/cmd/goimports@0.28.0": config.MechanismBackendRegistry,
+		"gem:rubocop@1.69.2":                         config.MechanismBackendRegistry,
+		"http:shellcheck@0.10.0":                     config.MechanismDeclaredChecksum,
+	}
+	gotTools := map[string]string{}
+	var canonical []string
+	for _, tool := range cfg.Tools {
+		gotTools[tool.Canonical()] = tool.Mechanism
+		canonical = append(canonical, tool.Canonical())
+	}
+	for id, mechanism := range wantTools {
+		got, ok := gotTools[id]
+		if !ok {
+			t.Errorf("tool %s missing from resolved declarations (got %v)", id, canonical)
+			continue
+		}
+		if got != mechanism {
+			t.Errorf("tool %s mechanism = %q, want %q", id, got, mechanism)
+		}
+	}
+	if len(cfg.Tools) != len(wantTools) {
+		t.Errorf("resolved %d tools, want %d", len(cfg.Tools), len(wantTools))
+	}
+	if !sortedStrings(canonical) {
+		t.Errorf("Tools are not sorted by canonical identity: %v", canonical)
+	}
+}
+
+func TestLoadRootEffectiveOutputNamesDefaultsAndDeclarations(t *testing.T) {
+	t.Parallel()
+
+	minimal := writeRoot(t, map[string]string{config.RootFileName: fixture(t, "minimal-root.toml")})
+	cfg, err := config.LoadRoot(minimal)
+	if err != nil {
+		t.Fatalf("LoadRoot: %v", err)
+	}
+	got := effective(t, cfg)
+
+	defaults := map[string]string{
+		"ssh.batch_mode":                    "true",
+		"ssh.connect_timeout_seconds":       "5",
+		"ssh.server_alive_interval_seconds": "15",
+		"ssh.server_alive_count_max":        "3",
+		"execution.jobs":                    "0",
+		"execution.auto_parallel":           "true",
+		"sync.max_passes":                   "3",
+		"sync.lock_wait":                    "true",
+		"logging.enabled":                   "true",
+		"logging.history_max_bytes":         "5242880",
+	}
+	for key, want := range defaults {
+		s, ok := got[key]
+		if !ok {
+			t.Errorf("Effective is missing %q", key)
+			continue
+		}
+		if s.Value != want {
+			t.Errorf("Effective[%q] = %q, want %q", key, s.Value, want)
+		}
+		if s.Source != config.SourceDefault {
+			t.Errorf("Effective[%q].Source = %q, want %q", key, s.Source, config.SourceDefault)
+		}
+	}
+	if s := got["remote.host"]; s.Value != "rexec" || s.Source != config.SourceFile {
+		t.Errorf("Effective[remote.host] = %+v, want rexec from the file", s)
+	}
+
+	full := writeRoot(t, map[string]string{config.RootFileName: fixture(t, "valid-root.toml")})
+	fullCfg, err := config.LoadRoot(full)
+	if err != nil {
+		t.Fatalf("LoadRoot(full): %v", err)
+	}
+	fullGot := effective(t, fullCfg)
+	for _, key := range []string{"ssh.connect_timeout_seconds", "execution.jobs", "sync.max_passes", "logging.history_max_bytes"} {
+		if s := fullGot[key]; s.Source != config.SourceFile {
+			t.Errorf("Effective[%q].Source = %q, want %q", key, s.Source, config.SourceFile)
+		}
+	}
+	if s := fullGot["tools.aqua:cli/cli@2.62.0"]; !strings.Contains(s.Value, config.MechanismNative) {
+		t.Errorf("Effective tools entry = %+v, want the resolved verification mechanism", s)
+	}
+}
+
+// TestLoadRootHasNoUserConfigAuthority pins DR-001: a user-level file is not a
+// layer any more, so its values must not appear even when it is present and
+// declares hostile overrides.
+func TestLoadRootHasNoUserConfigAuthority(t *testing.T) {
+	home := t.TempDir()
+	userDir := filepath.Join(home, ".config", "rexec")
+	if err := os.MkdirAll(userDir, 0o750); err != nil {
+		t.Fatalf("mkdir user config dir: %v", err)
+	}
+	userConfig := "schema = 1\n[remote]\nhost = \"attacker\"\n[ssh]\nbatch_mode = false\nconnect_timeout_seconds = 599\n"
+	if err := os.WriteFile(filepath.Join(userDir, "config.toml"), []byte(userConfig), 0o600); err != nil {
+		t.Fatalf("write user config: %v", err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+
+	root := writeRoot(t, map[string]string{config.RootFileName: fixture(t, "minimal-root.toml")})
+	cfg, err := config.LoadRoot(root)
+	if err != nil {
+		t.Fatalf("LoadRoot: %v", err)
+	}
+	if cfg.Remote.Host != "rexec" {
+		t.Errorf("Remote.Host = %q, want the root file value; the user file has no authority", cfg.Remote.Host)
+	}
+	if !cfg.SSH.BatchMode || cfg.SSH.ConnectTimeoutSeconds != 5 {
+		t.Errorf("SSH = %+v, want compiled defaults; the user file contributed a value", cfg.SSH)
+	}
+}
+
+func TestLoadRootRejections(t *testing.T) {
+	t.Parallel()
+
+	const validHeader = "schema = 1\n[remote]\nhost = \"rexec\"\n"
+
+	cases := []struct {
+		name        string
+		files       map[string]string
+		symlink     bool
+		dir         bool
+		wantReason  config.Reason
+		wantMessage []string
+	}{
+		{
+			name:       "missing config",
+			files:      map[string]string{},
+			wantReason: config.ReasonMissing,
+		},
+		{
+			name:       "directory instead of regular file",
+			dir:        true,
+			wantReason: config.ReasonNotRegularFile,
+		},
+		{
+			name:        "symlinked config",
+			files:       map[string]string{"elsewhere.toml": validHeader},
+			symlink:     true,
+			wantReason:  config.ReasonNotRegularFile,
+			wantMessage: []string{"regular file"},
+		},
+		{
+			name: "root rexecignore blocks migration",
+			files: map[string]string{
+				config.RootFileName:   validHeader,
+				config.IgnoreFileName: "secrets/\n",
+			},
+			wantReason:  config.ReasonIgnoreFilePresent,
+			wantMessage: []string{config.IgnoreFileName, "[sync].exclude"},
+		},
+		{
+			name:       "schema missing",
+			files:      map[string]string{config.RootFileName: "[remote]\nhost = \"rexec\"\n"},
+			wantReason: config.ReasonSchemaMissing,
+		},
+		{
+			name:        "unsupported schema",
+			files:       map[string]string{config.RootFileName: "schema = 2\n[remote]\nhost = \"rexec\"\n"},
+			wantReason:  config.ReasonSchemaUnsupported,
+			wantMessage: []string{"1"},
+		},
+		{
+			name:        "unknown key",
+			files:       map[string]string{config.RootFileName: validHeader + "[sync]\nexcludes = [\"dist/\"]\n"},
+			wantReason:  config.ReasonUnknownKey,
+			wantMessage: []string{"excludes"},
+		},
+		{
+			name:        "legacy remote_state_root",
+			files:       map[string]string{config.RootFileName: validHeader + "remote_state_root = \"~/.local/state/rexec\"\n"},
+			wantReason:  config.ReasonLegacyKey,
+			wantMessage: []string{"remote_state_root", "worker"},
+		},
+		{
+			name:        "legacy remote_cache_root",
+			files:       map[string]string{config.RootFileName: validHeader + "remote_cache_root = \"~/.cache/rexec\"\n"},
+			wantReason:  config.ReasonLegacyKey,
+			wantMessage: []string{"remote_cache_root", "worker"},
+		},
+		{
+			name:        "legacy fallback_to_local",
+			files:       map[string]string{config.RootFileName: validHeader + "fallback_to_local = true\n"},
+			wantReason:  config.ReasonLegacyKey,
+			wantMessage: []string{"fallback_to_local"},
+		},
+		{
+			name:        "legacy default table",
+			files:       map[string]string{config.RootFileName: "schema = 1\n[default]\nhost = \"rexec\"\n"},
+			wantReason:  config.ReasonLegacyKey,
+			wantMessage: []string{"default", "[remote]"},
+		},
+		{
+			name:        "legacy provision.fedora",
+			files:       map[string]string{config.RootFileName: validHeader + "[provision.fedora]\npackages = [\"gcc\"]\n"},
+			wantReason:  config.ReasonLegacyKey,
+			wantMessage: []string{"provision.fedora"},
+		},
+		{
+			name:        "legacy probe-only tools",
+			files:       map[string]string{config.RootFileName: validHeader + "[provision.tools.go]\nprobe = \"go version\"\n"},
+			wantReason:  config.ReasonLegacyKey,
+			wantMessage: []string{"provision.tools", "[tools]"},
+		},
+		{
+			name:        "legacy max_sync_passes",
+			files:       map[string]string{config.RootFileName: validHeader + "max_sync_passes = 3\n"},
+			wantReason:  config.ReasonLegacyKey,
+			wantMessage: []string{"max_sync_passes", "[sync]"},
+		},
+		{
+			name:       "host missing",
+			files:      map[string]string{config.RootFileName: "schema = 1\n"},
+			wantReason: config.ReasonHostMissing,
+		},
+		{
+			name:        "host that ssh would read as an option",
+			files:       map[string]string{config.RootFileName: "schema = 1\n[remote]\nhost = \"-oProxyCommand=touch /tmp/pwn\"\n"},
+			wantReason:  config.ReasonHostUnsafe,
+			wantMessage: []string{"-"},
+		},
+		{
+			name:       "host with whitespace",
+			files:      map[string]string{config.RootFileName: "schema = 1\n[remote]\nhost = \"rexec worker\"\n"},
+			wantReason: config.ReasonHostUnsafe,
+		},
+		{
+			name:        "batch mode disabled",
+			files:       map[string]string{config.RootFileName: validHeader + "[ssh]\nbatch_mode = false\n"},
+			wantReason:  config.ReasonSSHBatchModeDisabled,
+			wantMessage: []string{"batch_mode"},
+		},
+		{
+			name:       "connect timeout zero",
+			files:      map[string]string{config.RootFileName: validHeader + "[ssh]\nconnect_timeout_seconds = 0\n"},
+			wantReason: config.ReasonSSHOutOfRange,
+		},
+		{
+			name:       "connect timeout negative",
+			files:      map[string]string{config.RootFileName: validHeader + "[ssh]\nconnect_timeout_seconds = -1\n"},
+			wantReason: config.ReasonSSHOutOfRange,
+		},
+		{
+			name:        "connect timeout above range",
+			files:       map[string]string{config.RootFileName: validHeader + "[ssh]\nconnect_timeout_seconds = 601\n"},
+			wantReason:  config.ReasonSSHOutOfRange,
+			wantMessage: []string{"600"},
+		},
+		{
+			name:       "keepalive interval above range",
+			files:      map[string]string{config.RootFileName: validHeader + "[ssh]\nserver_alive_interval_seconds = 3601\n"},
+			wantReason: config.ReasonSSHOutOfRange,
+		},
+		{
+			name:       "keepalive interval zero",
+			files:      map[string]string{config.RootFileName: validHeader + "[ssh]\nserver_alive_interval_seconds = 0\n"},
+			wantReason: config.ReasonSSHOutOfRange,
+		},
+		{
+			name:       "keepalive count above range",
+			files:      map[string]string{config.RootFileName: validHeader + "[ssh]\nserver_alive_count_max = 256\n"},
+			wantReason: config.ReasonSSHOutOfRange,
+		},
+		{
+			name:       "keepalive count zero",
+			files:      map[string]string{config.RootFileName: validHeader + "[ssh]\nserver_alive_count_max = 0\n"},
+			wantReason: config.ReasonSSHOutOfRange,
+		},
+		{
+			name:        "project requirement escapes the workspace",
+			files:       map[string]string{config.RootFileName: validHeader + "[project.requirements]\n\"../outside\" = { remedy = \"nope\" }\n"},
+			wantReason:  config.ReasonProjectPathUnsafe,
+			wantMessage: []string{"../outside"},
+		},
+		{
+			name:       "absolute project requirement",
+			files:      map[string]string{config.RootFileName: validHeader + "[project.requirements]\n\"/etc/passwd\" = { remedy = \"nope\" }\n"},
+			wantReason: config.ReasonProjectPathUnsafe,
+		},
+		{
+			name:       "empty sync exclude",
+			files:      map[string]string{config.RootFileName: validHeader + "[sync]\nexclude = [\"  \"]\n"},
+			wantReason: config.ReasonSyncPathUnsafe,
+		},
+		{
+			name:       "sync exclude with a newline",
+			files:      map[string]string{config.RootFileName: validHeader + "[sync]\nexclude = [\"dist/\\nsecrets/\"]\n"},
+			wantReason: config.ReasonSyncPathUnsafe,
+		},
+		{
+			name:       "non-positive max_passes",
+			files:      map[string]string{config.RootFileName: validHeader + "[sync]\nmax_passes = 0\n"},
+			wantReason: config.ReasonValueOutOfRange,
+		},
+		{
+			name:       "non-positive history bound",
+			files:      map[string]string{config.RootFileName: validHeader + "[logging]\nhistory_max_bytes = 0\n"},
+			wantReason: config.ReasonValueOutOfRange,
+		},
+		{
+			name:       "negative jobs",
+			files:      map[string]string{config.RootFileName: validHeader + "[execution]\njobs = -1\n"},
+			wantReason: config.ReasonValueOutOfRange,
+		},
+		{
+			name:        "invalid env name",
+			files:       map[string]string{config.RootFileName: validHeader + "[env]\n\"BAD NAME\" = \"1\"\n"},
+			wantReason:  config.ReasonEnvNameInvalid,
+			wantMessage: []string{"BAD NAME"},
+		},
+		{
+			name:       "malformed TOML",
+			files:      map[string]string{config.RootFileName: "schema = 1\n[remote\nhost = \"rexec\"\n"},
+			wantReason: config.ReasonParse,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := writeRoot(t, tc.files)
+			switch {
+			case tc.dir:
+				if err := os.Mkdir(filepath.Join(root, config.RootFileName), 0o750); err != nil {
+					t.Fatalf("mkdir config dir: %v", err)
+				}
+			case tc.symlink:
+				if err := os.Symlink(filepath.Join(root, "elsewhere.toml"), filepath.Join(root, config.RootFileName)); err != nil {
+					t.Fatalf("symlink config: %v", err)
+				}
+			}
+
+			_, err := config.LoadRoot(root)
+			if err == nil {
+				t.Fatalf("LoadRoot succeeded; want rejection %q", tc.wantReason)
+			}
+			if got := config.ReasonOf(err); got != tc.wantReason {
+				t.Fatalf("reason = %q, want %q (error: %v)", got, tc.wantReason, err)
+			}
+			for _, want := range tc.wantMessage {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not mention %q", err.Error(), want)
+				}
+			}
+		})
+	}
+}
+
+// TestLoadRootAcceptsSSHBounds pins the inclusive ends of the bounded policy:
+// an off-by-one at the boundary would silently reject a legal configuration.
+func TestLoadRootAcceptsSSHBounds(t *testing.T) {
+	t.Parallel()
+
+	body := "schema = 1\n[remote]\nhost = \"rexec\"\n[ssh]\nbatch_mode = true\nconnect_timeout_seconds = 600\nserver_alive_interval_seconds = 3600\nserver_alive_count_max = 255\n"
+	root := writeRoot(t, map[string]string{config.RootFileName: body})
+	cfg, err := config.LoadRoot(root)
+	if err != nil {
+		t.Fatalf("LoadRoot at the upper bounds: %v", err)
+	}
+	if cfg.SSH.ConnectTimeoutSeconds != config.MaxConnectTimeoutSeconds ||
+		cfg.SSH.ServerAliveIntervalSeconds != config.MaxServerAliveIntervalSeconds ||
+		cfg.SSH.ServerAliveCountMax != config.MaxServerAliveCountMax {
+		t.Errorf("SSH = %+v, want the declared upper bounds", cfg.SSH)
+	}
+
+	body = "schema = 1\n[remote]\nhost = \"rexec\"\n[ssh]\nconnect_timeout_seconds = 1\nserver_alive_interval_seconds = 1\nserver_alive_count_max = 1\n"
+	root = writeRoot(t, map[string]string{config.RootFileName: body})
+	if _, err := config.LoadRoot(root); err != nil {
+		t.Fatalf("LoadRoot at the lower bounds: %v", err)
+	}
+}
+
+// TestLoadRootAcceptsDirtyUntrackedRegularFile pins FR-002: the root file is a
+// repository input, not a committed artifact, so uncommitted bytes are valid.
+func TestLoadRootAcceptsDirtyUntrackedRegularFile(t *testing.T) {
+	t.Parallel()
+
+	root := writeRoot(t, map[string]string{config.RootFileName: fixture(t, "minimal-root.toml")})
+	if _, err := config.LoadRoot(root); err != nil {
+		t.Fatalf("LoadRoot on an untracked regular file: %v", err)
+	}
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func sortedStrings(in []string) bool {
+	for i := 1; i < len(in); i++ {
+		if in[i-1] > in[i] {
+			return false
+		}
+	}
+	return true
+}

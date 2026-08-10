@@ -1,9 +1,12 @@
-// Package config loads and merges rexec's typed TOML configuration.
+// Package config loads and validates rexec's typed TOML configuration.
 //
-// Three layers combine with increasing precedence: built-in defaults, the
-// user config (~/.config/rexec/config.toml), and the repository config
-// (.rexec.toml at the repository root). Command-line flags are a fourth,
-// higher-precedence layer applied by cmd/rexec, not by this package.
+// Two surfaces live here during the v0.2 transition. Root/LoadRoot (root.go,
+// rootload.go, tools.go, errors.go) is the target authority: one regular
+// schema-1 .rexec.toml at the Git root, plus compiled defaults, and nothing
+// else. Config/Load below is the v0.1 layered surface — built-in defaults, the
+// user config (~/.config/rexec/config.toml), then the repository config — kept
+// only until the lifecycle and management cutover consumes Root; it is not the
+// authority for any target behavior and gains no new fields.
 package config
 
 // Config is the fully merged rexec configuration used by every other

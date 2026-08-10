@@ -1,0 +1,227 @@
+package config
+
+import (
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// Schema-1 root configuration (SPEC-IUFN IR-002, DR-001).
+//
+// This file, rootload.go, tools.go and errors.go are the v0.2 target authority
+// that replaces the layered Config/Load surface in config.go and load.go. Both
+// surfaces exist at once only until the lifecycle and management cutover
+// consumes Root; the legacy layered surface has no target consumer and carries
+// no authority. Nothing here reads a user-level file, a parent directory, an
+// environment override or `.rexecignore`: DR-001 makes the single regular root
+// file plus these compiled defaults the whole of effective configuration.
+
+// SchemaVersion is the only root-configuration schema this release accepts.
+// It is compared for exact equality: a hard cut has no compatibility window,
+// so an older or newer document must fail rather than be interpreted
+// optimistically (SPEC-IUFN D-006).
+const SchemaVersion = 1
+
+// RootFileName and IgnoreFileName are the two paths root discovery inspects at
+// the Git root. The ignore file is named here because its *presence* is a
+// migration failure under FR-003, not because rexec ever reads its contents.
+const (
+	RootFileName   = ".rexec.toml"
+	IgnoreFileName = ".rexecignore"
+)
+
+// Root is the effective schema-1 configuration: the parsed root file overlaid
+// on RootDefaults. Every field is concrete, so consumers never distinguish
+// "absent" from "zero" after LoadRoot returns.
+type Root struct {
+	Schema    int
+	Remote    RemoteSection
+	SSH       SSHPolicy
+	Execution ExecutionPolicy
+	Sync      SyncPolicy
+	Logging   LoggingPolicy
+	Debian    DebianPackages
+
+	// Tools is the complete exact environment every invocation converges,
+	// normalized and sorted by canonical identity so that request building and
+	// golden fixtures are order-independent.
+	Tools []Tool
+
+	// Project lists readiness paths sorted by path. Remedies are display text
+	// and are never parsed or executed (FR-014, NG-002).
+	Project []Requirement
+
+	// Env holds [env] entries with "{remote_cache}"/"{remote_state}"
+	// placeholders left intact; expansion needs the worker-reported roots and
+	// therefore happens at activation time, not here.
+	Env map[string]string
+
+	// setKeys records the dotted keys the root file defined, so Effective can
+	// report whether a value came from the file or from a compiled default
+	// without re-reading the document.
+	setKeys map[string]bool
+}
+
+// RemoteSection carries the only rexec-owned destination field. Endpoint
+// details (hostname, user, port, key) stay in OpenSSH configuration: rexec
+// passes the alias through as one argv element and parses none of it (IR-004).
+type RemoteSection struct {
+	Host string
+}
+
+// SSHPolicy is the bounded schema-1 connection policy. The bounds are part of
+// the schema rather than advice: an unbounded or disabled value reaches SSH as
+// a transport that can hang forever or prompt for a password in an unattended
+// invocation, which FR-003 requires to fail before any transport starts.
+type SSHPolicy struct {
+	BatchMode                  bool
+	ConnectTimeoutSeconds      int
+	ServerAliveIntervalSeconds int
+	ServerAliveCountMax        int
+}
+
+// Bounds for SSHPolicy, inclusive on both ends (IR-002).
+const (
+	MinConnectTimeoutSeconds      = 1
+	MaxConnectTimeoutSeconds      = 600
+	MinServerAliveIntervalSeconds = 1
+	MaxServerAliveIntervalSeconds = 3600
+	MinServerAliveCountMax        = 1
+	MaxServerAliveCountMax        = 255
+)
+
+// ExecutionPolicy declares the configured job count and whether conservative
+// argv rewriting is permitted. Jobs is the middle precedence tier under
+// FR-018: `--jobs` outranks it and worker CPU detection is the fallback.
+type ExecutionPolicy struct {
+	AutoParallel bool
+	Jobs         int
+}
+
+// SyncPolicy owns synchronization bounds and the configured exclusion list.
+// [sync].exclude is the sole configured exclusion authority in schema 1; a
+// `.rexecignore` file is rejected rather than merged, so an exclusion can
+// never be silently dropped during migration (FR-008, DR-001).
+type SyncPolicy struct {
+	Exclude   []string
+	MaxPasses int
+	LockWait  bool
+}
+
+// LoggingPolicy controls the repository-local record directory. HistoryMaxBytes
+// is the rotation bound for history.jsonl; diagnostics are append-only and have
+// no automatic bound in this release (DR-003).
+type LoggingPolicy struct {
+	Enabled         bool
+	HistoryMaxBytes int64
+}
+
+// DebianPackages declares system packages that only explicit setup operations
+// may install. Names stay separate argv values all the way to apt (IR-005).
+type DebianPackages struct {
+	Packages []string
+}
+
+// Requirement is one project readiness path and its display-only remedy.
+type Requirement struct {
+	Path   string
+	Remedy string
+}
+
+// RootDefaults returns the compiled schema-1 defaults published by SPEC-IUFN
+// §18.2. Schema and host have no default: both are required declarations.
+func RootDefaults() Root {
+	return Root{
+		Schema: 0,
+		SSH: SSHPolicy{
+			BatchMode:                  true,
+			ConnectTimeoutSeconds:      5,
+			ServerAliveIntervalSeconds: 15,
+			ServerAliveCountMax:        3,
+		},
+		Execution: ExecutionPolicy{
+			AutoParallel: true,
+			Jobs:         0,
+		},
+		Sync: SyncPolicy{
+			MaxPasses: 3,
+			LockWait:  true,
+		},
+		Logging: LoggingPolicy{
+			Enabled:         true,
+			HistoryMaxBytes: DefaultHistoryMaxBytes,
+		},
+	}
+}
+
+// Setting is one line of effective configuration. Source distinguishes a value
+// the root file declared from a compiled default, which is what makes
+// `config show` usable as a migration oracle rather than just a dump.
+type Setting struct {
+	Key    string
+	Value  string
+	Source string
+}
+
+// Effective sources.
+const (
+	SourceFile    = "file"
+	SourceDefault = "default"
+)
+
+// Effective renders the whole effective configuration in a stable order.
+//
+// Tool entries render their canonical identity and resolved verification
+// mechanism, because those — not the literal TOML key — are what the worker
+// converges and what a migration review has to compare.
+func (r Root) Effective() []Setting {
+	out := []Setting{
+		r.setting("schema", strconv.Itoa(r.Schema)),
+		r.setting("remote.host", r.Remote.Host),
+		r.setting("ssh.batch_mode", strconv.FormatBool(r.SSH.BatchMode)),
+		r.setting("ssh.connect_timeout_seconds", strconv.Itoa(r.SSH.ConnectTimeoutSeconds)),
+		r.setting("ssh.server_alive_interval_seconds", strconv.Itoa(r.SSH.ServerAliveIntervalSeconds)),
+		r.setting("ssh.server_alive_count_max", strconv.Itoa(r.SSH.ServerAliveCountMax)),
+		r.setting("execution.jobs", strconv.Itoa(r.Execution.Jobs)),
+		r.setting("execution.auto_parallel", strconv.FormatBool(r.Execution.AutoParallel)),
+		r.setting("sync.max_passes", strconv.Itoa(r.Sync.MaxPasses)),
+		r.setting("sync.lock_wait", strconv.FormatBool(r.Sync.LockWait)),
+		r.setting("sync.exclude", strings.Join(r.Sync.Exclude, ",")),
+		r.setting("logging.enabled", strconv.FormatBool(r.Logging.Enabled)),
+		r.setting("logging.history_max_bytes", strconv.FormatInt(r.Logging.HistoryMaxBytes, 10)),
+		r.setting("provision.debian.packages", strings.Join(r.Debian.Packages, ",")),
+	}
+
+	for _, t := range r.Tools {
+		out = append(out, Setting{
+			Key:    "tools." + t.Canonical(),
+			Value:  fmt.Sprintf("%s verification=%s", t.Version, t.Mechanism),
+			Source: SourceFile,
+		})
+	}
+	for _, req := range r.Project {
+		out = append(out, Setting{
+			Key:    "project.requirements." + req.Path,
+			Value:  req.Remedy,
+			Source: SourceFile,
+		})
+	}
+	names := make([]string, 0, len(r.Env))
+	for name := range r.Env {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		out = append(out, Setting{Key: "env." + name, Value: r.Env[name], Source: SourceFile})
+	}
+	return out
+}
+
+func (r Root) setting(key, value string) Setting {
+	source := SourceDefault
+	if r.setKeys[key] {
+		source = SourceFile
+	}
+	return Setting{Key: key, Value: value, Source: source}
+}

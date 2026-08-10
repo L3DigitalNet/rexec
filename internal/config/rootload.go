@@ -1,0 +1,601 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"unicode"
+
+	"github.com/BurntSushi/toml"
+)
+
+// rawRoot is the decode target for the schema-1 document. Scalars are pointers
+// so an absent key keeps its compiled default while an explicit zero is still
+// seen and range-checked: `connect_timeout_seconds = 0` must be rejected, not
+// silently replaced by the default.
+//
+// [tools] and [project.requirements] decode into `any` because both accept a
+// string shorthand and a table form. Their fields are therefore validated by
+// hand below rather than by the decoder, including their unknown-key rejection.
+type rawRoot struct {
+	Schema *int `toml:"schema"`
+
+	Remote *struct {
+		Host *string `toml:"host"`
+	} `toml:"remote"`
+
+	SSH *struct {
+		BatchMode                  *bool `toml:"batch_mode"`
+		ConnectTimeoutSeconds      *int  `toml:"connect_timeout_seconds"`
+		ServerAliveIntervalSeconds *int  `toml:"server_alive_interval_seconds"`
+		ServerAliveCountMax        *int  `toml:"server_alive_count_max"`
+	} `toml:"ssh"`
+
+	Tools map[string]any `toml:"tools"`
+
+	Provision *struct {
+		Debian *struct {
+			Packages []string `toml:"packages"`
+		} `toml:"debian"`
+	} `toml:"provision"`
+
+	Project *struct {
+		Requirements map[string]any `toml:"requirements"`
+	} `toml:"project"`
+
+	Env map[string]string `toml:"env"`
+
+	Sync *struct {
+		Exclude   []string `toml:"exclude"`
+		MaxPasses *int     `toml:"max_passes"`
+		LockWait  *bool    `toml:"lock_wait"`
+	} `toml:"sync"`
+
+	Logging *struct {
+		Enabled         *bool  `toml:"enabled"`
+		HistoryMaxBytes *int64 `toml:"history_max_bytes"`
+	} `toml:"logging"`
+
+	Execution *struct {
+		Jobs         *int  `toml:"jobs"`
+		AutoParallel *bool `toml:"auto_parallel"`
+	} `toml:"execution"`
+}
+
+// legacyKeys maps a v0.1 declaration to the guidance its rejection carries.
+// Migration guidance is part of the contract, not a courtesy: a hard cut with
+// silent rejections would leave an adopting repository guessing which of its
+// values disappeared and whether the replacement changed behavior (FR-003).
+var legacyKeys = map[string]string{ // #nosec G101 -- migration guidance text keyed by configuration key names; no credential material.
+	"remote_state_root": "worker paths are reported by the worker in v0.2 and can no longer be chosen by a repository (SPEC-8T82 IR-004); remove the key",
+	"remote_cache_root": "worker paths are reported by the worker in v0.2 and can no longer be chosen by a repository (SPEC-8T82 IR-004); remove the key",
+	"fallback_to_local": "automatic local fallback is removed; every invocation is remote-only, so remove the key",
+	"max_sync_passes":   "moved to [sync].max_passes",
+	"lock_wait":         "moved to [sync].lock_wait",
+	"default":           "the [default] table is removed; declare the SSH alias as [remote].host",
+	"provision.fedora":  "only the Debian worker baseline is supported; declare packages in [provision.debian].packages",
+	"provision.tools":   "probe-only tool requirements are removed; declare exact versions in [tools]",
+	"provision.enabled": "setup mutation is explicit in v0.2; remove the key and run `rexec setup`",
+}
+
+// legacyLeafKeys are legacy names that may appear under any table (for example
+// `[remote].remote_state_root`), so they are matched on the final segment.
+var legacyLeafKeys = map[string]bool{
+	"remote_state_root": true,
+	"remote_cache_root": true,
+	"fallback_to_local": true,
+	"max_sync_passes":   true,
+	"lock_wait":         true,
+	"probe":             true,
+}
+
+// LoadRoot reads and fully validates the schema-1 root configuration at
+// gitRoot.
+//
+// It is the only configuration authority in the target release: no user file,
+// parent directory, environment override, or .rexecignore contributes a value,
+// and every rejection happens here, before any SSH, rsync, setup, or command
+// process exists (FR-002, FR-003, DR-001).
+func LoadRoot(gitRoot string) (Root, error) {
+	if strings.TrimSpace(gitRoot) == "" {
+		return Root{}, errorf(ReasonNoWorktree, "", "no Git worktree was discovered, so there is no root configuration to load")
+	}
+	configPath := filepath.Join(gitRoot, RootFileName)
+
+	// Lstat, never Stat: a symlink must be rejected as itself rather than
+	// followed to bytes outside the repository under review (FR-002).
+	info, err := os.Lstat(configPath)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return Root{}, errorf(ReasonMissing, RootFileName,
+			"no %s at the Git root %s; every rexec invocation requires one (run `rexec config init`)", RootFileName, gitRoot)
+	case err != nil:
+		return Root{}, errorf(ReasonUnreadable, RootFileName, "%v", err)
+	case !info.Mode().IsRegular():
+		return Root{}, errorf(ReasonNotRegularFile, RootFileName,
+			"%s must be a regular file at the Git root (found %s)", RootFileName, describeMode(info.Mode()))
+	}
+
+	if _, err := os.Lstat(filepath.Join(gitRoot, IgnoreFileName)); err == nil {
+		return Root{}, errorf(ReasonIgnoreFilePresent, IgnoreFileName,
+			"%s is not read in schema 1; move every pattern it contains into [sync].exclude in %s, in the same order, and delete the file",
+			IgnoreFileName, RootFileName)
+	}
+
+	data, err := os.ReadFile(configPath) // #nosec G304 -- the path is the discovered Git root's own configuration file.
+	if err != nil {
+		return Root{}, errorf(ReasonUnreadable, RootFileName, "%v", err)
+	}
+
+	var raw rawRoot
+	md, err := toml.Decode(string(data), &raw)
+	if err != nil {
+		return Root{}, errorf(ReasonParse, RootFileName, "%v", err)
+	}
+	if err := rejectUndecoded(md); err != nil {
+		return Root{}, err
+	}
+
+	cfg := RootDefaults()
+	cfg.setKeys = definedKeys(md)
+
+	if err := applySchema(&cfg, raw); err != nil {
+		return Root{}, err
+	}
+	if err := applyRemote(&cfg, raw); err != nil {
+		return Root{}, err
+	}
+	if err := applySSH(&cfg, raw); err != nil {
+		return Root{}, err
+	}
+	if err := applyOperational(&cfg, raw); err != nil {
+		return Root{}, err
+	}
+	if err := applyProject(&cfg, raw); err != nil {
+		return Root{}, err
+	}
+	if err := applyTools(&cfg, raw); err != nil {
+		return Root{}, err
+	}
+	return cfg, nil
+}
+
+func describeMode(mode os.FileMode) string {
+	switch {
+	case mode&os.ModeSymlink != 0:
+		return "a symbolic link"
+	case mode.IsDir():
+		return "a directory"
+	default:
+		return "an irregular file"
+	}
+}
+
+// rejectUndecoded turns every key schema 1 does not define into a rejection,
+// preferring the legacy classification so a v0.1 document is told how to
+// migrate instead of being called misspelled.
+func rejectUndecoded(md toml.MetaData) error {
+	undecoded := md.Undecoded()
+	if len(undecoded) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(undecoded))
+	for _, k := range undecoded {
+		// [tools] and [project.requirements] decode through `any`, so the
+		// decoder reports their fields as undecoded even when they are valid.
+		// Their unknown-field rejection lives in parseTool and
+		// requirementRemedy, which know each form's legal fields.
+		if len(k) > 0 && k[0] == "tools" {
+			continue
+		}
+		if len(k) > 1 && k[0] == "project" && k[1] == "requirements" {
+			continue
+		}
+		keys = append(keys, k.String())
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	sort.Strings(keys)
+
+	for _, key := range keys {
+		if legacy, guidance := classifyLegacy(key); legacy != "" {
+			return errorf(ReasonLegacyKey, key, "%q is a v0.1 declaration: %s", legacy, guidance)
+		}
+	}
+	return errorf(ReasonUnknownKey, keys[0],
+		"unknown schema-1 configuration key(s): %s", strings.Join(keys, ", "))
+}
+
+// classifyLegacy reports the legacy declaration a dotted key belongs to, if
+// any, together with its migration guidance.
+func classifyLegacy(key string) (string, string) {
+	for candidate := key; candidate != ""; candidate = parentKey(candidate) {
+		if guidance, ok := legacyKeys[candidate]; ok {
+			return candidate, guidance
+		}
+	}
+	leaf := key
+	if i := strings.LastIndex(key, "."); i >= 0 {
+		leaf = key[i+1:]
+	}
+	if legacyLeafKeys[leaf] {
+		if guidance, ok := legacyKeys[leaf]; ok {
+			return key, guidance
+		}
+		return key, "the declaration is not part of schema 1; see `rexec help config`"
+	}
+	return "", ""
+}
+
+func parentKey(key string) string {
+	i := strings.LastIndex(key, ".")
+	if i < 0 {
+		return ""
+	}
+	return key[:i]
+}
+
+// definedKeys records which effective settings the document declared, so
+// Effective can label the rest as compiled defaults.
+func definedKeys(md toml.MetaData) map[string]bool {
+	tracked := []string{
+		"schema",
+		"remote.host",
+		"ssh.batch_mode",
+		"ssh.connect_timeout_seconds",
+		"ssh.server_alive_interval_seconds",
+		"ssh.server_alive_count_max",
+		"execution.jobs",
+		"execution.auto_parallel",
+		"sync.max_passes",
+		"sync.lock_wait",
+		"sync.exclude",
+		"logging.enabled",
+		"logging.history_max_bytes",
+		"provision.debian.packages",
+	}
+	out := make(map[string]bool, len(tracked))
+	for _, key := range tracked {
+		if md.IsDefined(strings.Split(key, ".")...) {
+			out[key] = true
+		}
+	}
+	return out
+}
+
+func applySchema(cfg *Root, raw rawRoot) error {
+	if raw.Schema == nil {
+		return errorf(ReasonSchemaMissing, "schema",
+			"schema is required; declare `schema = %d` as the first line", SchemaVersion)
+	}
+	if *raw.Schema != SchemaVersion {
+		return errorf(ReasonSchemaUnsupported, "schema",
+			"schema %d is not supported; this release accepts schema %d only", *raw.Schema, SchemaVersion)
+	}
+	cfg.Schema = *raw.Schema
+	return nil
+}
+
+func applyRemote(cfg *Root, raw rawRoot) error {
+	if raw.Remote == nil || raw.Remote.Host == nil || strings.TrimSpace(*raw.Remote.Host) == "" {
+		return errorf(ReasonHostMissing, "remote.host",
+			"remote.host is required and names the OpenSSH alias of the worker")
+	}
+	host := *raw.Remote.Host
+	// An alias reaches ssh as one destination argv element. A leading "-" would
+	// be read as an option (a "-oProxyCommand=..." alias is remote code
+	// execution), and whitespace or control characters would split or corrupt
+	// that element.
+	if strings.HasPrefix(host, "-") {
+		return errorf(ReasonHostUnsafe, "remote.host",
+			"%q begins with '-' and OpenSSH would read it as an option, not a destination", host)
+	}
+	if strings.IndexFunc(host, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return errorf(ReasonHostUnsafe, "remote.host",
+			"%q contains whitespace or control characters; an alias must be one argv element", host)
+	}
+	cfg.Remote.Host = host
+	return nil
+}
+
+func applySSH(cfg *Root, raw rawRoot) error {
+	if raw.SSH == nil {
+		return nil
+	}
+	if raw.SSH.BatchMode != nil {
+		if !*raw.SSH.BatchMode {
+			return errorf(ReasonSSHBatchModeDisabled, "ssh.batch_mode",
+				"batch_mode must be true: with interactive authentication enabled an unattended invocation blocks on a password prompt instead of failing")
+		}
+		cfg.SSH.BatchMode = true
+	}
+	bounded := []struct {
+		key      string
+		value    *int
+		min, max int
+		target   *int
+	}{
+		{"ssh.connect_timeout_seconds", raw.SSH.ConnectTimeoutSeconds, MinConnectTimeoutSeconds, MaxConnectTimeoutSeconds, &cfg.SSH.ConnectTimeoutSeconds},
+		{"ssh.server_alive_interval_seconds", raw.SSH.ServerAliveIntervalSeconds, MinServerAliveIntervalSeconds, MaxServerAliveIntervalSeconds, &cfg.SSH.ServerAliveIntervalSeconds},
+		{"ssh.server_alive_count_max", raw.SSH.ServerAliveCountMax, MinServerAliveCountMax, MaxServerAliveCountMax, &cfg.SSH.ServerAliveCountMax},
+	}
+	for _, b := range bounded {
+		if b.value == nil {
+			continue
+		}
+		if *b.value < b.min || *b.value > b.max {
+			return errorf(ReasonSSHOutOfRange, b.key,
+				"%d is outside the schema-1 range %d..%d; zero and negative values disable the control entirely", *b.value, b.min, b.max)
+		}
+		*b.target = *b.value
+	}
+	return nil
+}
+
+func applyOperational(cfg *Root, raw rawRoot) error {
+	if raw.Execution != nil {
+		if raw.Execution.AutoParallel != nil {
+			cfg.Execution.AutoParallel = *raw.Execution.AutoParallel
+		}
+		if raw.Execution.Jobs != nil {
+			if *raw.Execution.Jobs < 0 {
+				return errorf(ReasonValueOutOfRange, "execution.jobs",
+					"%d is negative; use 0 to detect the worker's logical CPUs", *raw.Execution.Jobs)
+			}
+			cfg.Execution.Jobs = *raw.Execution.Jobs
+		}
+	}
+
+	if raw.Sync != nil {
+		if raw.Sync.MaxPasses != nil {
+			if *raw.Sync.MaxPasses < 1 {
+				return errorf(ReasonValueOutOfRange, "sync.max_passes",
+					"%d is not a usable pass count; at least one synchronization pass must run", *raw.Sync.MaxPasses)
+			}
+			cfg.Sync.MaxPasses = *raw.Sync.MaxPasses
+		}
+		if raw.Sync.LockWait != nil {
+			cfg.Sync.LockWait = *raw.Sync.LockWait
+		}
+		for _, pattern := range raw.Sync.Exclude {
+			if strings.TrimSpace(pattern) == "" {
+				return errorf(ReasonSyncPathUnsafe, "sync.exclude",
+					"an empty exclusion would match nothing and hide the intent of the entry")
+			}
+			if strings.ContainsAny(pattern, "\n\r\x00") {
+				return errorf(ReasonSyncPathUnsafe, "sync.exclude",
+					"%q contains a newline or NUL; an exclusion must survive as one rsync argument", pattern)
+			}
+		}
+		cfg.Sync.Exclude = append([]string(nil), raw.Sync.Exclude...)
+	}
+
+	if raw.Logging != nil {
+		if raw.Logging.Enabled != nil {
+			cfg.Logging.Enabled = *raw.Logging.Enabled
+		}
+		if raw.Logging.HistoryMaxBytes != nil {
+			if *raw.Logging.HistoryMaxBytes < 1 {
+				return errorf(ReasonValueOutOfRange, "logging.history_max_bytes",
+					"%d would rotate the history on every write; declare a positive byte bound", *raw.Logging.HistoryMaxBytes)
+			}
+			cfg.Logging.HistoryMaxBytes = *raw.Logging.HistoryMaxBytes
+		}
+	}
+
+	if raw.Provision != nil && raw.Provision.Debian != nil {
+		for _, pkg := range raw.Provision.Debian.Packages {
+			if strings.TrimSpace(pkg) == "" || strings.HasPrefix(pkg, "-") || strings.ContainsAny(pkg, " \t\n\r\x00") {
+				return errorf(ReasonValueOutOfRange, "provision.debian.packages",
+					"%q is not a usable package name; names reach apt as separate argv values", pkg)
+			}
+		}
+		cfg.Debian.Packages = append([]string(nil), raw.Provision.Debian.Packages...)
+	}
+
+	for name := range raw.Env {
+		if !isShellVariableName(name) {
+			return errorf(ReasonEnvNameInvalid, "env."+name,
+				"%q is not a POSIX environment variable name", name)
+		}
+	}
+	if len(raw.Env) > 0 {
+		cfg.Env = make(map[string]string, len(raw.Env))
+		maps.Copy(cfg.Env, raw.Env)
+	}
+	return nil
+}
+
+func isShellVariableName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_':
+		case c >= '0' && c <= '9' && i > 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func applyProject(cfg *Root, raw rawRoot) error {
+	if raw.Project == nil || len(raw.Project.Requirements) == 0 {
+		return nil
+	}
+	paths := make([]string, 0, len(raw.Project.Requirements))
+	for p := range raw.Project.Requirements {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+
+	for _, p := range paths {
+		key := "project.requirements." + p
+		if err := validateWorkspaceRelativePath(key, p); err != nil {
+			return err
+		}
+		remedy, err := requirementRemedy(key, raw.Project.Requirements[p])
+		if err != nil {
+			return err
+		}
+		cfg.Project = append(cfg.Project, Requirement{Path: p, Remedy: remedy})
+	}
+	return nil
+}
+
+// requirementRemedy accepts either a remedy string or a { remedy = "..." }
+// table. The remedy is display text: it is never parsed, expanded, or executed,
+// so no validation beyond "it is a string" applies (FR-014, NG-002).
+func requirementRemedy(key string, value any) (string, error) {
+	switch v := value.(type) {
+	case string:
+		return v, nil
+	case map[string]any:
+		remedy := ""
+		for field, fieldValue := range v {
+			if field != "remedy" {
+				return "", errorf(ReasonUnknownKey, key, "unknown requirement field %q (expected: remedy)", field)
+			}
+			s, ok := fieldValue.(string)
+			if !ok {
+				return "", errorf(ReasonUnknownKey, key, "remedy must be display text")
+			}
+			remedy = s
+		}
+		return remedy, nil
+	default:
+		return "", errorf(ReasonUnknownKey, key, "a requirement is a remedy string or a { remedy = \"...\" } table")
+	}
+}
+
+// validateWorkspaceRelativePath refuses anything that would resolve outside the
+// synchronized workspace. It refuses by name rather than normalizing an escape
+// away, so a configuration that meant to reach outside fails visibly.
+func validateWorkspaceRelativePath(key, p string) error {
+	switch {
+	case strings.TrimSpace(p) == "":
+		return errorf(ReasonProjectPathUnsafe, key, "a requirement path must not be empty")
+	case strings.ContainsAny(p, "\n\r\x00"):
+		return errorf(ReasonProjectPathUnsafe, key, "%q contains a newline or NUL", p)
+	case path.IsAbs(p), filepath.IsAbs(p):
+		return errorf(ReasonProjectPathUnsafe, key, "%q is absolute; requirement paths are workspace-relative", p)
+	}
+	clean := path.Clean(strings.ReplaceAll(p, `\`, "/"))
+	if clean == ".." || strings.HasPrefix(clean, "../") {
+		return errorf(ReasonProjectPathUnsafe, key, "%q escapes the workspace", p)
+	}
+	return nil
+}
+
+func applyTools(cfg *Root, raw rawRoot) error {
+	if len(raw.Tools) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(raw.Tools))
+	for k := range raw.Tools {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	declaredCore := map[string]bool{}
+	tools := make([]Tool, 0, len(keys))
+	for _, key := range keys {
+		tool, err := parseTool(key, raw.Tools[key])
+		if err != nil {
+			return err
+		}
+		if tool.Backend == BackendCore {
+			declaredCore[tool.Name] = true
+		}
+		tools = append(tools, tool)
+	}
+
+	// The runtime check runs after the whole table is parsed: declaration order
+	// in TOML is not significant, so `npm:typescript` before `node` is valid.
+	for _, tool := range tools {
+		runtime, needs := runtimeDependency[tool.Backend]
+		if !needs || declaredCore[runtime] {
+			continue
+		}
+		return errorf(ReasonToolRuntimeMissing, "tools."+tool.Key,
+			"the %s backend runs under %s, which this configuration does not declare; add %s = \"<exact version>\" to [tools]",
+			tool.Backend, runtime, runtime)
+	}
+
+	sort.Slice(tools, func(i, j int) bool { return tools[i].Canonical() < tools[j].Canonical() })
+	cfg.Tools = tools
+	return nil
+}
+
+// parseTool resolves one [tools] entry from its string or table form.
+func parseTool(key string, value any) (Tool, error) {
+	qualifiedKey := "tools." + key
+	backend, name, err := splitToolKey(key)
+	if err != nil {
+		return Tool{}, requalify(err, qualifiedKey)
+	}
+	tool := Tool{Key: key, Backend: backend, Name: name}
+
+	switch v := value.(type) {
+	case string:
+		tool.Version = v
+	case map[string]any:
+		for field, fieldValue := range v {
+			s, ok := fieldValue.(string)
+			if !ok {
+				return Tool{}, errorf(ReasonUnknownKey, qualifiedKey, "field %q must be a string", field)
+			}
+			switch field {
+			case "version":
+				tool.Version = s
+			case "url":
+				tool.URL = s
+			case "verify":
+				tool.Verify = s
+			case "checksum":
+				tool.Checksum = s
+			default:
+				return Tool{}, errorf(ReasonUnknownKey, qualifiedKey,
+					"unknown declaration field %q (expected: version, url, verify, checksum)", field)
+			}
+		}
+	default:
+		return Tool{}, errorf(ReasonToolIncomplete, qualifiedKey,
+			"a declaration is an exact version string or a table declaring one")
+	}
+
+	if err := validateVersion(qualifiedKey, tool.Version); err != nil {
+		return Tool{}, err
+	}
+	if tool.Backend == BackendHTTP && strings.TrimSpace(tool.URL) == "" {
+		return Tool{}, errorf(ReasonToolIncomplete, qualifiedKey, "the http backend requires an artifact url")
+	}
+	if tool.Backend != BackendHTTP && tool.URL != "" {
+		return Tool{}, errorf(ReasonUnknownKey, qualifiedKey, "url is only valid for the http backend")
+	}
+	tool.Key = key
+	if err := resolveVerification(&tool); err != nil {
+		return Tool{}, requalify(err, qualifiedKey)
+	}
+	return tool, nil
+}
+
+// requalify rewrites a tool error's Key to its dotted configuration path, so
+// every rejection points at the same coordinate space regardless of which
+// helper produced it.
+func requalify(err error, key string) error {
+	var ce *Error
+	if errors.As(err, &ce) {
+		return &Error{Reason: ce.Reason, Key: key, Message: ce.Message}
+	}
+	return fmt.Errorf("%s: %w", key, err)
+}
