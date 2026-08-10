@@ -14,7 +14,7 @@ rexec <subcommand> [options]
 
 ## DESCRIPTION
 
-`rexec` synchronizes the current repository to `worker` over `rsync`, runs the given command there over `ssh`, streams its output back, and exits with the remote command's own exit code. When the remote host is unavailable it falls back to running the command locally unless `--remote-only` is given. See `docs/specs/remote-execution.md` for the full specification this implementation follows.
+`rexec` finds the Git repository containing the current directory, synchronizes it to `rexec` over `rsync`, runs the given command there over `ssh`, streams its output back, and exits with the remote command's own exit code. When the remote host is unavailable it falls back to running the command locally unless `--remote-only` is given or `fallback_to_local` is disabled. See `docs/specs/remote-execution.md` for the full specification this implementation follows.
 
 ## INSTALLATION
 
@@ -50,7 +50,7 @@ built-in defaults < user config (~/.config/rexec/config.toml) < repository confi
 
 ```toml
 [default]
-host = "worker"
+host = "rexec"
 remote_state_root = "~/.local/state/rexec"
 remote_cache_root = "~/.cache/rexec"
 max_sync_passes = 3
@@ -65,7 +65,7 @@ server_alive_count_max = 3
 
 [execution]
 auto_parallel = true
-# Omit `jobs` to use all logical CPUs detected on the worker.
+# Omit `jobs` to use all logical CPUs detected on rexec.
 
 [provision]
 enabled = true
@@ -76,7 +76,7 @@ packages = [
 ]
 ```
 
-The SSH host is the exact SSH alias configured in `~/.ssh/config` (`worker` above); `rexec` does not duplicate hostname, user, or key configuration that already belongs there. The value must be one SSH destination argument: it cannot be empty, begin with `-`, or contain whitespace or control characters.
+The SSH host is the exact SSH alias configured in `~/.ssh/config` (`rexec` above); `rexec` does not duplicate hostname, user, or key configuration that already belongs there. The value must be one SSH destination argument: it cannot be empty, begin with `-`, or contain whitespace or control characters.
 
 ### Repository configuration — `.rexec.toml`
 
@@ -84,7 +84,7 @@ Optional, at the repository root:
 
 ```toml
 [remote]
-host = "worker"
+host = "rexec"
 
 [env]
 UV_CACHE_DIR = "{remote_cache}/uv"
@@ -117,7 +117,7 @@ Exclusion applies at synchronization time only: it stops a file from being sent,
 
 ## EVERYDAY USAGE
 
-Run a command on `worker`, falling back locally if the host is unreachable:
+Run a command on `rexec`, falling back locally if the host is unreachable:
 
 ```bash
 rexec -- uv run pytest
@@ -163,7 +163,7 @@ Runs the environment checklist described in spec §16: SSH reachability and batc
 
 ### `rexec sync`
 
-Synchronizes the workspace to `worker` without executing a command.
+Synchronizes the workspace to `rexec` without executing a command.
 
 ### `rexec path`
 
@@ -171,7 +171,7 @@ Prints the remote workspace path for the current repository.
 
 ### `rexec clean [--cache|--all]`
 
-Removes remote workspace state. `--cache` clears cached artifacts only; `--all` removes the full remote workspace for this repository.
+Removes the synchronized worktree. `--cache` removes this workspace's remote cache instead; `--all` removes both.
 
 ### `rexec config init [--repo] [--force]`
 
@@ -205,7 +205,7 @@ Each `--pull` path is validated lexically and then resolved on the remote host. 
 | `24` | Artifact pull failure. |
 | `25` | Package convergence succeeded but declared tools remain unresolved. |
 
-Codes `20`-`24` are the reserved transport/client range; `rexec` never reuses them for a remote program's own exit status.
+Codes `20`-`24` identify `rexec`-side failures when `rexec`, rather than the requested program, selects the status. A requested command's own status always passes through unchanged.
 
 ## LOGGING
 
@@ -213,7 +213,7 @@ Codes `20`-`24` are the reserved transport/client range; `rexec` never reuses th
 
 | File | Contents |
 | --- | --- |
-| `history.jsonl` | One JSON record appended per invocation. |
+| `history.jsonl` | One JSON record appended per logged repository invocation. |
 | `history.jsonl.1` | The previous generation, kept after rotation. |
 | `last-run.log` | The most recent available run's redacted debug diagnostics; a concurrent writer skips this best-effort file. |
 | `.gitignore` | `*`, written on first use, so the directory ignores itself. |
@@ -228,7 +228,7 @@ Each `history.jsonl` record carries these fields:
 | `version` | The `rexec` build that produced the record. |
 | `workspace_id` | Stable per-checkout workspace identifier. |
 | `host` | The configured ssh alias; empty for a `--local` run, which selects no host. |
-| `mode` | `remote`, `local-fallback`, or `local`. |
+| `mode` | `remote`, `local-fallback`, `local`, `sync`, `clean`, `setup`, or `doctor`. |
 | `argv` | A redacted summary of the effective command after any parallelism rewriting. |
 | `rel_dir` | The caller's directory relative to the repository root. |
 | `sync_passes`, `sync_ms` | Convergence passes and their wall-clock duration. |
