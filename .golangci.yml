@@ -9,6 +9,12 @@ linters:
     - errorlint
     - gosec
     - misspell
+    # `modernize` reports code that a newer Go expresses better (min/max, maps.Copy,
+    # strings.SplitSeq). Its findings track the x/tools version compiled into the
+    # pinned golangci-lint, not the toolchain in go.mod, so bumping
+    # GOLANGCI_LINT_VERSION can surface new ones; that is a lint bump to absorb, not
+    # a regression. An editor's gopls may be newer still and flag more than CI does.
+    - modernize
   disable:
     # `make go-vet` owns vet output so local and CI runs use the Go toolchain's exact analyzer version.
     - govet

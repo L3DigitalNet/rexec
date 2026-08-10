@@ -315,7 +315,7 @@ func TestRunLogNeverReachesTheMirror(t *testing.T) {
 	if rsync == "" {
 		t.Fatal("no rsync invocation was recorded")
 	}
-	for _, line := range strings.Split(strings.TrimSpace(rsync), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(rsync), "\n") {
 		if !strings.Contains(line, "--delete") {
 			continue // a pull, which carries no exclude rules
 		}

@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -193,9 +194,7 @@ func mergeInto(dst *Config, raw rawConfig) {
 		if dst.Env == nil {
 			dst.Env = make(map[string]string, len(raw.Env))
 		}
-		for k, v := range raw.Env {
-			dst.Env[k] = v
-		}
+		maps.Copy(dst.Env, raw.Env)
 	}
 
 	if raw.Sync != nil && len(raw.Sync.Exclude) > 0 {

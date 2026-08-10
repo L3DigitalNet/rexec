@@ -895,7 +895,7 @@ func TestCmdSetupRequestsATTYOnlyForAnInteractiveStdin(t *testing.T) {
 				t.Fatal("no ssh invocation was recorded")
 			}
 			gotTTY := false
-			for _, line := range strings.Split(strings.TrimSpace(argvs), "\n") {
+			for line := range strings.SplitSeq(strings.TrimSpace(argvs), "\n") {
 				if strings.HasPrefix(line, "-t ") {
 					gotTTY = true
 				}
@@ -933,7 +933,7 @@ func TestCmdSetupSudoInteractivityFollowsStdin(t *testing.T) {
 			}
 
 			var sudo string
-			for _, line := range strings.Split(strings.TrimSpace(p.sshCommands(t)), "\n") {
+			for line := range strings.SplitSeq(strings.TrimSpace(p.sshCommands(t)), "\n") {
 				if strings.Contains(line, "sudo") {
 					sudo = line
 					break

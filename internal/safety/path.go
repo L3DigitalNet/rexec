@@ -131,7 +131,7 @@ func checkComponents(p string) error {
 	if strings.ContainsRune(p, 0) {
 		return fmt.Errorf("path %q contains NUL: %w", p, ErrInvalidPath)
 	}
-	for _, component := range strings.Split(p, "/") {
+	for component := range strings.SplitSeq(p, "/") {
 		if component == "" {
 			continue
 		}

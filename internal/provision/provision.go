@@ -531,7 +531,7 @@ func (e *UnsatisfiedToolsError) Error() string {
 // "unknown distribution" must never be treated as a supported one.
 func ParseOSRelease(content string) (OSInfo, error) {
 	var info OSInfo
-	for _, line := range strings.Split(content, "\n") {
+	for line := range strings.SplitSeq(content, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
@@ -576,7 +576,7 @@ func unquoteOSReleaseValue(v string) string {
 // matches a requested name.
 func ParseRPMQuery(out string, requested []string) (satisfied, missing []string) {
 	present := make(map[string]bool, len(requested))
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.ContainsAny(line, " \t") {
 			continue
@@ -607,7 +607,7 @@ func ParseRPMQuery(out string, requested []string) (satisfied, missing []string)
 // rather than a failure.
 func ParseDpkgQuery(out string, requested []string) (satisfied, missing []string) {
 	present := make(map[string]bool, len(requested))
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		name, status, ok := strings.Cut(strings.TrimSpace(line), " ")
 		if !ok {
 			continue

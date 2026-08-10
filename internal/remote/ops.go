@@ -61,13 +61,7 @@ func (c *Client) Preflight(ctx context.Context) error {
 
 func (c *Client) preflightTimeout() time.Duration {
 	d := time.Duration(c.SSH.ConnectTimeoutSeconds)*time.Second + preflightGrace
-	if d < preflightMinTimeout {
-		d = preflightMinTimeout
-	}
-	if d > preflightMaxTimeout {
-		d = preflightMaxTimeout
-	}
-	return d
+	return min(max(d, preflightMinTimeout), preflightMaxTimeout)
 }
 
 // DetectCPUs reports the number of logical CPUs available to remote processes,

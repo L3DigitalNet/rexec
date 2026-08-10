@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"strconv"
 	"time"
@@ -284,9 +285,7 @@ func buildEnv(cfg config.Config, paths remotePaths, jobs int, forwarded []string
 	for name, value := range cfg.Env {
 		env[name] = config.ExpandRemote(value, paths.CacheDir, paths.WorkspaceState)
 	}
-	for name, value := range envMap(forwarded) {
-		env[name] = value
-	}
+	maps.Copy(env, envMap(forwarded))
 	return env
 }
 

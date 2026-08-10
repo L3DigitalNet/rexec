@@ -153,7 +153,7 @@ func preparePullDestination(destRoot, localTarget string) (string, error) {
 	parentRel := filepath.Dir(relTarget)
 	if parentRel != "." {
 		current := ""
-		for _, component := range strings.Split(parentRel, string(filepath.Separator)) {
+		for component := range strings.SplitSeq(parentRel, string(filepath.Separator)) {
 			current = filepath.Join(current, component)
 			info, statErr := root.Lstat(current)
 			switch {
