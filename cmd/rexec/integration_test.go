@@ -24,17 +24,23 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		panic(err)
 	}
-	defer func() { _ = os.RemoveAll(dir) }()
+	// Cleanup is explicit on every path out of this function rather than
+	// deferred: os.Exit does not run deferred functions, so a defer here would
+	// leak the ~5 MB build directory on every `go test` invocation forever.
+	cleanup := func() { _ = os.RemoveAll(dir) }
 
 	rexecBinary = filepath.Join(dir, "rexec")
 	build := osexec.Command("go", "build", "-o", rexecBinary, ".") // #nosec G204 -- the test builds the package under test into its own temporary directory.
 	build.Stdout = os.Stderr
 	build.Stderr = os.Stderr
 	if err := build.Run(); err != nil {
+		cleanup()
 		panic("building cmd/rexec: " + err.Error())
 	}
 
-	os.Exit(m.Run())
+	code := m.Run()
+	cleanup()
+	os.Exit(code)
 }
 
 // sandbox is one hermetic invocation environment: a Git repository plus private
