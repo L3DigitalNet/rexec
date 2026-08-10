@@ -20,7 +20,7 @@ const MandatoryExclude = ".git/"
 // RunLogExclude keeps rexec's own repository-local execution log out of the
 // mirror.
 //
-// <repo>/.rexec holds history.jsonl and last-run.log (see internal/runlog),
+// <repo>/.rexec holds history.jsonl and diagnostics.log (see internal/runlog),
 // which are local records of what rexec did. Sending them would put a growing,
 // constantly rewritten file into every transfer, and — because the remote side
 // never writes it — the deletion pass would fight the local writer. It is

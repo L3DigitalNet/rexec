@@ -3,7 +3,7 @@
 // Everything it produces lives in a single directory at the repository root:
 //
 //	<repo>/.rexec/history.jsonl    one JSON record appended per invocation
-//	<repo>/.rexec/last-run.log     the most recent run's debug diagnostics
+//	<repo>/.rexec/diagnostics.log  appended, correlated debug diagnostics
 //	<repo>/.rexec/.gitignore       "*", so the directory ignores itself
 //
 // The log is repository-local on purpose: "what did rexec do in this project"
@@ -26,9 +26,9 @@
 // .rexec/.rotate.lock. Keeping the append inside the critical section matters:
 // a writer that opened the old generation after another process renamed it
 // would otherwise successfully append a record that history.jsonl no longer
-// contains. last-run.log has its own lifetime lock, held until the returned
-// file is closed. A concurrent writer skips that best-effort log instead of
-// waiting, so logging never delays the requested command.
+// contains. diagnostics.log is opened with O_APPEND and every record carries
+// an invocation id, so concurrent invocations retain evidence without taking a
+// lifetime lock or erasing one another's failures.
 package runlog
 
 import (
@@ -39,6 +39,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -57,9 +58,8 @@ const (
 	// history, replaced on each rotation.
 	RotatedHistoryName = "history.jsonl.1"
 
-	// LastRunName is the current run's diagnostic log, truncated at the start
-	// of every run.
-	LastRunName = "last-run.log"
+	// DiagnosticsName is the append-only correlated diagnostic log.
+	DiagnosticsName = "diagnostics.log"
 
 	// GitignoreName is the self-ignoring rule file written on first use.
 	GitignoreName = ".gitignore"
@@ -68,9 +68,6 @@ const (
 	// processes and the append immediately following it. It is a separate file
 	// from the history so taking the lock cannot disturb the data being rotated.
 	RotateLockName = ".rotate.lock"
-
-	// LastRunLockName serializes last-run.log writers for their full lifetime.
-	LastRunLockName = ".last-run.lock"
 )
 
 // DefaultHistoryMaxBytes is the size at which history.jsonl is rotated.
@@ -122,8 +119,14 @@ const (
 // secret would make rexec unsafe to enable by default. Argv therefore keeps only
 // the executable identity and a redaction summary, never caller-supplied values.
 type Record struct {
-	// Timestamp is when the invocation finished, in RFC 3339 form.
-	Timestamp string `json:"ts"`
+	// InvocationID correlates this summary with diagnostics.log records.
+	InvocationID string `json:"invocation_id"`
+
+	// StartedAt and Timestamp bound the invocation in RFC 3339 form;
+	// DurationMS is the elapsed wall-clock time.
+	StartedAt  string `json:"started_at"`
+	Timestamp  string `json:"ts"`
+	DurationMS int64  `json:"duration_ms"`
 
 	// Version is the rexec build that produced the record.
 	Version string `json:"version"`
@@ -135,7 +138,7 @@ type Record struct {
 	// never selects a host.
 	Host string `json:"host"`
 
-	// Mode is one of ModeRemote, ModeLocalFallback or ModeLocal.
+	// Mode identifies an execution location or management subcommand.
 	Mode string `json:"mode"`
 
 	// Argv is a redacted summary of the effective command after any parallelism
@@ -166,6 +169,28 @@ type Record struct {
 	// ParallelInjected reports whether the argv was rewritten with a
 	// concurrency option.
 	ParallelInjected bool `json:"parallel_injected"`
+
+	// Phase names the last pipeline phase reached. Reason is a bounded,
+	// single-line diagnostic when rexec has an error to record.
+	Phase  string `json:"phase"`
+	Reason string `json:"reason"`
+
+	// RemoteExecution distinguishes a command that started, may have started,
+	// or definitely never started on the worker.
+	RemoteExecution string `json:"remote_execution"`
+
+	// CommandExitCode is nil when no requested command produced a known result;
+	// keeping it separate from ExitCode exposes pull failures and other rexec
+	// overrides without losing the command's outcome.
+	CommandExitCode *int `json:"command_exit_code"`
+
+	// FallbackReason classifies why a remote attempt became a local run.
+	FallbackReason string `json:"fallback_reason"`
+
+	// PreflightMS and LockWaitMS expose the two phases that finish before sync
+	// timing begins and commonly explain an otherwise opaque exit 21.
+	PreflightMS int64 `json:"preflight_ms"`
+	LockWaitMS  int64 `json:"lock_wait_ms"`
 
 	// ExitCode is the status rexec returned to its caller.
 	ExitCode int `json:"exit_code"`
@@ -306,8 +331,8 @@ func (l *Logger) Append(rec Record) error {
 // HistoryPath reports the history file's path.
 func (l *Logger) HistoryPath() string { return filepath.Join(l.dir, HistoryName) }
 
-// LastRunPath reports the current run's diagnostic log path.
-func (l *Logger) LastRunPath() string { return filepath.Join(l.dir, LastRunName) }
+// DiagnosticsPath reports the append-only diagnostic log path.
+func (l *Logger) DiagnosticsPath() string { return filepath.Join(l.dir, DiagnosticsName) }
 
 // rotateIfLarge renames the history aside once it exceeds the cap.
 //
@@ -350,51 +375,23 @@ func (l *Logger) oversize(dir *os.Root, name string) (bool, error) {
 	return info.Size() >= l.maxBytes, nil
 }
 
-// OpenLastRun truncates and opens the current run's diagnostic log. The caller
-// owns closing it. Contention returns an error immediately: the caller must run
-// without last-run logging rather than delay the requested command.
-func (l *Logger) OpenLastRun() (*LockedFile, error) {
+// OpenDiagnostics opens the correlated diagnostic stream for append. O_APPEND
+// keeps each handler write attached to the current end even when several rexec
+// processes share the repository; invocation ids make interleaved lines
+// attributable without serializing the commands themselves.
+func (l *Logger) OpenDiagnostics() (*os.File, error) {
 	dir, err := l.openDir()
 	if err != nil {
 		return nil, err
 	}
-	lock, err := l.acquireLock(dir, LastRunLockName, false /* wait */)
-	if err != nil {
-		_ = dir.Close()
-		return nil, err
-	}
+	defer func() { _ = dir.Close() }()
 
-	path := l.LastRunPath()
-	f, err := openRegular(dir, LastRunName, os.O_CREATE|os.O_WRONLY, filePerm)
+	path := l.DiagnosticsPath()
+	f, err := openRegular(dir, DiagnosticsName, os.O_APPEND|os.O_CREATE|os.O_WRONLY, filePerm)
 	if err != nil {
-		lock.release()
-		_ = dir.Close()
 		return nil, fmt.Errorf("runlog: open %s: %w", path, err)
 	}
-	if err := f.Truncate(0); err != nil {
-		_ = f.Close()
-		lock.release()
-		_ = dir.Close()
-		return nil, fmt.Errorf("runlog: truncate %s: %w", path, err)
-	}
-	return &LockedFile{File: f, lock: lock, dir: dir}, nil
-}
-
-// LockedFile holds last-run.log's writer lock until Close.
-type LockedFile struct {
-	*os.File
-	lock *heldLock
-	dir  *os.Root
-}
-
-// Close closes the log before releasing the writer lock to the next run.
-func (f *LockedFile) Close() error {
-	err := f.File.Close()
-	f.lock.release()
-	if closeErr := f.dir.Close(); err == nil {
-		err = closeErr
-	}
-	return err
+	return f, nil
 }
 
 type heldLock struct{ flock *flock.Flock }
@@ -528,6 +525,39 @@ func SafeArgv(argv []string) []string {
 		return []string{executable}
 	}
 	return []string{executable, fmt.Sprintf("<%d arguments redacted>", len(argv)-1)}
+}
+
+const maxReasonRunes = 2048
+
+// SafeReason bounds a persisted diagnostic and removes line breaks and control
+// characters so one failure cannot corrupt the JSONL shape or impersonate a
+// second diagnostic record. Callers must still avoid passing command or
+// environment values; this function is a structural boundary, not a secret
+// detector.
+func SafeReason(reason string) string {
+	reason = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' || r < ' ' || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, reason)
+	reason = strings.Join(strings.Fields(reason), " ")
+	runes := []rune(reason)
+	if len(runes) > maxReasonRunes {
+		reason = string(runes[:maxReasonRunes])
+	}
+	return reason
+}
+
+var invocationSequence atomic.Uint64
+
+// NewInvocationID returns a process-unique correlation key without depending
+// on entropy availability. Nanosecond time, pid, and a per-process sequence
+// keep simultaneous agent invocations distinct across processes and tests.
+func NewInvocationID() string {
+	return fmt.Sprintf("%s-%d-%d",
+		time.Now().UTC().Format("20060102T150405.000000000Z"),
+		os.Getpid(), invocationSequence.Add(1))
 }
 
 // Now returns the timestamp format Record.Timestamp uses. It is a function so

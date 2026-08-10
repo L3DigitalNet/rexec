@@ -18,4 +18,4 @@
 - `internal/remote` — the SSH transport that runs a local intent as a remote command.
 - `internal/sync` — mirrors the authoritative local repository onto the remote workspace.
 - `internal/provision` — converges the remote host to rexec's declared package/tool baseline; dispatches per-OS to Fedora (`dnf5`) and Debian/Ubuntu (`apt-get`) providers.
-- `internal/runlog` — writes repo-local execution history (`.rexec/history.jsonl`, `.rexec/last-run.log`) under `[logging]` config.
+- `internal/runlog` — writes rotating history and append-only correlated diagnostics under `.rexec/`, governed by `[logging]` config.

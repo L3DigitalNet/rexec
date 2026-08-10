@@ -8,3 +8,4 @@
 | 004 | symlink-paths-crossed-trust-boundaries | Owned paths could follow links outside their roots |
 | 005 | execution-logs-retained-command-secrets | Persistent logs retained argv and followed log links |
 | 006 | testmain-leaked-a-build-directory-per-run | `os.Exit` skipped `TestMain`'s deferred cleanup |
+| 007 | client-failure-evidence-was-overwritten | Exit-21 reasons were absent and later runs replaced diagnostics |

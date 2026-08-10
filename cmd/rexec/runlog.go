@@ -21,12 +21,14 @@ import (
 // The recorder is attached after workspace discovery, because the log lives at
 // the repository root and nothing before discovery knows where that is. The few
 // diagnostics emitted before attachment (workspace discovery itself) therefore
-// reach the terminal but not last-run.log, which is why cmdRun re-states the
+// reach the terminal but not diagnostics.log, which is why cmdRun re-states the
 // run's identity immediately after attaching.
 type runRecorder struct {
-	logger *runlog.Logger
-	file   *runlog.LockedFile
-	rec    runlog.Record
+	logger  *runlog.Logger
+	file    *os.File
+	rec     runlog.Record
+	started time.Time
+	phase   string
 
 	// restore puts the previous slog default back when the run ends, so a test
 	// (or any second call to run) does not inherit a handler writing to a closed
@@ -87,24 +89,30 @@ func manageArgv(inv invocation) []string {
 }
 
 // runRecorded wraps a management subcommand in the same best-effort logging a
-// run gets: the workspace is discovered once, the recorder owns last-run.log for
+// run gets: the workspace is discovered once, the recorder owns diagnostics.log for
 // the command's duration, and exactly one history record is appended with the
 // status the caller sees.
-func runRecorded(ctx context.Context, inv invocation, mode string, body func(context.Context, *app) (int, error)) (int, error) {
+func runRecorded(ctx context.Context, inv invocation, mode string, body func(context.Context, *app, *runRecorder) (int, error)) (int, error) {
 	a, err := newApp()
 	if err != nil {
-		// Discovery failed, so there is no repository root to log into; the
-		// diagnostic is the caller's error return.
+		if a != nil {
+			rec := newManageRecorder(a, inv, mode)
+			rec.enterPhase("configuration")
+			rec.finish(remote.ExitClientFailure, err)
+			rec.close()
+		}
+		// Discovery failures have no repository root where evidence could live.
 		return remote.ExitClientFailure, err
 	}
 
 	rec := newManageRecorder(a, inv, mode)
 	defer rec.close()
+	rec.enterPhase(mode)
 	// Restated after the recorder attaches, for the same reason cmdRun does it:
 	// workspace discovery necessarily precedes the log it would be written to.
 	slog.Debug(mode, "host", a.cfg.Host, "workspace_id", a.id, "repo_root", a.ws.Root)
 
-	code, err := body(ctx, a)
+	code, err := body(ctx, a, rec)
 	rec.finish(code, err)
 	return code, err
 }
@@ -112,11 +120,15 @@ func runRecorded(ctx context.Context, inv invocation, mode string, body func(con
 // newRecorder fills in the identity fields every record shares and attaches the
 // run log when logging is enabled and usable.
 func newRecorder(a *app, inv invocation, rec runlog.Record) *runRecorder {
+	started := time.Now()
+	rec.InvocationID = runlog.NewInvocationID()
+	rec.StartedAt = started.Format(time.RFC3339)
 	rec.Version = version
 	rec.WorkspaceID = a.id
 	rec.Host = a.cfg.Host
 	rec.RelDir = a.ws.RelDir
-	r := &runRecorder{rec: rec}
+	rec.RemoteExecution = "not-started"
+	r := &runRecorder{rec: rec, started: started, phase: "initialization"}
 
 	if !a.cfg.Logging.Enabled {
 		// Nothing is created: a user who turned logging off must find no
@@ -130,18 +142,17 @@ func newRecorder(a *app, inv invocation, rec runlog.Record) *runRecorder {
 		return r
 	}
 	r.logger = logger
-	r.attachLastRun(inv)
+	r.attachDiagnostics(inv)
 	return r
 }
 
-// attachLastRun tees diagnostics into last-run.log at debug level while the
+// attachDiagnostics tees diagnostics into diagnostics.log at debug level while the
 // terminal keeps whatever level -v selected.
 //
-// The file always gets debug records regardless of verbosity: its whole purpose
-// is to answer "what happened on that run" after the fact, when re-running with
-// -vv is no longer possible.
-func (r *runRecorder) attachLastRun(inv invocation) {
-	file, err := r.logger.OpenLastRun()
+// Every persistent line carries the invocation id, so concurrent appenders can
+// interleave safely without making attribution ambiguous.
+func (r *runRecorder) attachDiagnostics(inv invocation) {
+	file, err := r.logger.OpenDiagnostics()
 	if err != nil {
 		slog.Info("run log unavailable", "error", err)
 		return
@@ -150,9 +161,12 @@ func (r *runRecorder) attachLastRun(inv invocation) {
 
 	previous := slog.Default()
 	r.restore = func() { slog.SetDefault(previous) }
+	persistent := runlog.NewRedactingHandler(newLogHandler(file, slog.LevelDebug)).WithAttrs(
+		[]slog.Attr{slog.String("invocation_id", r.rec.InvocationID)},
+	)
 	slog.SetDefault(slog.New(runlog.NewMultiHandler(
 		newLogHandler(os.Stderr, inv.opts.logLevel()),
-		runlog.NewRedactingHandler(newLogHandler(file.File, slog.LevelDebug)),
+		persistent,
 	)))
 }
 
@@ -170,6 +184,13 @@ func (r *runRecorder) close() {
 		_ = r.file.Close()
 		r.file = nil
 	}
+}
+
+func (r *runRecorder) enterPhase(phase string) {
+	if r == nil {
+		return
+	}
+	r.phase = phase
 }
 
 // setMode records where the command actually ran.
@@ -192,6 +213,18 @@ func (r *runRecorder) observeSync(passes int, d time.Duration) {
 	}
 	r.rec.SyncPasses = passes
 	r.rec.SyncMS = d.Milliseconds()
+}
+
+func (r *runRecorder) observePreflight(d time.Duration) {
+	if r != nil {
+		r.rec.PreflightMS = d.Milliseconds()
+	}
+}
+
+func (r *runRecorder) observeLockWait(d time.Duration) {
+	if r != nil {
+		r.rec.LockWaitMS = d.Milliseconds()
+	}
 }
 
 // observeParallel records the CPU detection and job-count outcome.
@@ -221,6 +254,36 @@ func (r *runRecorder) observeExec(d time.Duration) {
 	r.rec.ExecMS = d.Milliseconds()
 }
 
+func (r *runRecorder) observeCommandResult(code int, remoteExecution string) {
+	if r == nil {
+		return
+	}
+	r.rec.CommandExitCode = new(int)
+	*r.rec.CommandExitCode = code
+	r.rec.RemoteExecution = remoteExecution
+}
+
+func (r *runRecorder) observeRemoteUncertain() {
+	if r != nil {
+		r.rec.RemoteExecution = "possibly-started"
+	}
+}
+
+func (r *runRecorder) observeFallback(reason string) {
+	if r != nil {
+		r.rec.FallbackReason = reason
+	}
+}
+
+func (r *runRecorder) observeReportedFailure(phase, kind, reason string) {
+	if r == nil {
+		return
+	}
+	r.phase = phase
+	r.rec.FailureKind = kind
+	r.rec.Reason = runlog.SafeReason(reason)
+}
+
 func (r *runRecorder) observePull(d time.Duration) {
 	if r == nil {
 		return
@@ -237,8 +300,21 @@ func (r *runRecorder) finish(code int, err error) {
 		return
 	}
 	r.rec.Timestamp = runlog.Now()
+	r.rec.DurationMS = time.Since(r.started).Milliseconds()
 	r.rec.ExitCode = code
-	r.rec.FailureKind = failureKind(err)
+	if err != nil {
+		r.rec.FailureKind = failureKind(err)
+	}
+	if err != nil {
+		r.rec.Phase = r.phase
+		r.rec.Reason = runlog.SafeReason(err.Error())
+		slog.Error("invocation failed", "phase", r.phase, "failure_kind", r.rec.FailureKind, "error", err)
+	} else if r.rec.Reason != "" {
+		r.rec.Phase = r.phase
+		slog.Error("invocation failed", "phase", r.phase, "failure_kind", r.rec.FailureKind)
+	} else {
+		r.rec.Phase = "complete"
+	}
 	if appendErr := r.logger.Append(r.rec); appendErr != nil {
 		slog.Info("execution log not written", "error", appendErr)
 	}

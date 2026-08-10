@@ -13,11 +13,15 @@ import (
 )
 
 func sample() Record {
+	commandExit := 1
 	return Record{
+		InvocationID:     "20260810T010203.000000000Z-42-1",
+		StartedAt:        Now(),
 		Timestamp:        Now(),
+		DurationMS:       46900,
 		Version:          "test",
 		WorkspaceID:      "repo-0123456789ab",
-		Host:             "worker",
+		Host:             "rexec",
 		Mode:             ModeRemote,
 		Argv:             SafeArgv([]string{"uv", "run", "pytest", "-k", "not slow"}),
 		RelDir:           "packages/api",
@@ -27,6 +31,13 @@ func sample() Record {
 		JobsEffective:    24,
 		ParallelInjected: true,
 		ExecMS:           45000,
+		Phase:            "complete",
+		Reason:           "",
+		RemoteExecution:  "started",
+		CommandExitCode:  &commandExit,
+		FallbackReason:   "",
+		PreflightMS:      25,
+		LockWaitMS:       4,
 		ExitCode:         1,
 		FailureKind:      "",
 		Artifacts:        []string{"dist/", "reports/cov.xml"},
@@ -93,6 +104,18 @@ func TestAppendSanitizesArgvAtThePersistenceBoundary(t *testing.T) {
 	}
 }
 
+func TestSafeReasonIsSingleLineAndBounded(t *testing.T) {
+	t.Parallel()
+
+	got := SafeReason(" lock\n\tfailure\x00 " + strings.Repeat("x", maxReasonRunes))
+	if strings.ContainsAny(got, "\n\r\t\x00") {
+		t.Errorf("SafeReason retained a control character: %q", got)
+	}
+	if len([]rune(got)) != maxReasonRunes {
+		t.Errorf("SafeReason length = %d, want bounded to %d", len([]rune(got)), maxReasonRunes)
+	}
+}
+
 // Every field must carry its documented JSON name: the file is meant to be read
 // with jq, so a renamed key is a breaking change.
 func TestRecordFieldNames(t *testing.T) {
@@ -108,10 +131,12 @@ func TestRecordFieldNames(t *testing.T) {
 	}
 
 	want := []string{
-		"ts", "version", "workspace_id", "host", "mode", "argv", "rel_dir",
+		"invocation_id", "started_at", "ts", "duration_ms", "version",
+		"workspace_id", "host", "mode", "argv", "rel_dir",
 		"sync_passes", "sync_ms", "cpus_detected", "jobs_effective",
-		"parallel_injected", "exec_ms", "exit_code", "failure_kind",
-		"artifacts", "pull_ms",
+		"parallel_injected", "exec_ms", "phase", "reason", "remote_execution",
+		"command_exit_code", "fallback_reason", "preflight_ms", "lock_wait_ms",
+		"exit_code", "failure_kind", "artifacts", "pull_ms",
 	}
 	for _, key := range want {
 		if _, ok := decoded[key]; !ok {
@@ -254,67 +279,55 @@ func TestDefaultCapAppliedForNonPositive(t *testing.T) {
 	}
 }
 
-func TestOpenLastRunTruncates(t *testing.T) {
+func TestOpenDiagnosticsAppends(t *testing.T) {
 	t.Parallel()
 
 	l, err := New(t.TempDir(), 0)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if err := os.WriteFile(l.LastRunPath(), []byte("stale content"), 0o600); err != nil {
+	if err := os.WriteFile(l.DiagnosticsPath(), []byte("first\n"), 0o600); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 
-	f, err := l.OpenLastRun()
+	f, err := l.OpenDiagnostics()
 	if err != nil {
-		t.Fatalf("OpenLastRun: %v", err)
+		t.Fatalf("OpenDiagnostics: %v", err)
 	}
-	if _, err := f.WriteString("fresh\n"); err != nil {
+	if _, err := f.WriteString("second\n"); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 	if err := f.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
 
-	data, err := os.ReadFile(l.LastRunPath()) // #nosec G304 -- test-owned temporary path.
+	data, err := os.ReadFile(l.DiagnosticsPath()) // #nosec G304 -- test-owned temporary path.
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
-	if string(data) != "fresh\n" {
-		t.Errorf("last-run.log = %q, want only the current run's content", data)
+	if string(data) != "first\nsecond\n" {
+		t.Errorf("diagnostics.log = %q, want both invocations retained", data)
 	}
 }
 
-func TestOpenLastRunRefusesConcurrentWriterWithoutWaiting(t *testing.T) {
+func TestOpenDiagnosticsAllowsConcurrentWriters(t *testing.T) {
 	t.Parallel()
 
 	l, err := New(t.TempDir(), 0)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	first, err := l.OpenLastRun()
+	first, err := l.OpenDiagnostics()
 	if err != nil {
-		t.Fatalf("first OpenLastRun: %v", err)
+		t.Fatalf("first OpenDiagnostics: %v", err)
 	}
 	if _, err := first.WriteString("first\n"); err != nil {
 		t.Fatalf("first write: %v", err)
 	}
 
-	started := time.Now()
-	if second, err := l.OpenLastRun(); err == nil {
-		_ = second.Close()
-		t.Fatal("second OpenLastRun acquired the active writer lock")
-	}
-	if elapsed := time.Since(started); elapsed > 250*time.Millisecond {
-		t.Errorf("contended OpenLastRun took %s, want a prompt best-effort refusal", elapsed)
-	}
-	if err := first.Close(); err != nil {
-		t.Fatalf("close first: %v", err)
-	}
-
-	second, err := l.OpenLastRun()
+	second, err := l.OpenDiagnostics()
 	if err != nil {
-		t.Fatalf("OpenLastRun after release: %v", err)
+		t.Fatalf("second OpenDiagnostics: %v", err)
 	}
 	if _, err := second.WriteString("second\n"); err != nil {
 		t.Fatalf("second write: %v", err)
@@ -322,13 +335,16 @@ func TestOpenLastRunRefusesConcurrentWriterWithoutWaiting(t *testing.T) {
 	if err := second.Close(); err != nil {
 		t.Fatalf("close second: %v", err)
 	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("close first: %v", err)
+	}
 
-	data, err := os.ReadFile(l.LastRunPath()) // #nosec G304 -- test-owned temporary path.
+	data, err := os.ReadFile(l.DiagnosticsPath()) // #nosec G304 -- test-owned temporary path.
 	if err != nil {
 		t.Fatalf("read last run: %v", err)
 	}
-	if string(data) != "second\n" {
-		t.Errorf("last-run.log = %q, want only the serialized second run", data)
+	if string(data) != "first\nsecond\n" {
+		t.Errorf("diagnostics.log = %q, want both writers retained", data)
 	}
 }
 
@@ -369,11 +385,11 @@ func TestRunlogRefusesSymlinks(t *testing.T) {
 		if err := os.Remove(l.HistoryPath()); err != nil {
 			t.Fatalf("remove history symlink: %v", err)
 		}
-		if err := os.Symlink(target, l.LastRunPath()); err != nil {
-			t.Fatalf("last-run symlink: %v", err)
+		if err := os.Symlink(target, l.DiagnosticsPath()); err != nil {
+			t.Fatalf("diagnostics symlink: %v", err)
 		}
-		if _, err := l.OpenLastRun(); err == nil {
-			t.Fatal("OpenLastRun followed a symbolic log")
+		if _, err := l.OpenDiagnostics(); err == nil {
+			t.Fatal("OpenDiagnostics followed a symbolic log")
 		}
 
 		data, err := os.ReadFile(target) // #nosec G304 -- test-owned temporary path.
@@ -428,12 +444,12 @@ func TestRunlogRefusesSymlinks(t *testing.T) {
 			t.Fatalf("remove history lock: %v", err)
 		}
 
-		lastRunLock := filepath.Join(l.Dir(), LastRunLockName)
-		if err := os.Symlink(target, lastRunLock); err != nil {
-			t.Fatalf("last-run lock symlink: %v", err)
+		diagnostics := filepath.Join(l.Dir(), DiagnosticsName)
+		if err := os.Symlink(target, diagnostics); err != nil {
+			t.Fatalf("diagnostics symlink: %v", err)
 		}
-		if _, err := l.OpenLastRun(); err == nil {
-			t.Fatal("OpenLastRun accepted a symbolic writer lock")
+		if _, err := l.OpenDiagnostics(); err == nil {
+			t.Fatal("OpenDiagnostics accepted a symbolic log")
 		}
 	})
 }
@@ -479,8 +495,8 @@ func TestAppendAndOpenReportUnwritableDirectory(t *testing.T) {
 	if err := l.Append(sample()); err == nil {
 		t.Error("Append into an unwritable directory succeeded, want an error")
 	}
-	if _, err := l.OpenLastRun(); err == nil {
-		t.Error("OpenLastRun in an unwritable directory succeeded, want an error")
+	if _, err := l.OpenDiagnostics(); err == nil {
+		t.Error("OpenDiagnostics in an unwritable directory succeeded, want an error")
 	}
 }
 

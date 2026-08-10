@@ -50,25 +50,30 @@ func newApp() (*app, error) {
 		return nil, fmt.Errorf("local hostname %q sanitizes to an empty path segment", host)
 	}
 
-	userConfig, err := userConfigPath()
-	if err != nil {
-		return nil, err
-	}
-	cfg, err := config.Load(userConfig, ws.Root)
-	if err != nil {
-		return nil, err
-	}
-
 	a := &app{
 		cwd:        cwd,
 		sourceHost: sourceHost,
 		ws:         ws,
-		cfg:        cfg,
+		// Defaults give a configuration failure enough safe local context to
+		// append its diagnostic. Invalid configuration cannot reliably tell us
+		// whether logging was disabled, so the default best-effort policy owns
+		// that failure path.
+		cfg: config.Defaults(),
 		// The path segment is sanitized, but the identity hash must retain the
 		// raw hostname. Otherwise distinct hosts such as "build_agent" and
 		// "build-agent" would share both a remote mirror and its local lock.
 		id: workspace.ID(host, ws.Root),
 	}
+
+	userConfig, err := userConfigPath()
+	if err != nil {
+		return a, err
+	}
+	cfg, err := config.Load(userConfig, ws.Root)
+	if err != nil {
+		return a, err
+	}
+	a.cfg = cfg
 	a.client = remote.New(cfg)
 
 	slog.Info("workspace",

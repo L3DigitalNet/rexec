@@ -485,7 +485,7 @@ func TestRunControlRejectsInvalidCommandBeforeSSH(t *testing.T) {
 
 // Spec §19.5 and §17.7: environment *values* must never reach a log record or
 // a diagnostic. cmd/rexec attaches a debug-level file handler on every run, so
-// anything this package logs is persisted to .rexec/last-run.log.
+// anything this package logs is persisted to .rexec/diagnostics.log.
 func TestRunKeepsEnvironmentValuesOutOfLogsAndDiagnostics(t *testing.T) {
 	const secret = "s3cr3t"
 

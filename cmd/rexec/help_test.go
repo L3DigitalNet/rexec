@@ -3,6 +3,9 @@ package main
 import (
 	"encoding/json"
 	"flag"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -40,6 +43,58 @@ func assertFlagsDocumented(t *testing.T, label string, fs *flag.FlagSet, help st
 			t.Errorf("%s help does not document flag -%s", label, f.Name)
 		}
 	})
+}
+
+func TestUsageReferenceCoversThePublicSurface(t *testing.T) {
+	t.Parallel()
+
+	_, sourceFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller could not locate help_test.go")
+	}
+	path := filepath.Join(filepath.Dir(sourceFile), "..", "..", "docs", "usage.md")
+	data, err := os.ReadFile(path) // #nosec G304 -- path is derived from this source file.
+	if err != nil {
+		t.Fatalf("read docs/usage.md: %v", err)
+	}
+	usage := string(data)
+
+	var o options
+	flagSets := []*flag.FlagSet{newGlobalFlagSet(&o)}
+	for _, sub := range subcommands {
+		if !strings.Contains(usage, "`rexec "+sub) {
+			t.Errorf("usage reference does not document subcommand %q", sub)
+		}
+		fs, ok := newSubcommandFlagSet(sub, &o)
+		if !ok {
+			t.Fatalf("subcommand %q has no flag set", sub)
+		}
+		flagSets = append(flagSets, fs)
+	}
+	for _, fs := range flagSets {
+		fs.VisitAll(func(f *flag.Flag) {
+			prefix := "--"
+			if f.Name == "v" || f.Name == "vv" {
+				prefix = "-"
+			}
+			if !strings.Contains(usage, "`"+prefix+f.Name) {
+				t.Errorf("usage reference does not document flag %s%s", prefix, f.Name)
+			}
+		})
+	}
+	for _, topic := range topicNames() {
+		if !strings.Contains(usage, "`"+topic+"`") {
+			t.Errorf("usage reference does not name help topic %q", topic)
+		}
+	}
+	for _, section := range []string{
+		"[ssh]", "[execution]", "[env]", "[sync]", "[logging]", "[provision]",
+		"[provision.fedora]", "[provision.debian]", "[provision.tools",
+	} {
+		if !strings.Contains(usage, section) {
+			t.Errorf("usage reference does not document configuration section %s", section)
+		}
+	}
 }
 
 // Every subcommand must also be reachable from the overview, so that a user who
@@ -339,7 +394,7 @@ func TestLoggingTopicDocumentsEveryRecordField(t *testing.T) {
 	}
 
 	for _, want := range []string{
-		runlog.HistoryName, runlog.RotatedHistoryName, runlog.LastRunName,
+		runlog.HistoryName, runlog.RotatedHistoryName, runlog.DiagnosticsName,
 		runlog.GitignoreName, "enabled", "history_max_bytes", "best-effort",
 	} {
 		if !strings.Contains(topic.body, want) {

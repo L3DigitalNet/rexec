@@ -40,6 +40,12 @@ func commandArgv(inv invocation) []string {
 func cmdRun(ctx context.Context, inv invocation) (int, error) {
 	a, err := newApp()
 	if err != nil {
+		if a != nil {
+			rec := newRunRecorder(a, inv, commandArgv(inv))
+			rec.enterPhase("configuration")
+			rec.finish(remote.ExitClientFailure, err)
+			rec.close()
+		}
 		return remote.ExitClientFailure, err
 	}
 
@@ -47,7 +53,7 @@ func cmdRun(ctx context.Context, inv invocation) (int, error) {
 
 	rec := newRunRecorder(a, inv, argv)
 	defer rec.close()
-	// Restated after the recorder attaches, so last-run.log opens with the run's
+	// Restated after the recorder attaches, so diagnostics.log opens with the run's
 	// identity even though workspace discovery necessarily preceded it.
 	slog.Debug("run", "host", a.cfg.Host, "workspace_id", a.id, "repo_root", a.ws.Root, "argv", argv)
 
@@ -66,7 +72,11 @@ func runPipeline(ctx context.Context, a *app, inv invocation, argv []string, rec
 		return runLocal(ctx, argv, a.cwd, rec)
 	}
 
-	if err := a.client.Preflight(ctx); err != nil {
+	rec.enterPhase("preflight")
+	preflightStart := time.Now()
+	preflightErr := a.client.Preflight(ctx)
+	rec.observePreflight(time.Since(preflightStart))
+	if preflightErr != nil {
 		// internal/remote reports every preflight failure as RemoteUnavailable,
 		// including one caused by the caller pressing Ctrl-C mid-probe. Treating
 		// that as an offline host would print a misleading fallback diagnostic
@@ -75,7 +85,7 @@ func runPipeline(ctx context.Context, a *app, inv invocation, argv []string, rec
 		if cancelErr := cancellationError(ctx.Err(), a.cfg.Host, "preflight"); cancelErr != nil {
 			return remote.ExitClientFailure, cancelErr
 		}
-		return handleUnavailable(ctx, a, inv, argv, err, rec)
+		return handleUnavailable(ctx, a, inv, argv, preflightErr, rec)
 	}
 
 	return runRemote(ctx, a, inv, argv, rec)
@@ -95,11 +105,13 @@ func handleUnavailable(ctx context.Context, a *app, inv invocation, argv []strin
 	// The wording is fixed by spec §18.1 and asserted by AC-11.
 	fmt.Fprintf(os.Stderr, "rexec: %s unavailable; running locally\n", a.cfg.Host)
 	rec.setMode(runlog.ModeLocalFallback)
+	rec.observeFallback("remote-unavailable")
 	return runLocal(ctx, argv, a.cwd, rec)
 }
 
 // runRemote carries out an invocation once the host has passed preflight.
 func runRemote(ctx context.Context, a *app, inv invocation, argv []string, rec *runRecorder) (int, error) {
+	rec.enterPhase("lock")
 	lockFile, err := a.lockPath()
 	if err != nil {
 		return remote.ExitClientFailure, err
@@ -108,7 +120,9 @@ func runRemote(ctx context.Context, a *app, inv invocation, argv []string, rec *
 	// second invocation can move the mirror underneath a running command
 	// (spec §12.1).
 	wait := a.cfg.LockWait && !inv.opts.noWait
+	lockStart := time.Now()
 	held, err := lock.Acquire(ctx, lockFile, wait)
+	rec.observeLockWait(time.Since(lockStart))
 	if err != nil {
 		if errors.Is(err, lock.ErrBusy) {
 			return remote.ExitClientFailure, fmt.Errorf("workspace %s is busy: another rexec invocation holds %s", a.id, lockFile)
@@ -122,6 +136,7 @@ func runRemote(ctx context.Context, a *app, inv invocation, argv []string, rec *
 	}
 	defer releaseLock()
 
+	rec.enterPhase("remote-layout")
 	paths, err := a.paths(ctx)
 	if err != nil {
 		return classify(err), err
@@ -136,6 +151,7 @@ func runRemote(ctx context.Context, a *app, inv invocation, argv []string, rec *
 	}
 	syncer.ResolveRemotePath = a.client.ResolveUnderRoot
 	syncer.Stderr = os.Stderr
+	rec.enterPhase("sync")
 	syncStart := time.Now()
 	passes, err := syncer.Converge(ctx)
 	rec.observeSync(passes, time.Since(syncStart))
@@ -152,12 +168,14 @@ func runRemote(ctx context.Context, a *app, inv invocation, argv []string, rec *
 			releaseLock()
 			fmt.Fprintf(os.Stderr, "rexec: %s unavailable; running locally\n", a.cfg.Host)
 			rec.setMode(runlog.ModeLocalFallback)
+			rec.observeFallback("sync-transport-unavailable")
 			return runLocal(ctx, argv, a.cwd, rec)
 		}
 		return syncExitCode(err), fmt.Errorf("synchronization failed after %d pass(es): %w", passes, err)
 	}
 	slog.Info("synchronized", "passes", passes, "worktree", paths.Worktree)
 
+	rec.enterPhase("cpu-detect")
 	detected, jobs := effectiveJobs(ctx, a, inv)
 	final, injected := transform(ctx, a, inv, argv, jobs, paths)
 	rec.observeParallel(detected, jobs, injected)
@@ -166,6 +184,7 @@ func runRemote(ctx context.Context, a *app, inv invocation, argv []string, rec *
 	env := buildEnv(a.cfg, paths, jobs, inv.opts.env)
 	slog.Info("executing remotely", "host", a.cfg.Host, "dir", paths.WorkDir, "argv", final, "jobs", jobs)
 
+	rec.enterPhase("execute")
 	execStart := time.Now()
 	code, runErr := a.client.Run(ctx, remote.Command{
 		Dir:    paths.WorkDir,
@@ -180,8 +199,12 @@ func runRemote(ctx context.Context, a *app, inv invocation, argv []string, rec *
 		// Completion is unknown after a transport failure, so artifacts are not
 		// pulled: a partially written output copied back would look authoritative
 		// (spec §18.6).
+		if remote.KindOf(runErr) == remote.TransportAfterStart {
+			rec.observeRemoteUncertain()
+		}
 		return classify(runErr), runErr
 	}
+	rec.observeCommandResult(code, "started")
 	if code == exitCommandNotFound {
 		reportMissingTool(a.cfg, final)
 	}
@@ -301,6 +324,7 @@ func pullArtifacts(ctx context.Context, syncer *sync.Syncer, a *app, inv invocat
 		return code, nil
 	}
 	slog.Info("pulling artifacts", "paths", inv.opts.pull, "dest", a.ws.Root)
+	rec.enterPhase("pull")
 	pullStart := time.Now()
 	err := syncer.Pull(ctx, inv.opts.pull, a.ws.Root)
 	rec.observePull(time.Since(pullStart))
@@ -321,6 +345,7 @@ func pullArtifacts(ctx context.Context, syncer *sync.Syncer, a *app, inv invocat
 // consumes (spec §11.9.5, AC-23).
 func runLocal(ctx context.Context, argv []string, dir string, rec *runRecorder) (int, error) {
 	rec.observeCommand(argv)
+	rec.enterPhase("local-execute")
 	start := time.Now()
 	code, err := exec.Run(ctx, exec.Cmd{
 		Argv:   argv,
@@ -330,6 +355,7 @@ func runLocal(ctx context.Context, argv []string, dir string, rec *runRecorder) 
 		Stderr: os.Stderr,
 	})
 	rec.observeExec(time.Since(start))
+	rec.observeCommandResult(code, "not-started")
 	switch {
 	// A local command killed by a signal is a result, not a rexec failure:
 	// there is no transport in between, so the shell's 128+N status is exactly

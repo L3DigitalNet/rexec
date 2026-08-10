@@ -63,6 +63,9 @@ func TestHistoryRecordsRemoteAndFallbackRuns(t *testing.T) {
 	if remoteRec.ExitCode != 3 {
 		t.Errorf("first record exit_code = %d, want 3", remoteRec.ExitCode)
 	}
+	if remoteRec.CommandExitCode == nil || *remoteRec.CommandExitCode != 3 || remoteRec.RemoteExecution != "started" {
+		t.Errorf("first record command outcome = %+v, want known remote exit 3", remoteRec)
+	}
 	if remoteRec.FailureKind != "" {
 		t.Errorf("first record failure_kind = %q, want empty for a command that merely exited non-zero", remoteRec.FailureKind)
 	}
@@ -87,6 +90,10 @@ func TestHistoryRecordsRemoteAndFallbackRuns(t *testing.T) {
 	}
 	if fallbackRec.CPUsDetected != 0 {
 		t.Errorf("second record cpus_detected = %d, want 0: no host was reachable", fallbackRec.CPUsDetected)
+	}
+	if fallbackRec.CommandExitCode == nil || *fallbackRec.CommandExitCode != 4 ||
+		fallbackRec.RemoteExecution != "not-started" || fallbackRec.FallbackReason != "remote-unavailable" {
+		t.Errorf("fallback record command outcome = %+v, want classified local fallback", fallbackRec)
 	}
 
 	for i, rec := range records {
@@ -155,28 +162,36 @@ func TestHistoryRecordsFailureKind(t *testing.T) {
 	if len(records) != 1 {
 		t.Fatalf("history holds %d records, want 1", len(records))
 	}
-	if got := records[0].FailureKind; got != "remote-unavailable" {
+	rec := records[0]
+	if got := rec.FailureKind; got != "remote-unavailable" {
 		t.Errorf("failure_kind = %q, want %q", got, "remote-unavailable")
+	}
+	if rec.InvocationID == "" || rec.StartedAt == "" || rec.DurationMS < 0 {
+		t.Errorf("record is missing correlation/timing fields: %+v", rec)
+	}
+	if rec.Phase != "preflight" || rec.Reason == "" || rec.RemoteExecution != "not-started" {
+		t.Errorf("record lacks actionable failure context: %+v", rec)
 	}
 }
 
-// last-run.log always captures debug detail, whatever verbosity the terminal
-// was given: re-running with -vv is not an option once the run is over.
-func TestLastRunLogCapturesDebugDiagnostics(t *testing.T) {
+// diagnostics.log always captures correlated debug detail and retains prior
+// invocations: re-running with -vv is not an option once a failure is noticed.
+func TestDiagnosticsLogAppendsCorrelatedDebugRecords(t *testing.T) {
 	p := newInproc(t)
 
 	if code := run([]string{"--", "sh", "-c", "true"}); code != 0 {
 		t.Fatalf("exit status = %d, want 0", code)
 	}
 
-	data, err := os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.LastRunName)) // #nosec G304 -- test sandbox path.
+	data, err := os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.DiagnosticsName)) // #nosec G304 -- test sandbox path.
 	if err != nil {
-		t.Fatalf("read last-run.log: %v", err)
+		t.Fatalf("read diagnostics.log: %v", err)
 	}
 	got := string(data)
-	for _, want := range []string{"level=DEBUG", "msg=run", "remote command"} {
+	firstID := readHistory(t, p)[0].InvocationID
+	for _, want := range []string{"level=DEBUG", "msg=run", "remote command", "invocation_id=" + firstID} {
 		if !strings.Contains(got, want) {
-			t.Errorf("last-run.log = %q, want it to contain %q", got, want)
+			t.Errorf("diagnostics.log = %q, want it to contain %q", got, want)
 		}
 	}
 
@@ -186,16 +201,25 @@ func TestLastRunLogCapturesDebugDiagnostics(t *testing.T) {
 		t.Errorf("stderr = %q, want no debug records at the default verbosity", stderr)
 	}
 
-	// A second run replaces the file rather than appending to it.
+	// A later run appends its own correlated records without erasing the first.
 	if code := run([]string{"--local", "--", "true"}); code != 0 {
 		t.Fatalf("second run exit status = %d, want 0", code)
 	}
-	data, err = os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.LastRunName)) // #nosec G304 -- test sandbox path.
+	data, err = os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.DiagnosticsName)) // #nosec G304 -- test sandbox path.
 	if err != nil {
-		t.Fatalf("re-read last-run.log: %v", err)
+		t.Fatalf("re-read diagnostics.log: %v", err)
 	}
-	if strings.Contains(string(data), "remote command") {
-		t.Errorf("last-run.log = %q, want only the most recent run", data)
+	records := readHistory(t, p)
+	if len(records) != 2 || records[0].InvocationID == records[1].InvocationID {
+		t.Fatalf("history correlation ids = %+v, want two distinct invocations", records)
+	}
+	for _, rec := range records {
+		if !strings.Contains(string(data), "invocation_id="+rec.InvocationID) {
+			t.Errorf("diagnostics.log lacks invocation %q: %q", rec.InvocationID, data)
+		}
+	}
+	if !strings.Contains(string(data), "remote command") {
+		t.Errorf("diagnostics.log erased first run: %q", data)
 	}
 }
 
@@ -215,11 +239,11 @@ func TestRunLogsDoNotPersistCommandSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode record: %v", err)
 	}
-	lastRun, err := os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.LastRunName)) // #nosec G304 -- test sandbox path.
+	diagnostics, err := os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.DiagnosticsName)) // #nosec G304 -- test sandbox path.
 	if err != nil {
-		t.Fatalf("read last-run.log: %v", err)
+		t.Fatalf("read diagnostics.log: %v", err)
 	}
-	for name, data := range map[string][]byte{"history": encoded, "last-run": lastRun} {
+	for name, data := range map[string][]byte{"history": encoded, "diagnostics": diagnostics} {
 		if strings.Contains(string(data), secret) {
 			t.Errorf("%s contains the command secret: %q", name, data)
 		}
@@ -245,12 +269,51 @@ func TestRunLogsMakeShellSourceOpaque(t *testing.T) {
 	if !slices.Equal(records[0].Argv, want) {
 		t.Errorf("recorded argv = %q, want %q", records[0].Argv, want)
 	}
-	lastRun, err := os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.LastRunName)) // #nosec G304 -- test sandbox path.
+	diagnostics, err := os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.DiagnosticsName)) // #nosec G304 -- test sandbox path.
 	if err != nil {
-		t.Fatalf("read last-run.log: %v", err)
+		t.Fatalf("read diagnostics.log: %v", err)
 	}
-	if strings.Contains(string(lastRun), secret) {
-		t.Errorf("last-run.log contains shell source: %q", lastRun)
+	if strings.Contains(string(diagnostics), secret) {
+		t.Errorf("diagnostics.log contains shell source: %q", diagnostics)
+	}
+}
+
+func TestConfigurationFailureLeavesHistoryAndDiagnostics(t *testing.T) {
+	p := newInproc(t)
+	if err := os.WriteFile(filepath.Join(p.repo, ".rexec.toml"), []byte("unknown_key = true\n"), 0o600); err != nil {
+		t.Fatalf("write invalid config: %v", err)
+	}
+
+	if code := run([]string{"--", "true"}); code != 21 {
+		t.Fatalf("exit status = %d, want 21", code)
+	}
+	records := readHistory(t, p)
+	if len(records) != 1 {
+		t.Fatalf("history holds %d records, want 1", len(records))
+	}
+	rec := records[0]
+	if rec.Phase != "configuration" || rec.FailureKind != "client-failure" || rec.Reason == "" {
+		t.Errorf("config failure record = %+v, want actionable context", rec)
+	}
+	diagnostics, err := os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.DiagnosticsName)) // #nosec G304 -- test sandbox path.
+	if err != nil {
+		t.Fatalf("read diagnostics: %v", err)
+	}
+	if !strings.Contains(string(diagnostics), rec.InvocationID) || !strings.Contains(string(diagnostics), "configuration") {
+		t.Errorf("diagnostics = %q, want correlated configuration failure", diagnostics)
+	}
+	if err := os.Remove(filepath.Join(p.repo, ".rexec.toml")); err != nil {
+		t.Fatalf("remove invalid config: %v", err)
+	}
+	if code := run([]string{"--local", "--", "true"}); code != 0 {
+		t.Fatalf("follow-up exit status = %d, want 0", code)
+	}
+	diagnostics, err = os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.DiagnosticsName)) // #nosec G304 -- test sandbox path.
+	if err != nil {
+		t.Fatalf("re-read diagnostics: %v", err)
+	}
+	if !strings.Contains(string(diagnostics), rec.InvocationID) {
+		t.Errorf("follow-up invocation erased configuration evidence: %q", diagnostics)
 	}
 }
 

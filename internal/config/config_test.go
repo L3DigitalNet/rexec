@@ -445,8 +445,8 @@ host = "x"`)
 
 func TestDefaults(t *testing.T) {
 	d := Defaults()
-	if d.Host != "worker" {
-		t.Errorf("Host = %q, want worker", d.Host)
+	if d.Host != "rexec" {
+		t.Errorf("Host = %q, want rexec", d.Host)
 	}
 	if d.RemoteStateRoot != "~/.local/state/rexec" {
 		t.Errorf("RemoteStateRoot = %q", d.RemoteStateRoot)

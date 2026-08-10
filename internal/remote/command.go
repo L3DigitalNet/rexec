@@ -121,7 +121,7 @@ func (e *redactedError) Unwrap() error { return e.err }
 // *CancelError and *SignalError messages, and the last argv element of an ssh
 // invocation is exactly the string BuildCommand produced. Without this, every
 // failed run with `--env` or `[env]` set would write those values into the
-// diagnostic and into .rexec/last-run.log.
+// diagnostic and into .rexec/diagnostics.log.
 func redactEnvValues(err error, r Command, remoteCmd string) error {
 	if err == nil || len(r.Env) == 0 {
 		return err

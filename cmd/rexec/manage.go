@@ -10,6 +10,7 @@ import (
 	osexec "os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/L3DigitalNet/remote-execution/internal/lock"
 	"github.com/L3DigitalNet/remote-execution/internal/provision"
@@ -21,17 +22,20 @@ import (
 // cmdSync populates the remote mirror without executing anything (spec §17.2).
 // It takes the same lock as a run, because it moves the same mirror.
 func cmdSync(ctx context.Context, inv invocation) (int, error) {
-	return runRecorded(ctx, inv, runlog.ModeSync, func(ctx context.Context, a *app) (int, error) {
-		return syncWorkspace(ctx, a, inv)
+	return runRecorded(ctx, inv, runlog.ModeSync, func(ctx context.Context, a *app, rec *runRecorder) (int, error) {
+		return syncWorkspace(ctx, a, inv, rec)
 	})
 }
 
-func syncWorkspace(ctx context.Context, a *app, inv invocation) (int, error) {
-	if err := managementPreflight(ctx, a); err != nil {
+func syncWorkspace(ctx context.Context, a *app, inv invocation, rec *runRecorder) (int, error) {
+	if err := managementPreflight(ctx, a, rec); err != nil {
 		return classify(err), err
 	}
 
+	rec.enterPhase("lock")
+	lockStart := time.Now()
 	release, err := a.holdLock(ctx, inv.opts.noWait)
+	rec.observeLockWait(time.Since(lockStart))
 	if err != nil {
 		return classify(err), err
 	}
@@ -95,17 +99,20 @@ func cmdPath(_ context.Context, _ invocation) (int, error) {
 // internal/remote.RemoveUnderRoot before any command is built, and the exact
 // path is printed before it is removed.
 func cmdClean(ctx context.Context, inv invocation) (int, error) {
-	return runRecorded(ctx, inv, runlog.ModeClean, func(ctx context.Context, a *app) (int, error) {
-		return cleanWorkspace(ctx, a, inv)
+	return runRecorded(ctx, inv, runlog.ModeClean, func(ctx context.Context, a *app, rec *runRecorder) (int, error) {
+		return cleanWorkspace(ctx, a, inv, rec)
 	})
 }
 
-func cleanWorkspace(ctx context.Context, a *app, inv invocation) (int, error) {
-	if err := managementPreflight(ctx, a); err != nil {
+func cleanWorkspace(ctx context.Context, a *app, inv invocation, rec *runRecorder) (int, error) {
+	if err := managementPreflight(ctx, a, rec); err != nil {
 		return classify(err), err
 	}
 
+	rec.enterPhase("lock")
+	lockStart := time.Now()
 	release, err := a.holdLock(ctx, inv.opts.noWait)
+	rec.observeLockWait(time.Since(lockStart))
 	if err != nil {
 		return classify(err), err
 	}
@@ -143,8 +150,11 @@ func cleanWorkspace(ctx context.Context, a *app, inv invocation) (int, error) {
 // interruption. Client.Preflight otherwise classifies every failed probe as an
 // unavailable host, which is useful for run fallback but wrong for management
 // commands that never fall back.
-func managementPreflight(ctx context.Context, a *app) error {
+func managementPreflight(ctx context.Context, a *app, rec *runRecorder) error {
+	rec.enterPhase("preflight")
+	start := time.Now()
 	err := a.client.Preflight(ctx)
+	rec.observePreflight(time.Since(start))
 	if err == nil {
 		return nil
 	}
@@ -222,8 +232,12 @@ func cmdDoctor(ctx context.Context, inv invocation) (int, error) {
 
 	a, err := newApp()
 	if err != nil {
-		// Nothing is logged here: the log lives at the repository root, which is
-		// exactly what could not be discovered.
+		if a != nil {
+			rec := newManageRecorder(a, inv, runlog.ModeDoctor)
+			rec.enterPhase("configuration")
+			rec.finish(remote.ExitClientFailure, err)
+			rec.close()
+		}
 		c.fail("local workspace: %v", err)
 		c.write("\nnot ready\n")
 		return remote.ExitClientFailure, nil
@@ -231,14 +245,18 @@ func cmdDoctor(ctx context.Context, inv invocation) (int, error) {
 
 	rec := newManageRecorder(a, inv, runlog.ModeDoctor)
 	defer rec.close()
-	code, err := doctorChecks(ctx, a, c)
+	rec.enterPhase(runlog.ModeDoctor)
+	code, err := doctorChecks(ctx, a, c, rec)
+	if code != 0 && err == nil {
+		rec.observeReportedFailure("doctor", "client-failure", "environment checklist reported not ready")
+	}
 	rec.finish(code, err)
 	return code, err
 }
 
 // doctorChecks is cmdDoctor's body, separated so the recorder wraps every exit
 // path exactly once.
-func doctorChecks(ctx context.Context, a *app, c *checklist) (int, error) {
+func doctorChecks(ctx context.Context, a *app, c *checklist, rec *runRecorder) (int, error) {
 	for _, tool := range []string{"git", "rsync", "ssh"} {
 		if p, err := osexec.LookPath(tool); err != nil {
 			c.fail("%s available locally: %v", tool, err)
@@ -258,8 +276,12 @@ func doctorChecks(ctx context.Context, a *app, c *checklist) (int, error) {
 		}
 	}
 
-	if err := a.client.Preflight(ctx); err != nil {
-		c.fail("ssh host %s reachable: %v", a.cfg.Host, err)
+	rec.enterPhase("preflight")
+	preflightStart := time.Now()
+	preflightErr := a.client.Preflight(ctx)
+	rec.observePreflight(time.Since(preflightStart))
+	if preflightErr != nil {
+		c.fail("ssh host %s reachable: %v", a.cfg.Host, preflightErr)
 		c.skip("remaining remote checks (no usable ssh connection to %s)", a.cfg.Host)
 		return doctorResult(c)
 	}
@@ -461,12 +483,12 @@ func remoteFreeSpace(ctx context.Context, a *app, dir string) (string, error) {
 // provisioning is disabled. --check is strictly non-mutating (AC-26) and
 // reports drift through exitSetupDrift rather than a failure code.
 func cmdSetup(ctx context.Context, inv invocation) (int, error) {
-	return runRecorded(ctx, inv, runlog.ModeSetup, func(ctx context.Context, a *app) (int, error) {
-		return setupHost(ctx, a, inv)
+	return runRecorded(ctx, inv, runlog.ModeSetup, func(ctx context.Context, a *app, rec *runRecorder) (int, error) {
+		return setupHost(ctx, a, inv, rec)
 	})
 }
 
-func setupHost(ctx context.Context, a *app, inv invocation) (int, error) {
+func setupHost(ctx context.Context, a *app, inv invocation, rec *runRecorder) (int, error) {
 	if !a.cfg.Provision.Enabled {
 		return remote.ExitClientFailure, errors.New("provisioning is disabled ([provision] enabled = false); no host changes were attempted")
 	}
@@ -475,7 +497,7 @@ func setupHost(ctx context.Context, a *app, inv invocation) (int, error) {
 	if err != nil {
 		return remote.ExitClientFailure, err
 	}
-	if err := managementPreflight(ctx, a); err != nil {
+	if err := managementPreflight(ctx, a, rec); err != nil {
 		return classify(err), err
 	}
 

@@ -8,7 +8,7 @@ import (
 const redactedError = "<error details redacted>"
 
 // RedactingHandler removes caller-controlled command values before diagnostics
-// reach last-run.log. Terminal diagnostics use their original handler; only the
+// reach diagnostics.log. Terminal diagnostics use their original handler; only the
 // persistent destination is wrapped, so interactive troubleshooting retains
 // full detail without turning a repository-local file into a credential sink.
 type RedactingHandler struct {
@@ -72,7 +72,7 @@ func redactAttr(attr slog.Attr) slog.Attr {
 // MultiHandler fans one slog record out to several handlers.
 //
 // It exists because rexec sends diagnostics to two destinations at two levels:
-// the terminal at whatever -v selected, and last-run.log always at debug. A
+// the terminal at whatever -v selected, and diagnostics.log always at debug. A
 // single handler writing to an io.MultiWriter cannot do that — the level is a
 // property of the handler, not the writer — so the split has to happen one
 // level up, here.

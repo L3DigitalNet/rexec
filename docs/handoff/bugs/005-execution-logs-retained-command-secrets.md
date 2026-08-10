@@ -10,11 +10,11 @@ The history schema treated caller argv as safe diagnostics, while the debug hand
 
 ## Fix
 
-History stores a redacted effective-command summary. The persistent handler removes argv, shell source, and opaque error details. Anchored files reject links; rotation and append share one lock, while last-run contention skips logging instead of delaying execution.
+History stores a redacted effective-command summary. The persistent handler removes argv, shell source, and opaque error details. Anchored files reject links; history rotation is locked, while diagnostics append correlated lines without delaying execution.
 
 ## Verification
 
-Tests cover secret markers in both files, effective post-rewrite summaries, log and lock symlinks, rotation contention, and concurrent last-run writers.
+Tests cover secret markers in both files, effective post-rewrite summaries, log and lock symlinks, rotation contention, and concurrent diagnostic appenders.
 
 ## Lesson
 

@@ -19,9 +19,9 @@ import (
 // template that drifts from the parser would hand the user a file that rexec
 // itself rejects.
 //
-// Every key appears, commented out, with its built-in default and a one-line
-// explanation. Only `host` is active, because it is the one value rexec cannot
-// guess and the one a fresh install must set.
+// Every key appears with its built-in default and a one-line explanation. The
+// user template activates only `host`, because a fresh install must select its
+// target; the repository template leaves every override commented out.
 
 const configDirPerm fs.FileMode = 0o750
 
@@ -44,7 +44,7 @@ const userConfigTemplate = `# rexec user configuration.
 
 # host: the ssh alias to run on, exactly as it appears in ~/.ssh/config. rexec passes it
 # to ssh verbatim and never duplicates hostname, user, port or key settings.
-host = "worker"
+host = "rexec"
 
 # remote_state_root: where the synchronized worktree lives on the remote host. A leading
 # ~ is the remote ssh user's home directory.
@@ -91,10 +91,23 @@ host = "worker"
 # on the remote host. --jobs N overrides this for one invocation.
 #jobs = 24
 
+[env]
+
+# Remote-command environment entries. Nothing from the local process environment is
+# forwarded implicitly. These placeholders expand for the selected workspace.
+#UV_CACHE_DIR = "{remote_cache}/uv"
+#UV_PROJECT_ENVIRONMENT = "{remote_cache}/python-env"
+
+[sync]
+
+# Extra rsync exclude patterns after the mandatory and built-in rules. Repository-local
+# personal rules may instead live in .rexecignore.
+#exclude = [".env", ".env.*", "scratch/"]
+
 [logging]
 
 # enabled: write the repository-local execution log under <repo>/.rexec: history.jsonl,
-# one JSON record per invocation, and last-run.log, the last run's debug diagnostics.
+# one JSON record per invocation, and diagnostics.log, appended correlated diagnostics.
 # The directory ignores itself and is never synchronized to the remote host. Records
 # hold no environment values, command output or file contents.
 #enabled = true
@@ -148,7 +161,7 @@ const repoConfigTemplate = `# rexec repository configuration (.rexec.toml), comm
 [remote]
 
 # host: pin this repository to a specific ssh alias. Usually left to the user config.
-#host = "worker"
+#host = "rexec"
 
 # The same keys the user config accepts are valid here and override it:
 #remote_state_root = "~/.local/state/rexec"
@@ -156,6 +169,14 @@ const repoConfigTemplate = `# rexec repository configuration (.rexec.toml), comm
 #max_sync_passes = 3
 #lock_wait = true
 #fallback_to_local = true
+
+[ssh]
+
+# batch_mode: connect with BatchMode=yes so unattended runs never wait for a password.
+#batch_mode = true
+#connect_timeout_seconds = 5
+#server_alive_interval_seconds = 15
+#server_alive_count_max = 3
 
 [env]
 
@@ -192,6 +213,12 @@ const repoConfigTemplate = `# rexec repository configuration (.rexec.toml), comm
 # or give it a different rotation threshold.
 #enabled = true
 #history_max_bytes = 5242880
+
+[provision]
+
+# Permit setup to converge the declared packages and tools. false makes setup refuse
+# without contacting the host, while doctor reports provisioning as disabled.
+#enabled = true
 
 [provision.fedora]
 

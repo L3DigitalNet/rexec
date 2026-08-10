@@ -199,7 +199,7 @@ CONFIGURATION
                      ($XDG_CONFIG_HOME/rexec/config.toml when that variable is set)
   repository config  <repository-root>/.rexec.toml
   exclude rules      <repository-root>/.rexecignore
-  execution log      <repository-root>/.rexec/ (history.jsonl, last-run.log)
+  execution log      <repository-root>/.rexec/ (history.jsonl, diagnostics.log)
   precedence         built-in defaults < user config < repository config < command line
 
   rexec config init writes an annotated starter file with every key and its default.
@@ -521,17 +521,18 @@ rexec records what it did in the repository it did it in, under <repo>/.rexec/:
 
   history.jsonl    one JSON record appended per invocation
   history.jsonl.1  the single previous generation, kept after rotation
-  last-run.log     the most recent available run's redacted debug diagnostics; a
-                   concurrent writer skips this best-effort file
+  diagnostics.log  appended redacted debug diagnostics, correlated by invocation_id
   .gitignore       "*", written on first use, so the directory ignores itself
 
-last-run.log always holds debug-level detail whatever -v you passed, because the run you
-want to understand is always one that has already finished. The terminal keeps the level
-you asked for.
+diagnostics.log always appends debug-level detail whatever -v you passed. Concurrent
+invocations may interleave lines, but invocation_id ties every line to its history record.
+The terminal keeps the level you asked for.
 
 Each history record carries:
 
-  ts                completion time, RFC 3339
+  invocation_id     correlation key shared with diagnostics.log
+  started_at, ts    start and completion times, RFC 3339
+  duration_ms       total invocation duration
   version           the rexec build that wrote the record
   workspace_id      stable per-checkout identifier
   host              the ssh alias; empty for --local, which selects no host
@@ -544,12 +545,19 @@ Each history record carries:
   jobs_effective    the value exported as REXEC_JOBS, 0 when none was
   parallel_injected whether the argv was rewritten with a concurrency option
   exec_ms           command duration
+  phase             last pipeline phase reached, or complete
+  reason            bounded single-line diagnostic when rexec records an error
+  remote_execution  not-started, started or possibly-started
+  command_exit_code requested command status; null when no result is known
+  fallback_reason   why a remote attempt became a local run
+  preflight_ms      remote availability-check duration
+  lock_wait_ms      workspace-lock acquisition duration
   exit_code         the status rexec returned
   failure_kind      rexec-level failure class; empty when only your command failed
   artifacts         the --pull paths requested
   pull_ms           artifact retrieval duration
 
-Records and last-run.log retain no command argument values, shell source, environment
+Records and diagnostics.log retain no command argument values, shell source, environment
 values, command output, file contents or credentials.
 
 Configuration, in either TOML file:
@@ -558,6 +566,10 @@ Configuration, in either TOML file:
   enabled = true              write the log at all; false creates no .rexec/ directory
   history_max_bytes = 5242880 rotate history.jsonl to history.jsonl.1 past this size
 
+history_max_bytes does not rotate diagnostics.log; that file remains append-only.
+If configuration itself is invalid, rexec cannot trust its logging setting and uses the
+built-in best-effort default while recording the configuration failure.
+
 The directory never leaves this machine: .rexec/ is a mandatory rsync exclusion beside
 .git/, so no configuration can push it to the remote worktree, and its own .gitignore
 keeps it out of git status.
@@ -565,6 +577,10 @@ keeps it out of git status.
 Logging is best-effort and can never fail a command. If the log cannot be written — an
 unwritable repository, a full disk — the run proceeds exactly as it would have, and the
 reason is reported only under -v.
+
+To diagnose a failure, select its history record and use invocation_id to find every
+matching line in diagnostics.log. The reason and phase fields classify common failures
+without requiring the diagnostic file.
 `
 
 func topicExitCodes() string {

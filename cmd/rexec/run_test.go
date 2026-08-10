@@ -440,6 +440,15 @@ func TestBusyWorkspaceFailsFastWithNoWait(t *testing.T) {
 	if !strings.Contains(stderr, "is busy") {
 		t.Errorf("stderr = %q, want the busy-workspace diagnostic", stderr)
 	}
+	records := readHistory(t, p)
+	if len(records) != 1 {
+		t.Fatalf("history holds %d records, want the lock failure", len(records))
+	}
+	failed := records[0]
+	if failed.Phase != "lock" || failed.FailureKind != "client-failure" ||
+		!strings.Contains(failed.Reason, "is busy") || failed.LockWaitMS < 0 {
+		t.Errorf("lock failure record = %+v, want actionable exit-21 evidence", failed)
+	}
 }
 
 // holdWorkspaceLock takes the workspace lock for the rest of the test, so the

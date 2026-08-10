@@ -1644,11 +1644,14 @@ The file is append-only JSON Lines: one self-contained JSON object per line, so 
 Each record SHALL capture at minimum:
 
 ```text
-timestamp
+invocation_id             # correlation key shared with diagnostics.log
+started_at
+timestamp                 # completion time
+total_duration
 rexec_version
 workspace_id
 host
-mode                      # remote | local-fallback | local
+mode                      # remote | local-fallback | local | sync | clean | setup | doctor
 command                   # redacted summary of argv as executed
 relative_working_directory
 sync_passes
@@ -1657,6 +1660,13 @@ detected_remote_cpus
 effective_jobs
 parallelism_injected      # whether argv was rewritten
 execution_duration
+phase                     # last pipeline phase reached, or complete
+reason                    # bounded single-line diagnostic, when an error exists
+remote_execution          # not-started | started | possibly-started
+command_exit_code         # null when no requested-command result is known
+fallback_reason
+preflight_duration
+lock_wait_duration
 exit_code
 failure_classification    # the Section 27.12 kind, or none
 artifact_paths
@@ -1665,17 +1675,17 @@ artifact_pull_duration
 
 The purpose is twofold: performance tracking across runs — elapsed time, available remote cores, and how much parallelism was actually applied — and the evidence base for the automatic local-versus-remote routing anticipated in Section 29.1.
 
-### 19.2 `last-run.log`
+### 19.2 `diagnostics.log`
 
-`rexec` SHALL write debug-level diagnostics for the current invocation to:
+`rexec` SHALL append debug-level diagnostics for every invocation to:
 
 ```text
-<repository-root>/.rexec/last-run.log
+<repository-root>/.rexec/diagnostics.log
 ```
 
-This file SHALL be overwritten by one invocation at a time. A concurrent invocation SHALL skip this best-effort destination rather than block or interleave its records. It exists so that a failure can be diagnosed from the available run that already happened, rather than by reproducing it under `-vv` — which is frequently impossible for an intermittent transport failure or a race in synchronization.
+Every diagnostic line SHALL carry the same `invocation_id` as its history record. Concurrent invocations MAY interleave complete appended lines; correlation SHALL keep their evidence distinguishable. A later invocation SHALL NOT overwrite earlier diagnostics. The file exists so that a failure can be diagnosed from the run that already happened, rather than by reproducing it under `-vv` — which is frequently impossible for an intermittent transport failure or a race in synchronization.
 
-Terminal diagnostic verbosity remains governed by `-v`/`-vv`; `last-run.log` SHALL record debug-level detail regardless of the verbosity selected for the terminal.
+Terminal diagnostic verbosity remains governed by `-v`/`-vv`; `diagnostics.log` SHALL record debug-level detail regardless of the verbosity selected for the terminal.
 
 ### 19.3 Directory hygiene
 
@@ -1708,7 +1718,7 @@ The prohibition in this section is explicit and applies to both files:
 
 Environment variable **names** MAY be recorded; their values SHALL NOT be. This prohibition covers every rendering of a command that reaches either file, including a wrapped diagnostic produced from a failed remote command: an `--env`/`[env]`-prefixed command string embedded in an error message SHALL be redacted the same way before it is logged, not only the top-level `command` field.
 
-Execution logging is not limited to `rexec -- <command>`. The management subcommands — `sync`, `clean`, `setup`, and `doctor` — SHALL also append a `history.jsonl` record and write `last-run.log` for their own invocation, on the same best-effort terms as Section 19.4, so that "why did `rexec sync` fail on that machine last week" is answerable from the log a management command left behind, not only from an ordinary run.
+Execution logging is not limited to `rexec -- <command>`. The management subcommands — `sync`, `clean`, `setup`, and `doctor` — SHALL also append a `history.jsonl` record and diagnostics for their own invocation, on the same best-effort terms as Section 19.4, so that "why did `rexec sync` fail on that machine last week" is answerable from the log a management command left behind, not only from an ordinary run.
 
 ### 19.6 Configuration
 
@@ -1717,7 +1727,7 @@ A `[logging]` configuration section MAY be provided to disable logging or bound 
 ```toml
 [logging]
 enabled = true
-max_history_bytes = 5_000_000
+history_max_bytes = 5_242_880
 ```
 
 Size bounding SHOULD use simple size-capped rotation rather than a retention policy engine.
@@ -2240,11 +2250,13 @@ The remote mirror contains no `.rexec/` directory.
 
 Making `.rexec/` unwritable does not change either command's behavior or exit status.
 
-Running `sync`, `clean`, `setup`, and `doctor` each appends its own `history.jsonl` record and refreshes `last-run.log`, on the same terms as an ordinary `rexec -- <command>` run.
+Running `sync`, `clean`, `setup`, and `doctor` each appends its own `history.jsonl` record and correlated lines to `diagnostics.log`, on the same terms as an ordinary `rexec -- <command>` run. A later invocation does not overwrite earlier diagnostic evidence.
+
+Every history record includes an invocation ID, start and completion times, total duration, last phase, bounded reason, remote-execution certainty, requested-command status separate from final rexec status, fallback reason, preflight duration, and lock-wait duration.
 
 Neither file contains a value forwarded with `--env` or configured under `[env]`, including inside a wrapped diagnostic for a run that failed with such a value set; only environment variable names appear.
 
-**Status:** Verified live on the worker 2026-08-09 (history.jsonl records for remote, local-fallback, and transport-failure runs; .rexec/ self-ignoring and absent from the remote mirror). The management-command logging coverage and the wrapped-diagnostic redaction are covered by automated tests; not separately live-verified.
+**Status:** Verified live on `rexec` 2026-08-09. Remote, local, fallback, sync, clean, setup, doctor, configuration failure, lock failure, unstable sync, transport-after-start, and artifact-failure records carried the expanded fields. Correlated diagnostics survived later invocations and concurrent lock failures, values and output remained redacted, history rotated once, disabled logging created nothing, an obstructed log path did not alter command success, and `.rexec/` was absent from the remote mirror.
 
 ### AC-35 — Tool probes cannot reach a shell
 
@@ -2654,7 +2666,7 @@ Add:
 
 - `--pull`;
 - structured verbose diagnostics with `log/slog`;
-- repository-local execution logging (`.rexec/history.jsonl`, `.rexec/last-run.log`);
+- repository-local execution logging (`.rexec/history.jsonl`, `.rexec/diagnostics.log`);
 - the embedded manual and `help <topic>` deep dives;
 - `config init`;
 - `--version` stamped from the release build;

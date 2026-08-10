@@ -773,13 +773,13 @@ func TestManagementPreflightCancellationIsClientFailure(t *testing.T) {
 		run  func(context.Context, *app) (int, error)
 	}{
 		{name: "sync", run: func(ctx context.Context, a *app) (int, error) {
-			return syncWorkspace(ctx, a, invocation{})
+			return syncWorkspace(ctx, a, invocation{}, nil)
 		}},
 		{name: "clean", run: func(ctx context.Context, a *app) (int, error) {
-			return cleanWorkspace(ctx, a, invocation{})
+			return cleanWorkspace(ctx, a, invocation{}, nil)
 		}},
 		{name: "setup", run: func(ctx context.Context, a *app) (int, error) {
-			return setupHost(ctx, a, invocation{})
+			return setupHost(ctx, a, invocation{}, nil)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -989,12 +989,12 @@ func TestManagementSubcommandsAreRecorded(t *testing.T) {
 				t.Errorf("argv = %q, want it to name the subcommand", rec.Argv)
 			}
 
-			data, err := os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.LastRunName)) // #nosec G304 -- test sandbox path.
+			data, err := os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.DiagnosticsName)) // #nosec G304 -- test sandbox path.
 			if err != nil {
-				t.Fatalf("read last-run.log: %v", err)
+				t.Fatalf("read diagnostics.log: %v", err)
 			}
 			if !strings.Contains(string(data), "level=DEBUG") {
-				t.Errorf("last-run.log = %q, want debug diagnostics for the subcommand", data)
+				t.Errorf("diagnostics.log = %q, want debug diagnostics for the subcommand", data)
 			}
 		})
 	}

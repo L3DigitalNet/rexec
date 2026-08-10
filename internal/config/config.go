@@ -10,7 +10,7 @@ package config
 // package. Values are concrete (never pointers): callers never need to
 // distinguish "unset" from "zero value" once Load has merged all layers.
 type Config struct {
-	// Host is the SSH alias for the remote execution target (e.g. "worker").
+	// Host is the SSH alias for the remote execution target (e.g. "rexec").
 	// It SHALL be exactly the configured SSH alias; hostname/IP/user/key
 	// details stay in ~/.ssh/config (spec §14.1).
 	Host string
@@ -158,7 +158,7 @@ type ToolRequirement struct {
 // user and repository configuration on top of.
 func Defaults() Config {
 	return Config{
-		Host:            "worker",
+		Host:            "rexec",
 		RemoteStateRoot: "~/.local/state/rexec",
 		RemoteCacheRoot: "~/.cache/rexec",
 		MaxSyncPasses:   3,

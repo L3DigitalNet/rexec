@@ -39,7 +39,7 @@ func TestConfigTemplatesParse(t *testing.T) {
 
 	// The one active key must survive the round trip, and every commented key
 	// must leave the built-in default in place.
-	if cfg.Host != "worker" {
+	if cfg.Host != "rexec" {
 		t.Errorf("Host = %q, want the template's active host", cfg.Host)
 	}
 	defaults := config.Defaults()
@@ -48,6 +48,32 @@ func TestConfigTemplatesParse(t *testing.T) {
 	}
 	if !cfg.Execution.AutoParallel || !cfg.LockWait || !cfg.FallbackToLocal {
 		t.Errorf("a commented template key disabled a default: %+v", cfg)
+	}
+}
+
+func TestConfigTemplatesCoverEveryConfigurationSection(t *testing.T) {
+	t.Parallel()
+
+	required := []string{
+		"[env]",
+		"[sync]",
+		"[ssh]",
+		"[execution]",
+		"[logging]",
+		"[provision]",
+		"[provision.fedora]",
+		"[provision.debian]",
+		"[provision.tools]",
+	}
+	for name, template := range map[string]string{
+		"user":       userConfigTemplate,
+		"repository": repoConfigTemplate,
+	} {
+		for _, section := range required {
+			if !strings.Contains(template, section) {
+				t.Errorf("%s template does not document %s", name, section)
+			}
+		}
 	}
 }
 
