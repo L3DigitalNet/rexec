@@ -1,0 +1,268 @@
+package worker
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// An interruption between the installed tree landing in the store and the
+// receipt rename must leave no active identity. The fault is injected by making
+// the receipt directory unwritable for the duration of one transaction, which
+// stops publication at exactly that boundary deterministically — a signal race
+// would sometimes land on either side of it and prove nothing.
+func TestInterruptedPublishLeavesNoActiveIdentity(t *testing.T) {
+	w := newFakeWorker(t)
+	c := w.converger()
+	req := newRequest(t, w, coreTool("node", "22.11.0"))
+	id := req.Identities[0]
+
+	if err := os.Chmod(w.layout.Receipts, 0o500); err != nil { //nolint:gosec // the fault under test is an unwritable directory
+		t.Fatalf("seal receipts directory: %v", err)
+	}
+	_, err := c.Converge(t.Context(), req)
+	if err == nil {
+		t.Fatal("interrupted publication reported success")
+	}
+	if got := ReasonOf(err); got != ReasonInstallFailed {
+		t.Fatalf("reason = %q (err=%v)", got, err)
+	}
+	if _, statErr := os.Stat(w.receiptPath(id)); !os.IsNotExist(statErr) {
+		t.Fatalf("a receipt survived the interruption: %v", statErr)
+	}
+	staged, _ := filepath.Glob(filepath.Join(w.layout.Receipts, ".*"))
+	for _, path := range staged {
+		if strings.HasSuffix(path, ".tmp") {
+			t.Fatalf("staged receipt %q remained visible", path)
+		}
+	}
+	// The moved tree is reclaimable residue, and it is inert: activation
+	// resolves receipts, never directories.
+	warm, _, warmErr := c.Warm(t.Context(), req)
+	if warmErr != nil {
+		t.Fatalf("warm after interruption: %v", warmErr)
+	}
+	if len(warm) != 0 {
+		t.Fatal("residue was treated as an active identity")
+	}
+
+	if err := os.Chmod(w.layout.Receipts, 0o755); err != nil { //nolint:gosec // restores the directory the worker owns
+		t.Fatalf("restore receipts directory: %v", err)
+	}
+	result, err := c.Converge(t.Context(), req)
+	if err != nil {
+		t.Fatalf("retry after interruption: %v", err)
+	}
+	if !result.Succeeded() {
+		t.Fatalf("retry did not converge: %+v", result.Entries)
+	}
+	raw, err := os.ReadFile(w.receiptPath(id))
+	if err != nil {
+		t.Fatalf("read receipt: %v", err)
+	}
+	receipt, err := DecodeReceipt(raw)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if err := receipt.Validate(id); err != nil {
+		t.Fatalf("republished receipt is invalid: %v", err)
+	}
+}
+
+// A receipt edited on the worker must not activate; the identity reconverges
+// instead.
+func TestTamperedReceiptForcesReconvergence(t *testing.T) {
+	w := newFakeWorker(t)
+	c := w.converger()
+	req := newRequest(t, w, coreTool("node", "22.11.0"))
+	id := req.Identities[0]
+	if _, err := c.Converge(t.Context(), req); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+
+	raw, err := os.ReadFile(w.receiptPath(id))
+	if err != nil {
+		t.Fatalf("read receipt: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	identity, _ := doc["identity"].(map[string]any)
+	identity["version"] = "99.0.0"
+	tampered, _ := json.Marshal(doc)
+	if err := os.WriteFile(w.receiptPath(id), tampered, 0o600); err != nil {
+		t.Fatalf("write tampered receipt: %v", err)
+	}
+
+	_, rejected, err := c.Warm(t.Context(), req)
+	if err != nil {
+		t.Fatalf("warm: %v", err)
+	}
+	if got := rejected[id.Digest()]; got != ReasonReceiptTampered {
+		t.Fatalf("rejection reason = %q", got)
+	}
+
+	countBefore := w.installCount(t)
+	result, err := c.Converge(t.Context(), req)
+	if err != nil {
+		t.Fatalf("reconverge: %v", err)
+	}
+	if result.Entries[0].Status != StatusInstalled {
+		t.Fatalf("tampered receipt was reused: %+v", result.Entries[0])
+	}
+	if w.installCount(t) != countBefore+1 {
+		t.Fatal("reconvergence did not reinstall")
+	}
+}
+
+// Receipts written under a prior store schema are never reinterpreted: the
+// target client installs into its own root and leaves the prior one alone.
+func TestPriorSchemaReceiptsAreNeverReused(t *testing.T) {
+	w := newFakeWorker(t)
+	c := w.converger()
+	req := newRequest(t, w, coreTool("node", "22.11.0"))
+	id := req.Identities[0]
+
+	prior := publishedReceipt(id)
+	prior.Identity.StoreSchema = "store-v0"
+	prior.IdentityDigest = prior.Identity.Digest()
+	raw, err := prior.Encode()
+	if err != nil {
+		t.Fatalf("encode prior receipt: %v", err)
+	}
+	if err := os.WriteFile(w.receiptPath(id), raw, 0o600); err != nil {
+		t.Fatalf("stage prior receipt: %v", err)
+	}
+	priorBytes, err := os.ReadFile(w.receiptPath(id))
+	if err != nil {
+		t.Fatalf("read staged receipt: %v", err)
+	}
+
+	found, rejected, err := c.Warm(t.Context(), req)
+	if err != nil {
+		t.Fatalf("warm: %v", err)
+	}
+	if len(found) != 0 {
+		t.Fatal("a prior-schema receipt was accepted")
+	}
+	if got := rejected[id.Digest()]; got != ReasonStoreSchemaMismatch && got != ReasonReceiptMismatch {
+		t.Fatalf("rejection reason = %q", got)
+	}
+	after, err := os.ReadFile(w.receiptPath(id))
+	if err != nil || string(after) != string(priorBytes) {
+		t.Fatal("the prior-schema receipt was not left byte-identical")
+	}
+}
+
+func TestWarmRejectsUnrequestedAndMalformedResponses(t *testing.T) {
+	w := newFakeWorker(t)
+	req := newRequest(t, w, coreTool("node", "22.11.0"))
+
+	cases := map[string]struct {
+		out    string
+		code   int
+		reason Reason
+	}{
+		"unrequested digest": {
+			out:    markerReceipt + strings.Repeat("0", 64) + " " + base64.StdEncoding.EncodeToString([]byte("{}")) + "\n",
+			reason: ReasonProtocolMalformed,
+		},
+		"non-zero exit": {
+			out:    "",
+			code:   4,
+			reason: ReasonProtocolMalformed,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			c := &Converger{
+				Transport: &scriptedTransport{warmOut: tc.out, warmCode: tc.code},
+				Layout:    w.layout,
+				Params:    testParams(),
+			}
+			_, _, err := c.Warm(t.Context(), req)
+			if got := ReasonOf(err); got != tc.reason {
+				t.Fatalf("reason = %q (err=%v)", got, err)
+			}
+		})
+	}
+
+	// A well-formed but undecodable receipt is a rejection, not a hard failure:
+	// the identity simply reconverges.
+	c := &Converger{
+		Transport: &scriptedTransport{warmOut: markerReceipt + req.Identities[0].Digest() + " not-base64!\n"},
+		Layout:    w.layout,
+		Params:    testParams(),
+	}
+	found, rejected, err := c.Warm(t.Context(), req)
+	if err != nil {
+		t.Fatalf("warm: %v", err)
+	}
+	if len(found) != 0 || rejected[req.Identities[0].Digest()] != ReasonReceiptMalformed {
+		t.Fatalf("found=%v rejected=%v", found, rejected)
+	}
+}
+
+func TestCancellationIsClassifiedBeforePublication(t *testing.T) {
+	w := newFakeWorker(t)
+	w.configureMise(map[string]string{"FAKE_SLEEP": "30"})
+	c := &Converger{Transport: w.transport(), Layout: w.layout, Params: ConvergeParams{DeadlineSeconds: 60, GraceSeconds: 1, MinFreeKiB: 1}}
+	req := newRequest(t, w, coreTool("node", "22.11.0"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.Converge(ctx, req)
+		done <- err
+	}()
+	waitFor(t, 5*time.Second, func() bool {
+		matches, _ := filepath.Glob(filepath.Join(w.layout.Temp, "*", "grandchild.pid"))
+		return len(matches) > 0
+	})
+	cancel()
+
+	select {
+	case err := <-done:
+		if got := ReasonOf(err); got != ReasonCancelled && got != ReasonTransportLost {
+			t.Fatalf("reason = %q (err=%v)", got, err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("cancellation was not honored")
+	}
+	if _, err := os.Stat(w.receiptPath(req.Identities[0])); !os.IsNotExist(err) {
+		t.Fatal("a receipt was published after cancellation")
+	}
+}
+
+// Protocol failures must classify without leaking the transport's own message,
+// which can embed a full command line.
+func TestTransportFailuresAreClassifiedAndRedacted(t *testing.T) {
+	secret := "ssh -o Secret=hunter2 worker sh -c ..." //nolint:gosec // fixture command text, not a credential
+	c := &Converger{
+		Transport: &scriptedTransport{convergeFn: func(Op) (int, error) {
+			// A real transport error can embed the whole ssh command line; this
+			// one does, so the assertion below proves the classification does not
+			// forward it.
+			return 0, fmt.Errorf("%s: %w", secret, io.ErrUnexpectedEOF)
+		}},
+		Layout: validLayout(),
+		Params: testParams(),
+	}
+	w := newFakeWorker(t)
+	req := newRequest(t, w, coreTool("node", "22.11.0"))
+	_, err := c.Converge(t.Context(), req)
+	if err == nil {
+		t.Fatal("expected a classified failure")
+	}
+	if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "hunter2") {
+		t.Fatalf("diagnostic leaked transport detail: %v", err)
+	}
+}

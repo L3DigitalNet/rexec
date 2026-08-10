@@ -1,0 +1,82 @@
+set -u
+lock="$1"; tools="$2"; receipts="$3"; tmp="$4"; cache="$5"; dg="$6"
+deadline="$7"; grace="$8"; minfree="$9"
+shift 9
+force="$1"; key="$2"; ver="$3"
+recpath="$receipts/$dg.json"
+
+emit_receipt() { printf 'rexec-receipt %s %s\n' "$dg" "$(base64 < "$recpath" | tr -d '\n')"; }
+fail() { printf 'rexec-status %s\n' "$1"; exit "$2"; }
+emit_evidence() {
+  [ -f "$work/install.err" ] || return 0
+  grep -E 'Cosign verified|GitHub artifact attestations verified|SLSA provenance verified successfully|checksum' -- "$work/install.err" 2>/dev/null |
+    head -n 400 |
+    while IFS= read -r line; do printf 'rexec-evidence:%s\n' "$line"; done
+  return 0
+}
+
+if [ "$force" = "0" ] && [ -f "$recpath" ]; then printf 'rexec-status warm\n'; emit_receipt; exit 0; fi
+
+IFS= read -r cfg64 || fail protocol_error 7
+[ -n "$cfg64" ] || fail protocol_error 7
+
+mkdir -p -- "$tools" "$receipts" "$tmp" "$cache" || fail install_failed 4
+exec 9>"$lock" || fail lock_error 6
+printf 'rexec-lock waiting\n'
+flock 9 || fail lock_error 6
+printf 'rexec-lock acquired\n'
+
+if [ "$force" = "0" ] && [ -f "$recpath" ]; then printf 'rexec-status warm\n'; emit_receipt; exit 0; fi
+
+avail=$(df -Pk -- "$tools" 2>/dev/null | awk 'NR==2 {print $4}')
+case "$avail" in ''|*[!0-9]*) fail capacity 5 ;; esac
+[ "$avail" -ge "$minfree" ] || fail capacity 5
+
+work="$tmp/$dg.$$"
+rm -rf -- "$work"
+mkdir -p -- "$work/data" || fail install_failed 4
+printf '%s' "$cfg64" | base64 -d > "$work/mise.toml" || fail protocol_error 7
+
+set -m
+(
+  cd -- "$work" || exit 90
+  MISE_LOG_LEVEL=debug MISE_YES=1 MISE_DATA_DIR="$work/data" MISE_CACHE_DIR="$cache" \
+    MISE_CONFIG_FILE="$work/mise.toml" mise install --yes
+) >"$work/install.out" 2>"$work/install.err" &
+job=$!
+( sleep "$deadline"; : >"$work/timeout"; kill -TERM -"$job" 2>/dev/null; sleep "$grace"; kill -KILL -"$job" 2>/dev/null ) &
+watchdog=$!
+trap 'kill -TERM -"$job" 2>/dev/null; printf "rexec-status signalled\n"; exit 75' HUP INT TERM
+wait "$job"; rc=$?
+kill "$watchdog" 2>/dev/null
+wait "$watchdog" 2>/dev/null
+trap - HUP INT TERM
+
+emit_evidence
+[ -f "$work/timeout" ] && fail timeout 3
+[ "$rc" -eq 0 ] || fail install_failed 4
+
+where=$(cd -- "$work" && MISE_DATA_DIR="$work/data" MISE_CACHE_DIR="$cache" \
+  MISE_CONFIG_FILE="$work/mise.toml" mise where "$key@$ver" 2>/dev/null)
+case "$where" in
+  "$work/data"/*) rel=${where#"$work/data"/} ;;
+  *) fail install_failed 4 ;;
+esac
+[ -d "$where" ] || fail install_failed 4
+hasbin=false
+[ -d "$where/bin" ] && hasbin=true
+printf 'rexec-install %s %s\n' "$(printf '%s' "$rel" | base64 | tr -d '\n')" "$hasbin"
+
+printf 'rexec-ready %s\n' "$dg"
+IFS= read -r rec64 || fail protocol_error 7
+[ "$rec64" = "ABORT" ] && fail aborted 8
+[ -n "$rec64" ] || fail protocol_error 7
+
+rm -rf -- "$tools/$dg"
+mv -T -- "$work/data" "$tools/$dg" || fail install_failed 4
+printf '%s' "$rec64" | base64 -d >"$receipts/.$dg.tmp" || fail install_failed 4
+mv -- "$receipts/.$dg.tmp" "$recpath" || fail install_failed 4
+rm -rf -- "$work"
+printf 'rexec-status installed\n'
+emit_receipt
+exit 0

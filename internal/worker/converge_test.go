@@ -1,0 +1,613 @@
+package worker
+
+import (
+	"context"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/L3DigitalNet/remote-execution/internal/config"
+)
+
+func newRequest(t *testing.T, w *fakeWorker, tools ...config.Tool) Request {
+	t.Helper()
+	req, err := NewRequest(w.compatibility(), tools, "repo-abc123.host", "req-test")
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	return req
+}
+
+func (w *fakeWorker) installCount(t *testing.T) int {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(w.root, "install-count"))
+	if os.IsNotExist(err) {
+		return 0
+	}
+	if err != nil {
+		t.Fatalf("read install count: %v", err)
+	}
+	return len(strings.Fields(string(raw)))
+}
+
+// The compatibility probe must reject a worker whose live mise release differs
+// from the manifest's claims: the manifest is documentation, the running binary
+// is truth.
+func TestCompatibilityProbeReadsLiveWorkerFacts(t *testing.T) {
+	w := newFakeWorker(t)
+	manifest := w.writeManifest(nil)
+	transport := w.transport()
+
+	var stdout strings.Builder
+	code, err := transport.Run(t.Context(), Op{Name: "compatibility", Argv: CompatibilityArgv(manifest), Stdout: &stdout})
+	if err != nil || code != 0 {
+		t.Fatalf("probe: code=%d err=%v out=%q", code, err, stdout.String())
+	}
+	compat, err := ParseCompatibility([]byte(stdout.String()))
+	if err != nil {
+		t.Fatalf("parse: %v\n%s", err, stdout.String())
+	}
+	if err := compat.Validate([]string{"core"}); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	if compat.Layout != w.layout {
+		t.Fatalf("probe reported roots %+v, want %+v", compat.Layout, w.layout)
+	}
+	if compat.CPUOnline < 1 || compat.FreeBytes <= 0 {
+		t.Fatalf("probe reported no live capacity facts: %+v", compat)
+	}
+
+	w.configureMise(map[string]string{"FAKE_VERSION": "2026.9.0"})
+	stdout.Reset()
+	if _, err := transport.Run(t.Context(), Op{Name: "compatibility", Argv: CompatibilityArgv(manifest), Stdout: &stdout}); err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	drifted, err := ParseCompatibility([]byte(stdout.String()))
+	if err != nil {
+		t.Fatalf("parse drifted: %v", err)
+	}
+	if got := ReasonOf(drifted.Validate(nil)); got != ReasonCompatibilityMismatch {
+		t.Fatalf("drifted pin reason = %q", got)
+	}
+}
+
+func TestColdConvergeThenWarmReuse(t *testing.T) {
+	w := newFakeWorker(t)
+	c := w.converger()
+	req := newRequest(t, w, coreTool("node", "22.11.0"))
+	id := req.Identities[0]
+
+	result, err := c.Converge(t.Context(), req)
+	if err != nil {
+		t.Fatalf("cold converge: %v", err)
+	}
+	if len(result.Entries) != 1 || result.Entries[0].Status != StatusInstalled {
+		t.Fatalf("entries = %+v", result.Entries)
+	}
+	if result.Entries[0].Mechanism != MechanismBackendRegistry {
+		t.Fatalf("mechanism = %q", result.Entries[0].Mechanism)
+	}
+	if _, err := os.Stat(w.receiptPath(id)); err != nil {
+		t.Fatalf("receipt was not published: %v", err)
+	}
+	binPath := result.Entries[0].BinPath
+	if binPath == "" {
+		t.Fatal("no bin path recorded")
+	}
+	if _, err := os.Stat(binPath); err != nil {
+		t.Fatalf("published bin directory missing: %v", err)
+	}
+	if got := w.installCount(t); got != 1 {
+		t.Fatalf("install count = %d, want 1", got)
+	}
+
+	before, err := os.Stat(w.receiptPath(id))
+	if err != nil {
+		t.Fatalf("stat receipt: %v", err)
+	}
+	warmResult, err := c.Converge(t.Context(), req)
+	if err != nil {
+		t.Fatalf("warm converge: %v", err)
+	}
+	if warmResult.Entries[0].Status != StatusWarm {
+		t.Fatalf("warm status = %q", warmResult.Entries[0].Status)
+	}
+	if got := w.installCount(t); got != 1 {
+		t.Fatalf("warm path mutated the store: install count = %d", got)
+	}
+	after, err := os.Stat(w.receiptPath(id))
+	if err != nil {
+		t.Fatalf("stat receipt: %v", err)
+	}
+	if !before.ModTime().Equal(after.ModTime()) {
+		t.Fatal("warm path rewrote a published receipt")
+	}
+
+	activation, err := c.Activate(req, warmResult)
+	if err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	if len(activation.PathEntries) != 1 || activation.PathEntries[0] != binPath {
+		t.Fatalf("activation = %+v", activation)
+	}
+	env := activation.ExpandEnv(map[string]string{"CACHE": "{remote_cache}/npm", "STATE": "{remote_state}"})
+	if !strings.HasPrefix(env["CACHE"], w.layout.Cache) || env["STATE"] != activation.WorkspaceDir {
+		t.Fatalf("placeholder expansion = %+v", env)
+	}
+}
+
+// Declaration bytes must survive the whole protocol as data: through TOML
+// generation, argv, the shell, and the base64 install-path response.
+func TestConvergeRoundTripsSpecialCharacters(t *testing.T) {
+	w := newFakeWorker(t)
+	c := w.converger()
+	tool := config.Tool{
+		Backend:   config.BackendHTTP,
+		Name:      `od d"name with $(spaces)`,
+		Version:   "1.0.0",
+		URL:       "https://example.invalid/a%20b.tgz?x=1&y=2",
+		Checksum:  "sha256:" + strings.Repeat("a", 64),
+		Mechanism: config.MechanismDeclaredChecksum,
+	}
+	req := newRequest(t, w, tool)
+	result, err := c.Converge(t.Context(), req)
+	if err != nil {
+		t.Fatalf("converge: %v", err)
+	}
+	entry := result.Entries[0]
+	if entry.Status != StatusInstalled || entry.Mechanism != MechanismDeclaredChecksum {
+		t.Fatalf("entry = %+v", entry)
+	}
+	if !strings.Contains(entry.InstallPath, `od d"name with $(spaces)`) {
+		t.Fatalf("install path lost the declaration bytes: %q", entry.InstallPath)
+	}
+	if _, err := os.Stat(entry.InstallPath); err != nil {
+		t.Fatalf("install path does not exist: %v", err)
+	}
+}
+
+// An aqua/GitHub declaration whose native verification cannot be observed must
+// leave nothing active, even though the install itself succeeded.
+func TestNativeVerificationFailsClosedOnTheWorker(t *testing.T) {
+	w := newFakeWorker(t)
+	c := w.converger()
+	tool := config.Tool{
+		Backend: config.BackendAqua, Name: "cli/cli", Version: "2.62.0",
+		Verify: config.VerifyCosign, Mechanism: config.MechanismNative,
+	}
+	req := newRequest(t, w, tool)
+	id := req.Identities[0]
+
+	result, err := c.Converge(t.Context(), req)
+	if got := ReasonOf(err); got != ReasonVerificationUnobserved {
+		t.Fatalf("reason = %q (err=%v)", got, err)
+	}
+	if result.Entries[0].Status != StatusFailed {
+		t.Fatalf("entry = %+v", result.Entries[0])
+	}
+	if _, statErr := os.Stat(w.receiptPath(id)); !os.IsNotExist(statErr) {
+		t.Fatalf("a receipt was published without observed verification: %v", statErr)
+	}
+	if _, statErr := os.Stat(w.toolPath(id)); !os.IsNotExist(statErr) {
+		t.Fatalf("an unverified tree was published: %v", statErr)
+	}
+	if _, err := c.Activate(req, result); err == nil {
+		t.Fatal("an incomplete environment must not activate")
+	}
+
+	// With the mechanism actually observed, the same declaration publishes a
+	// native receipt.
+	w.configureMise(map[string]string{"FAKE_EVIDENCE": "✓ Cosign verified"})
+	result, err = c.Converge(t.Context(), req)
+	if err != nil {
+		t.Fatalf("verified converge: %v", err)
+	}
+	if result.Entries[0].Mechanism != MechanismNative || result.Entries[0].Evidence != EvidenceCosign {
+		t.Fatalf("entry = %+v", result.Entries[0])
+	}
+	raw, err := os.ReadFile(w.receiptPath(id))
+	if err != nil {
+		t.Fatalf("read receipt: %v", err)
+	}
+	receipt, err := DecodeReceipt(raw)
+	if err != nil {
+		t.Fatalf("decode published receipt: %v", err)
+	}
+	if err := receipt.Validate(id); err != nil {
+		t.Fatalf("published receipt is invalid: %v", err)
+	}
+}
+
+// A failed install must publish nothing and must classify as an install failure
+// rather than as a verification or protocol defect.
+func TestFailedInstallPublishesNothing(t *testing.T) {
+	w := newFakeWorker(t)
+	w.configureMise(map[string]string{"FAKE_RC": "7"})
+	c := w.converger()
+	req := newRequest(t, w, coreTool("node", "22.11.0"))
+
+	_, err := c.Converge(t.Context(), req)
+	if got := ReasonOf(err); got != ReasonInstallFailed {
+		t.Fatalf("reason = %q (err=%v)", got, err)
+	}
+	if _, statErr := os.Stat(w.receiptPath(req.Identities[0])); !os.IsNotExist(statErr) {
+		t.Fatal("a receipt was published for a failed install")
+	}
+}
+
+// Each exact identity carries its own deadline: a timed-out identity must not
+// invalidate receipts already published in the same request, and the retry must
+// resume incrementally.
+func TestPerIdentityTimeoutKeepsEarlierReceiptsAndRetriesIncrementally(t *testing.T) {
+	w := newFakeWorker(t)
+	c := w.converger()
+	fast := coreTool("node", "22.11.0")
+	slow := coreTool("python", "3.13.0")
+	req := newRequest(t, w, fast, slow)
+
+	// The fast identity is converged on its own first, so that the two-identity
+	// request below has exactly one warm entry and one identity whose install
+	// will exceed the deadline, independent of how the identities sort.
+	firstReq := newRequest(t, w, fast)
+	if _, err := c.Converge(t.Context(), firstReq); err != nil {
+		t.Fatalf("first identity: %v", err)
+	}
+	firstReceipt := w.receiptPath(firstReq.Identities[0])
+	before, err := os.Stat(firstReceipt)
+	if err != nil {
+		t.Fatalf("stat first receipt: %v", err)
+	}
+
+	w.configureMise(map[string]string{"FAKE_SLEEP": "30"})
+	result, err := c.Converge(t.Context(), req)
+	if got := ReasonOf(err); got != ReasonTimeout {
+		t.Fatalf("reason = %q (err=%v)", got, err)
+	}
+	var sawWarm, sawFailed bool
+	for _, e := range result.Entries {
+		switch e.Status {
+		case StatusWarm:
+			sawWarm = true
+		case StatusFailed:
+			sawFailed = true
+			if e.Reason != ReasonTimeout {
+				t.Fatalf("failed entry reason = %q", e.Reason)
+			}
+		}
+	}
+	if !sawWarm || !sawFailed {
+		t.Fatalf("expected one warm and one timed-out entry: %+v", result.Entries)
+	}
+
+	after, err := os.Stat(firstReceipt)
+	if err != nil {
+		t.Fatalf("completed receipt did not survive the timeout: %v", err)
+	}
+	if !before.ModTime().Equal(after.ModTime()) {
+		t.Fatal("the timeout rewrote a completed receipt")
+	}
+	assertGrandchildTerminated(t, w)
+
+	// Retry resumes incrementally: the warm identity is not reinstalled and the
+	// previously timed-out one converges.
+	w.configureMise(nil)
+	countBefore := w.installCount(t)
+	retry, err := c.Converge(t.Context(), req)
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if !retry.Succeeded() {
+		t.Fatalf("retry did not converge: %+v", retry.Entries)
+	}
+	if got := w.installCount(t) - countBefore; got != 1 {
+		t.Fatalf("retry performed %d installs, want exactly the missing one", got)
+	}
+}
+
+// assertGrandchildTerminated proves the whole remote process tree died, not
+// just the direct child: a surviving downloader would keep working after the
+// lock was released.
+func assertGrandchildTerminated(t *testing.T, w *fakeWorker) {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(w.layout.Temp, "*", "grandchild.pid"))
+	if err != nil || len(matches) == 0 {
+		t.Fatalf("no grandchild pid recorded (err=%v)", err)
+	}
+	raw, err := os.ReadFile(matches[0])
+	if err != nil {
+		t.Fatalf("read grandchild pid: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		t.Fatalf("parse grandchild pid %q: %v", raw, err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); err != nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("grandchild %d survived termination", pid)
+}
+
+// Channel loss reaches the transaction as SIGHUP, exactly as sshd delivers it.
+func TestChannelLossTerminatesRemoteProcessGroup(t *testing.T) {
+	w := newFakeWorker(t)
+	w.configureMise(map[string]string{"FAKE_SLEEP": "30"})
+	transport := w.transport()
+	c := &Converger{Transport: transport, Layout: w.layout, Params: ConvergeParams{DeadlineSeconds: 120, GraceSeconds: 1, MinFreeKiB: 1}}
+	req := newRequest(t, w, coreTool("node", "22.11.0"))
+
+	type outcome struct {
+		result Result
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		result, err := c.Converge(context.Background(), req)
+		done <- outcome{result, err}
+	}()
+
+	waitFor(t, 5*time.Second, func() bool {
+		matches, _ := filepath.Glob(filepath.Join(w.layout.Temp, "*", "grandchild.pid"))
+		return len(matches) > 0
+	})
+	pgid := transport.lastPGID()
+	if pgid == 0 {
+		t.Fatal("no transaction process group observed")
+	}
+	if err := syscall.Kill(-pgid, syscall.SIGHUP); err != nil {
+		t.Fatalf("deliver SIGHUP: %v", err)
+	}
+
+	select {
+	case got := <-done:
+		if reason := ReasonOf(got.err); reason != ReasonTransportLost && reason != ReasonProtocolMalformed {
+			t.Fatalf("reason = %q (err=%v)", reason, got.err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("convergence did not return after channel loss")
+	}
+	assertGrandchildTerminated(t, w)
+	if _, err := os.Stat(w.receiptPath(req.Identities[0])); !os.IsNotExist(err) {
+		t.Fatal("a receipt was published after channel loss")
+	}
+}
+
+func waitFor(t *testing.T, limit time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("condition was not met within the limit")
+}
+
+func TestCapacityPreconditionBlocksMutation(t *testing.T) {
+	w := newFakeWorker(t)
+	c := w.converger()
+	c.Params = ConvergeParams{DeadlineSeconds: 5, GraceSeconds: 1, MinFreeKiB: 1 << 60}
+	req := newRequest(t, w, coreTool("node", "22.11.0"))
+
+	_, err := c.Converge(t.Context(), req)
+	if got := ReasonOf(err); got != ReasonCapacity {
+		t.Fatalf("reason = %q (err=%v)", got, err)
+	}
+	if w.installCount(t) != 0 {
+		t.Fatal("acquisition began below the capacity floor")
+	}
+	if _, statErr := os.Stat(w.receiptPath(req.Identities[0])); !os.IsNotExist(statErr) {
+		t.Fatal("a receipt was published below the capacity floor")
+	}
+}
+
+// Two concurrent cold requests for the same identity must serialize on the
+// worker lock, install once, and agree on the published receipt.
+func TestConcurrentColdRequestsSerializeAndReuse(t *testing.T) {
+	w := newFakeWorker(t)
+	req := newRequest(t, w, coreTool("node", "22.11.0"))
+
+	var wg sync.WaitGroup
+	results := make([]Result, 2)
+	errs := make([]error, 2)
+	for i := range results {
+		wg.Go(func() {
+			c := &Converger{Transport: w.transport(), Layout: w.layout, Params: testParams()}
+			results[i], errs[i] = c.Converge(context.Background(), req)
+		})
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("converger %d: %v", i, err)
+		}
+	}
+	if got := w.installCount(t); got != 1 {
+		t.Fatalf("install count = %d, want exactly one cold install", got)
+	}
+	if results[0].Entries[0].InstallPath != results[1].Entries[0].InstallPath {
+		t.Fatalf("concurrent requests disagreed: %q vs %q",
+			results[0].Entries[0].InstallPath, results[1].Entries[0].InstallPath)
+	}
+	statuses := []string{results[0].Entries[0].Status, results[1].Entries[0].Status}
+	installed := 0
+	for _, s := range statuses {
+		if s == StatusInstalled {
+			installed++
+		}
+	}
+	if installed != 1 {
+		t.Fatalf("statuses = %v, want exactly one installed and one reused", statuses)
+	}
+}
+
+// A warm activation must not queue behind a held cold-install lock.
+func TestWarmActivationDoesNotWaitForColdLock(t *testing.T) {
+	w := newFakeWorker(t)
+	c := w.converger()
+	req := newRequest(t, w, coreTool("node", "22.11.0"))
+	if _, err := c.Converge(t.Context(), req); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+
+	release := holdColdLock(t, w)
+	defer release()
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := c.Warm(context.Background(), req)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("warm lookup: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("warm activation blocked on the cold-install lock")
+	}
+}
+
+// Many concurrent warm activations must be read-only and race-free.
+func TestConcurrentWarmActivationsAreReadOnly(t *testing.T) {
+	w := newFakeWorker(t)
+	c := w.converger()
+	req := newRequest(t, w, coreTool("node", "22.11.0"), coreTool("go", "1.26.5"))
+	if _, err := c.Converge(t.Context(), req); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+	countBefore := w.installCount(t)
+
+	var wg sync.WaitGroup
+	errs := make([]error, 8)
+	counts := make([]int, len(errs))
+	for i := range errs {
+		wg.Go(func() {
+			warm := &Converger{Transport: w.transport(), Layout: w.layout, Params: testParams()}
+			found, _, err := warm.Warm(context.Background(), req)
+			errs[i] = err
+			counts[i] = len(found)
+		})
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("warm %d: %v", i, err)
+		}
+		if counts[i] != 2 {
+			t.Fatalf("warm %d resolved %d receipts, want 2", i, counts[i])
+		}
+	}
+	if w.installCount(t) != countBefore {
+		t.Fatal("a warm activation mutated the shared store")
+	}
+}
+
+// holdColdLock takes the worker's advisory lock from an independent process,
+// the way another client's transaction would.
+func holdColdLock(t *testing.T, w *fakeWorker) func() {
+	t.Helper()
+	release := make(chan struct{})
+	held := make(chan struct{})
+	transport := w.transport()
+	go func() {
+		script := `set -u
+exec 9>"$1"
+flock 9
+: > "$1.held"
+while [ -e "$2" ]; do sleep 0.05; done`
+		sentinel := filepath.Join(w.root, "lock-sentinel")
+		if err := os.WriteFile(sentinel, nil, 0o600); err != nil {
+			t.Errorf("sentinel: %v", err)
+			close(held)
+			return
+		}
+		go func() {
+			<-release
+			_ = os.Remove(sentinel)
+		}()
+		close(held)
+		_, _ = transport.Run(context.Background(), Op{
+			Name: "converge",
+			Argv: []string{"sh", "-c", script, "rexec-holder", w.layout.LockPath, sentinel},
+		})
+	}()
+	<-held
+	waitFor(t, 5*time.Second, func() bool {
+		_, err := os.Stat(w.layout.LockPath + ".held")
+		return err == nil
+	})
+	var once sync.Once
+	return func() { once.Do(func() { close(release) }) }
+}
+
+// The production transport seam must be satisfiable by the real SSH client and
+// must not reshape the argv the protocol built.
+func TestSSHTransportForwardsArgvUnchanged(t *testing.T) {
+	var seen struct {
+		op   string
+		argv []string
+	}
+	transport := SSHTransport{Runner: runnerFunc(func(_ context.Context, op string, argv []string, _ io.Reader, _, _ io.Writer) (int, error) {
+		seen.op, seen.argv = op, argv
+		return 0, nil
+	})}
+
+	argv := WarmArgv(validLayout(), []string{strings.Repeat("a", 64)})
+	if _, err := transport.Run(t.Context(), Op{Name: "warm", Argv: argv}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if seen.op != "warm" || len(seen.argv) != len(argv) {
+		t.Fatalf("op=%q argv=%v", seen.op, seen.argv)
+	}
+	for i := range argv {
+		if seen.argv[i] != argv[i] {
+			t.Fatalf("argv[%d] = %q, want %q", i, seen.argv[i], argv[i])
+		}
+	}
+}
+
+type runnerFunc func(ctx context.Context, op string, argv []string, stdin io.Reader, stdout, stderr io.Writer) (int, error)
+
+func (f runnerFunc) RunProtocol(ctx context.Context, op string, argv []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	return f(ctx, op, argv, stdin, stdout, stderr)
+}
+
+// Probe is the pre-mutation gate: an incomplete baseline and a malformed record
+// must both stop the invocation before any transaction starts.
+func TestProbeRejectsIncompleteBaseline(t *testing.T) {
+	cases := map[string]struct {
+		code   int
+		out    string
+		reason Reason
+	}{
+		"baseline incomplete": {code: statusBaseline, reason: ReasonCompatibilityMismatch},
+		"unparseable record":  {code: statusOK, out: "nonsense\n", reason: ReasonCompatibilityMalformed},
+		"unexpected status":   {code: 42, reason: ReasonCompatibilityMalformed},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			transport := SSHTransport{Runner: runnerFunc(func(_ context.Context, _ string, _ []string, _ io.Reader, stdout, _ io.Writer) (int, error) {
+				if tc.out != "" && stdout != nil {
+					_, _ = io.WriteString(stdout, tc.out)
+				}
+				return tc.code, nil
+			})}
+			_, err := Probe(t.Context(), transport, []string{"core"})
+			if got := ReasonOf(err); got != tc.reason {
+				t.Fatalf("reason = %q (err=%v)", got, err)
+			}
+		})
+	}
+}

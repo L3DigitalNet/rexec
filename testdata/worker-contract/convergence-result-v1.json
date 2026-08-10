@@ -1,0 +1,15 @@
+{
+	"schema": "convergence-result-v1",
+	"request_id": "req-golden",
+	"entries": [
+		{
+			"canonical": "core:bun@1.0.0",
+			"digest": "0306f79f584872b173763fc7164108db00365e615cc40cbf89880e415d07eb5f",
+			"status": "installed",
+			"mechanism": "backend_registry",
+			"evidence": "backend_registry_integrity",
+			"install_path": "/srv/rexec/store-v1/tools/0306f79f584872b173763fc7164108db00365e615cc40cbf89880e415d07eb5f/installs/bun/1.0.0",
+			"bin_path": "/srv/rexec/store-v1/tools/0306f79f584872b173763fc7164108db00365e615cc40cbf89880e415d07eb5f/installs/bun/1.0.0/bin"
+		}
+	]
+}
