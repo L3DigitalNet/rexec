@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/L3DigitalNet/remote-execution/internal/lock"
 	"github.com/L3DigitalNet/remote-execution/internal/provision"
 	"github.com/L3DigitalNet/remote-execution/internal/remote"
 	"github.com/L3DigitalNet/remote-execution/internal/runlog"
@@ -1034,4 +1035,27 @@ func TestManageArgvCarriesNoFlagValues(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("manageArgv() = %q, want %q", got, want)
 	}
+}
+
+// holdWorkspaceLock takes the legacy management workspace lock for the rest of
+// the test, so the subcommand under test observes a busy workspace. flock is
+// held per open file description, so a second acquisition from this same
+// process is refused exactly as another process's would be.
+func holdWorkspaceLock(t *testing.T) {
+	t.Helper()
+
+	a := newTestApp(t)
+	path, err := a.lockPath()
+	if err != nil {
+		t.Fatalf("lockPath: %v", err)
+	}
+	held, err := lock.Acquire(context.Background(), path, false)
+	if err != nil {
+		t.Fatalf("acquire workspace lock: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := held.Release(); err != nil {
+			t.Errorf("release workspace lock: %v", err)
+		}
+	})
 }

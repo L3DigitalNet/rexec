@@ -8,284 +8,504 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"path"
 	"strconv"
+	"strings"
 	"time"
 
-	"github.com/L3DigitalNet/remote-execution/internal/config"
-	"github.com/L3DigitalNet/remote-execution/internal/exec"
 	"github.com/L3DigitalNet/remote-execution/internal/lock"
 	"github.com/L3DigitalNet/remote-execution/internal/parallel"
 	"github.com/L3DigitalNet/remote-execution/internal/remote"
 	"github.com/L3DigitalNet/remote-execution/internal/runlog"
 	"github.com/L3DigitalNet/remote-execution/internal/sync"
+	"github.com/L3DigitalNet/remote-execution/internal/worker"
 )
+
+// The remote-only run lifecycle (SPEC-IUFN §10.1, FR-005 through FR-013).
+//
+// The phase order below is the contract, not an implementation detail. Every
+// step before [phaseExecute] must complete successfully or the invocation ends
+// with the requested command provably never started; from [phaseExecute] onward
+// completion may be unknown, which is what forbids retry and artifact pull
+// (NFR-002, ERR-008, ERR-009).
+//
+// There is no local execution path anywhere in this file. That absence is the
+// requirement: FR-006 makes zero local starts an observable property across
+// every fault class, so a "just run it here" branch added for convenience would
+// be a specification violation rather than a fallback.
+const (
+	phaseConfiguration = "configuration"
+	phaseCompatibility = "compatibility"
+	phaseConvergence   = "convergence"
+	phaseLock          = "lock"
+	phaseLayout        = "layout"
+	phaseSync          = "sync"
+	phaseExecute       = "execute"
+	phasePull          = "pull"
+)
+
+// worktreeDirName is the mirror directory inside the worker-reported workspace
+// root. The workspace root also holds mutable project state, so the mirror is a
+// named child rather than the root itself (SPEC-8T82 FR-010).
+const worktreeDirName = "worktree"
+
+// newWorkerTransport builds the protocol transport for a validated client.
+//
+// It is a variable so that the lifecycle tests can drive the whole phase
+// machine against an in-process worker with no SSH. Production always returns
+// the SSH adapter: convergence goes through internal/worker and nothing here
+// reimplements the protocol.
+var newWorkerTransport = func(c *remote.Client) worker.Transport {
+	return worker.SSHTransport{Runner: c}
+}
+
+// convergeParams are the transaction bounds handed to internal/worker. Tests
+// shorten the deadline; production uses the specified bounds.
+var convergeParams = worker.DefaultConvergeParams()
+
+// cmdRun is the entry point the pre-cutover router in main.go still calls.
+//
+// It exists only to bridge the v0.1 parser to the target lifecycle until the
+// management cutover switches dispatch onto parseTarget. Legacy-only intent
+// that the old parser still accepts is rejected here with the removed-flag
+// guidance rather than being honored: `--local` must never reach a local start,
+// and `--remote-only` must not imply that remote-only is optional.
+//
+// After the router flip, call [cmdRunTarget] directly.
+func cmdRun(ctx context.Context, inv invocation) (int, error) {
+	target, err := targetFromLegacy(inv)
+	if err != nil {
+		return exitUsage, err
+	}
+	return cmdRunTarget(ctx, target)
+}
+
+// targetFromLegacy converts a v0.1 parse result into the target invocation,
+// refusing every option the hard cut removed.
+func targetFromLegacy(inv invocation) (targetInvocation, error) {
+	for _, removed := range []struct {
+		set  bool
+		name string
+	}{
+		{inv.opts.local, "local"},
+		{inv.opts.remoteOnly, "remote-only"},
+		{inv.opts.configRepo, "repo"},
+	} {
+		if removed.set {
+			return targetInvocation{}, usagef("option --%s was removed in rexec v0.2: %s", removed.name, removedFlags[removed.name])
+		}
+	}
+	return targetInvocation{
+		sub:    inv.sub,
+		action: inv.action,
+		topic:  inv.topic,
+		argv:   inv.argv,
+		opts: targetOptions{
+			jobs:           inv.opts.jobs,
+			jobsSet:        inv.opts.jobsSet,
+			noAutoParallel: inv.opts.noAutoParallel,
+			env:            inv.opts.env,
+			pull:           inv.opts.pull,
+			noWait:         inv.opts.noWait,
+			shell:          inv.opts.shell,
+			shellSet:       inv.opts.shellSet,
+			version:        inv.opts.version,
+			verbose:        inv.opts.verbose,
+			veryVerbose:    inv.opts.veryVerbose,
+			help:           inv.opts.help,
+			setupCheck:     inv.opts.setupCheck,
+			setupUpgrade:   inv.opts.setupUpgrade,
+			cleanCache:     inv.opts.cleanCache,
+			cleanAll:       inv.opts.cleanAll,
+			configForce:    inv.opts.configForce,
+		},
+	}, nil
+}
 
 // commandArgv is the argv the caller asked for, before any parallelism
 // rewriting. Shell mode is expressed as an explicit `sh -c` argv so that both
-// execution paths carry one representation (spec §11.5).
-func commandArgv(inv invocation) []string {
+// modes carry one representation, and the expression stays a single argument
+// so the remote shell parses it exactly as written (FR-010).
+func commandArgv(inv targetInvocation) []string {
 	if inv.opts.shellSet {
 		return shellArgv(inv.opts.shell)
 	}
 	return inv.argv
 }
 
-// cmdRun implements the default execution pipeline: preflight, lock,
-// synchronize, detect, transform, execute, pull (spec §5).
+// cmdRunTarget runs one command on the worker under the declared exact
+// environment.
 //
-// The returned int is rexec's exit status; a non-nil error is the diagnostic to
-// print alongside it. The remote command's own status is returned with a nil
-// error however non-zero it is, because a failing test run is a result and not
-// a rexec failure (spec §18.5).
-func cmdRun(ctx context.Context, inv invocation) (int, error) {
-	a, err := newApp()
-	if err != nil {
-		if a != nil {
-			rec := newRunRecorder(a, inv, commandArgv(inv))
-			rec.enterPhase("configuration")
-			rec.finish(remote.ExitClientFailure, err)
-			rec.close()
-		}
-		return remote.ExitClientFailure, err
+// The returned int is the status rexec exits with and a non-nil error is the
+// diagnostic printed beside it. A completed command's own status is returned
+// with a nil error however non-zero it is: a failing test run is a result, not
+// a rexec failure (IR-005).
+func cmdRunTarget(ctx context.Context, inv targetInvocation) (int, error) {
+	argv := commandArgv(inv)
+	rc, cfgErr := newRunContext()
+	if cfgErr != nil {
+		// A configuration failure still deserves a correlated record whenever a
+		// repository root was discovered at all; newRunContext returns the
+		// partially built context precisely so that this path can write one.
+		rec := rc.newRecorder(inv, argv)
+		defer rec.close()
+		rec.enterPhase(phaseConfiguration)
+		code, err := rc.fail(rec, reasonClientConfig, cfgErr)
+		rec.finish(code, err)
+		return code, err
 	}
 
-	argv := commandArgv(inv)
-
-	rec := newRunRecorder(a, inv, argv)
+	rec := rc.newRecorder(inv, argv)
 	defer rec.close()
-	// Restated after the recorder attaches, so diagnostics.log opens with the run's
-	// identity even though workspace discovery necessarily preceded it.
-	slog.Debug("run", "host", a.cfg.Host, "workspace_id", a.id, "repo_root", a.ws.Root, "argv", argv)
+	// Restated after the recorder attaches, so diagnostics.log opens with the
+	// run's identity even though discovery necessarily preceded it.
+	slog.Debug("run", "host", rc.root.Remote.Host, "workspace_id", rc.workspaceID, "repo_root", rc.ws.Root, "argv", argv)
 
-	code, err := runPipeline(ctx, a, inv, argv, rec)
+	code, err := rc.lifecycle(ctx, inv, argv, rec)
 	rec.finish(code, err)
 	return code, err
 }
 
-// runPipeline is cmdRun's body, separated so that every exit path passes through
-// the recorder exactly once.
-func runPipeline(ctx context.Context, a *app, inv invocation, argv []string, rec *runRecorder) (int, error) {
-	// --local bypasses ssh, synchronization and locking entirely (spec §11.1.1)
-	// and therefore must not consult the remote host for anything.
-	if inv.opts.local {
-		rec.setMode(runlog.ModeLocal)
-		return runLocal(ctx, argv, a.cwd, rec)
-	}
-
-	rec.enterPhase("preflight")
-	preflightStart := time.Now()
-	preflightErr := a.client.Preflight(ctx)
-	rec.observePreflight(time.Since(preflightStart))
-	if preflightErr != nil {
-		// internal/remote reports every preflight failure as RemoteUnavailable,
-		// including one caused by the caller pressing Ctrl-C mid-probe. Treating
-		// that as an offline host would print a misleading fallback diagnostic
-		// and then start a local command on an already-cancelled context, which
-		// dies immediately (spec §27.13).
-		if cancelErr := cancellationError(ctx.Err(), a.cfg.Host, "preflight"); cancelErr != nil {
-			return remote.ExitClientFailure, cancelErr
-		}
-		return handleUnavailable(ctx, a, inv, argv, preflightErr, rec)
-	}
-
-	return runRemote(ctx, a, inv, argv, rec)
-}
-
-// handleUnavailable applies the guarded fallback policy of spec §18.1: fail
-// under --remote-only or when fallback is disabled, otherwise print the
-// diagnostic and run the original command locally.
-func handleUnavailable(ctx context.Context, a *app, inv invocation, argv []string, cause error, rec *runRecorder) (int, error) {
-	switch {
-	case inv.opts.remoteOnly:
-		return remote.ExitRemoteUnavailable, fmt.Errorf("%s is unavailable and --remote-only was requested: %w", a.cfg.Host, cause)
-	case !a.cfg.FallbackToLocal:
-		return remote.ExitRemoteUnavailable, fmt.Errorf("%s is unavailable and local fallback is disabled (fallback_to_local = false): %w", a.cfg.Host, cause)
-	}
-	slog.Info("remote preflight failed", "host", a.cfg.Host, "error", cause)
-	// The wording is fixed by spec §18.1 and asserted by AC-11.
-	fmt.Fprintf(os.Stderr, "rexec: %s unavailable; running locally\n", a.cfg.Host)
-	rec.setMode(runlog.ModeLocalFallback)
-	rec.observeFallback("remote-unavailable")
-	return runLocal(ctx, argv, a.cwd, rec)
-}
-
-// runRemote carries out an invocation once the host has passed preflight.
-func runRemote(ctx context.Context, a *app, inv invocation, argv []string, rec *runRecorder) (int, error) {
-	rec.enterPhase("lock")
-	lockFile, err := a.lockPath()
+// lifecycle is cmdRunTarget's body, separated so that every exit path passes
+// through the recorder exactly once.
+func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv []string, rec *runRecorder) (int, error) {
+	rec.enterPhase(phaseCompatibility)
+	transport := newWorkerTransport(rc.client)
+	convergeStart := time.Now()
+	compat, err := worker.Probe(ctx, transport, worker.RequiredBackends(rc.root.Tools))
 	if err != nil {
-		return remote.ExitClientFailure, err
+		rec.observeConverge(time.Since(convergeStart))
+		return rc.failWorker(ctx, rec, phaseCompatibility, err)
 	}
+
+	rec.enterPhase(phaseConvergence)
+	activation, result, err := rc.converge(ctx, transport, compat)
+	rec.observeConverge(time.Since(convergeStart))
+	rec.observeTools(result)
+	if err != nil {
+		return rc.failWorker(ctx, rec, phaseConvergence, err)
+	}
+
+	paths, err := workerPaths(activation, rc.ws.RelDir)
+	if err != nil {
+		rec.enterPhase(phaseLayout)
+		return rc.fail(rec, reasonClientConfig, err)
+	}
+
 	// The lock spans synchronization, execution and artifact retrieval, so no
 	// second invocation can move the mirror underneath a running command
-	// (spec §12.1).
-	wait := a.cfg.LockWait && !inv.opts.noWait
+	// (NFR-003).
+	rec.enterPhase(phaseLock)
+	lockFile, err := rc.lockPath()
+	if err != nil {
+		return rc.fail(rec, reasonClientConfig, err)
+	}
 	lockStart := time.Now()
-	held, err := lock.Acquire(ctx, lockFile, wait)
+	held, err := lock.Acquire(ctx, lockFile, rc.root.Sync.LockWait && !inv.opts.noWait)
 	rec.observeLockWait(time.Since(lockStart))
 	if err != nil {
+		if cancelled := rc.cancellation(ctx, rec, phaseLock); cancelled != nil {
+			return rc.fail(rec, reasonPreCommandCancelled, cancelled)
+		}
 		if errors.Is(err, lock.ErrBusy) {
-			return remote.ExitClientFailure, fmt.Errorf("workspace %s is busy: another rexec invocation holds %s", a.id, lockFile)
+			return rc.fail(rec, reasonClientConfig,
+				fmt.Errorf("workspace %s is busy: another rexec invocation holds %s", rc.workspaceID, lockFile))
 		}
-		return remote.ExitClientFailure, err
+		return rc.fail(rec, reasonClientConfig, err)
 	}
-	releaseLock := func() {
-		if err := held.Release(); err != nil {
-			slog.Warn("releasing workspace lock", "path", lockFile, "error", err)
+	defer func() {
+		if releaseErr := held.Release(); releaseErr != nil {
+			slog.Warn("releasing workspace lock", "path", lockFile, "error", releaseErr)
 		}
-	}
-	defer releaseLock()
+	}()
 
-	rec.enterPhase("remote-layout")
-	paths, err := a.paths(ctx)
-	if err != nil {
-		return classify(err), err
-	}
-	if err := a.client.EnsureDirs(ctx, paths.Worktree, paths.CacheDir); err != nil {
-		return classify(err), err
+	rec.enterPhase(phaseLayout)
+	if err := rc.client.EnsureDirs(ctx, paths.worktree); err != nil {
+		if cancelled := rc.cancellation(ctx, rec, phaseLayout); cancelled != nil {
+			return rc.fail(rec, reasonPreCommandCancelled, cancelled)
+		}
+		return rc.fail(rec, reasonWorkerUnavailable, err)
 	}
 
-	syncer, err := sync.New(a.cfg, a.ws.Root, paths.Worktree)
-	if err != nil {
-		return remote.ExitClientFailure, err
-	}
-	syncer.ResolveRemotePath = a.client.ResolveUnderRoot
+	syncer := sync.NewRoot(rc.root, rc.ws.Root, paths.worktree, rc.remoteShell())
+	syncer.ResolveRemotePath = rc.client.ResolveUnderRoot
 	syncer.Stderr = os.Stderr
-	rec.enterPhase("sync")
+
+	rec.enterPhase(phaseSync)
 	syncStart := time.Now()
 	passes, err := syncer.Converge(ctx)
 	rec.observeSync(passes, time.Since(syncStart))
 	if err != nil {
-		slog.Info("synchronization failed", "passes", passes, "error", err)
-		if cancelErr := cancellationError(ctx.Err(), a.cfg.Host, "synchronization"); cancelErr != nil {
-			return remote.ExitClientFailure, cancelErr
+		if cancelled := rc.cancellation(ctx, rec, phaseSync); cancelled != nil {
+			return rc.fail(rec, reasonPreCommandCancelled, cancelled)
 		}
-		if !inv.opts.remoteOnly && a.cfg.FallbackToLocal && syncFailureAllowsFallback(err) {
-			// The mirror is no longer being touched, so holding the workspace
-			// lock for the local command's whole duration would block an
-			// unrelated `rexec sync` or `rexec clean` for no reason. Release is
-			// safe to call twice, so the deferred release stays in place.
-			releaseLock()
-			fmt.Fprintf(os.Stderr, "rexec: %s unavailable; running locally\n", a.cfg.Host)
-			rec.setMode(runlog.ModeLocalFallback)
-			rec.observeFallback("sync-transport-unavailable")
-			return runLocal(ctx, argv, a.cwd, rec)
-		}
-		return syncExitCode(err), fmt.Errorf("synchronization failed after %d pass(es): %w", passes, err)
+		return rc.fail(rec, reasonSyncFailure, fmt.Errorf("synchronization failed after %d pass(es): %w", passes, err))
 	}
-	slog.Info("synchronized", "passes", passes, "worktree", paths.Worktree)
+	slog.Info("synchronized", "passes", passes, "worktree", paths.worktree)
 
-	rec.enterPhase("cpu-detect")
-	detected, jobs := effectiveJobs(ctx, a, inv)
-	final, injected := transform(ctx, a, inv, argv, jobs, paths)
-	rec.observeParallel(detected, jobs, injected)
+	return rc.execute(ctx, inv, argv, activation, paths, syncer, rec)
+}
+
+// converge validates the declared environment on the compatible worker and
+// returns the activation the command runs under.
+func (rc *runContext) converge(ctx context.Context, transport worker.Transport, compat worker.Compatibility) (worker.Activation, worker.Result, error) {
+	req, err := worker.NewRequest(compat, rc.root.Tools, rc.workspaceID, rc.invocationID)
+	if err != nil {
+		return worker.Activation{}, worker.Result{}, err
+	}
+	converger := &worker.Converger{Transport: transport, Layout: compat.Layout, Params: convergeParams}
+	result, err := converger.Converge(ctx, req)
+	if err != nil {
+		return worker.Activation{}, result, err
+	}
+	activation, err := converger.Activate(req, result)
+	if err != nil {
+		return worker.Activation{}, result, err
+	}
+	rc.cpus = effectiveWorkerCPUs(compat)
+	return activation, result, nil
+}
+
+// runPaths is the resolved worker layout for one invocation. Every path below
+// originates in the worker's own compatibility record; the client contributes
+// only the validated workspace segment and the caller's relative directory
+// (SPEC-8T82 IR-004).
+type runPaths struct {
+	workspace string
+	worktree  string
+	workDir   string
+	cache     string
+}
+
+// workerPaths places the mirror and the caller's working directory inside the
+// worker-reported workspace root.
+//
+// relDir is required to stay inside the worktree. workspace.Discover only ever
+// produces a contained relative path, so a violation means an invariant broke
+// upstream; the guard is here because workDir becomes a remote working
+// directory and a "../.." would silently place the run outside the mirror
+// rather than fail (NFR-001).
+func workerPaths(a worker.Activation, relDir string) (runPaths, error) {
+	worktree := path.Join(a.WorkspaceDir, worktreeDirName)
+	rel := path.Clean(strings.ReplaceAll(relDir, `\`, "/"))
+	switch {
+	case rel == "." || rel == "":
+		rel = ""
+	case path.IsAbs(rel):
+		return runPaths{}, fmt.Errorf("working directory %q is absolute, not relative to the repository root", relDir)
+	case rel == ".." || strings.HasPrefix(rel, "../"):
+		return runPaths{}, fmt.Errorf("working directory %q escapes the repository root", relDir)
+	}
+	return runPaths{
+		workspace: a.WorkspaceDir,
+		worktree:  worktree,
+		workDir:   path.Join(worktree, rel),
+		cache:     a.CacheDir,
+	}, nil
+}
+
+// execute starts the requested command and reconciles its outcome with any
+// requested artifact pull.
+//
+// Everything before the [remote.Client.Run] call is still pre-command: the
+// caller may cancel and be told the command never started. From that call
+// onward only the completion-unknown classification is honest.
+func (rc *runContext) execute(
+	ctx context.Context,
+	inv targetInvocation,
+	argv []string,
+	activation worker.Activation,
+	paths runPaths,
+	syncer *sync.Syncer,
+	rec *runRecorder,
+) (int, error) {
+	jobs := targetEffectiveJobs(inv.opts, rc.root.Execution, rc.cpus, rc.cpus > 0)
+	env, err := rc.commandEnv(activation, paths, jobs, inv.opts.env)
+	if err != nil {
+		return rc.fail(rec, reasonClientConfig, err)
+	}
+
+	final, injected := rc.transform(ctx, inv, argv, jobs, activation, paths, env)
+	rec.observeParallel(rc.cpus, jobs.Count, injected)
 	rec.observeCommand(final)
 
-	env := buildEnv(a.cfg, paths, jobs, inv.opts.env)
-	slog.Info("executing remotely", "host", a.cfg.Host, "dir", paths.WorkDir, "argv", final, "jobs", jobs)
+	activated, err := activatedArgv(activation.PathEntries, final)
+	if err != nil {
+		return rc.fail(rec, reasonClientConfig, err)
+	}
 
-	rec.enterPhase("execute")
+	slog.Info("executing remotely",
+		"host", rc.root.Remote.Host, "dir", paths.workDir, "jobs", jobs.Count, "tools", len(activation.PathEntries))
+
+	rec.enterPhase(phaseExecute)
 	execStart := time.Now()
-	code, runErr := a.client.Run(ctx, remote.Command{
-		Dir:    paths.WorkDir,
+	code, runErr := rc.client.Run(ctx, remote.Command{
+		Dir:    paths.workDir,
 		Env:    env,
-		Argv:   final,
+		Argv:   activated,
 		Stdin:  os.Stdin,
 		Stdout: os.Stdout,
 		Stderr: os.Stderr,
 	})
 	rec.observeExec(time.Since(execStart))
 	if runErr != nil {
-		// Completion is unknown after a transport failure, so artifacts are not
-		// pulled: a partially written output copied back would look authoritative
-		// (spec §18.6).
-		if remote.KindOf(runErr) == remote.TransportAfterStart {
-			rec.observeRemoteUncertain()
+		if remote.KindOf(runErr) == remote.ClientFailure {
+			// The local ssh process never started, so the requested command
+			// provably did not either. Classifying that as completion-unknown
+			// would forbid the retry the caller is entitled to make.
+			return rc.fail(rec, reasonClientConfig, runErr)
 		}
-		return classify(runErr), runErr
-	}
-	rec.observeCommandResult(code, "started")
-	if code == exitCommandNotFound {
-		reportMissingTool(a.cfg, final)
+		// Completion is unknown after a transport failure, so artifacts are not
+		// pulled and the command is never re-run: a partially written output
+		// copied back would look authoritative, and a retry could duplicate side
+		// effects the worker has already had (FR-011, ERR-006).
+		rec.observeRemoteUncertain()
+		if ctx.Err() != nil {
+			return rc.fail(rec, reasonCompletionUnknownCancelled, runErr)
+		}
+		return rc.fail(rec, reasonCompletionUnknown, runErr)
 	}
 
-	return pullArtifacts(ctx, syncer, a, inv, code, rec)
+	rec.observeCommandResult(code, "started")
+	rec.observeOutcome(reasonCommandExit)
+	if code == exitCommandNotFound {
+		rc.reportMissingTool(final)
+	}
+	return rc.pull(ctx, syncer, inv, code, rec)
+}
+
+// pull retrieves the requested outputs after the command completed, whether it
+// succeeded or not, and reconciles the two statuses (FR-013, ERR-007).
+//
+// A retrieval failure after a successful command becomes statusPullOnly, since
+// reporting 0 would claim outputs the caller does not have. After a failed
+// command the command's own status is kept, because that is the failure the
+// caller needs to see first; both reasons are recorded. Nothing already written
+// locally is removed: a partial artifact is reported for inspection rather than
+// deleted behind the caller's back.
+func (rc *runContext) pull(ctx context.Context, syncer *sync.Syncer, inv targetInvocation, code int, rec *runRecorder) (int, error) {
+	if len(inv.opts.pull) == 0 {
+		return code, nil
+	}
+	slog.Info("pulling artifacts", "paths", inv.opts.pull, "dest", rc.ws.Root)
+	rec.enterPhase(phasePull)
+	pullStart := time.Now()
+	err := syncer.Pull(ctx, inv.opts.pull, rc.ws.Root)
+	rec.observePull(time.Since(pullStart))
+	if err == nil {
+		return code, nil
+	}
+
+	reason := reasonPullFailure
+	if ctx.Err() != nil {
+		reason = reasonPullCancelled
+	}
+	rec.observePullOutcome(reason)
+	if code == 0 {
+		rec.observeOutcome(reason)
+		status, _ := statusForReason(reason)
+		return status, fmt.Errorf("the remote command succeeded but artifact retrieval failed: %w", err)
+	}
+	// The command status stays primary and the outcome stays command_exit; the
+	// pull reason is recorded beside it so both conditions are visible.
+	return code, fmt.Errorf("the remote command exited %d and artifact retrieval also failed: %w", code, err)
 }
 
 // exitCommandNotFound is the POSIX shell status for an executable that could
-// not be found. Spec §18.4 requires it to pass through unchanged, augmented
-// with a diagnostic rather than replaced by a rexec code or a local retry.
+// not be found. It passes through unchanged, augmented with a diagnostic rather
+// than replaced by a rexec status or a local retry (IR-005).
 const exitCommandNotFound = 127
 
 // reportMissingTool augments a command-not-found status with the actionable
-// part: whether the missing executable is something the configuration already
-// declares, in which case `rexec setup` is the fix (spec §18.4).
-func reportMissingTool(cfg config.Config, argv []string) {
+// part: whether the missing executable is one the root configuration already
+// declares, in which case the convergence contract — not the caller's PATH — is
+// what needs fixing.
+func (rc *runContext) reportMissingTool(argv []string) {
 	if len(argv) == 0 {
 		return
 	}
 	name := commandBase(argv[0])
-	fmt.Fprintf(os.Stderr, "rexec: %q was not found on %s (exit 127)\n", name, cfg.Host)
-	if _, declared := cfg.Provision.Tools[name]; declared && cfg.Provision.Enabled {
-		fmt.Fprintf(os.Stderr, "rexec: %q is a declared provisioning requirement; run `rexec setup`\n", name)
+	fmt.Fprintf(os.Stderr, "rexec: %q was not found on %s (exit 127)\n", name, rc.root.Remote.Host)
+	for _, t := range rc.root.Tools {
+		if t.Name == name {
+			fmt.Fprintf(os.Stderr, "rexec: %q is declared in [tools]; run `rexec doctor` to inspect the converged environment\n", name)
+			return
+		}
 	}
 }
 
-// effectiveJobs resolves the remote job count. A failed CPU probe is not fatal:
-// the run continues with automatic parallelism disabled and the reason logged
-// (spec §11.9.1).
-// It reports the detected count alongside the effective one, because the history
-// record distinguishes "the host has 24 CPUs" from "--jobs said 4".
-func effectiveJobs(ctx context.Context, a *app, inv invocation) (detected, jobs int) {
-	detected, err := a.client.DetectCPUs(ctx)
-	if err != nil {
-		slog.Info("remote CPU detection failed; automatic parallelism disabled", "host", a.cfg.Host, "error", err)
-		detected = 0
-	} else {
-		slog.Info("remote CPUs detected", "host", a.cfg.Host, "cpus", detected)
+// effectiveWorkerCPUs reduces the worker's three concurrency sources to the one
+// count a command may assume (FR-018, SPEC-8T82 NFR-005).
+//
+// The minimum of the positive sources is the only safe answer: an affinity mask
+// or a cgroup quota narrower than the online count is a hard ceiling, and
+// exporting the online count there would oversubscribe the container. A worker
+// that reports nothing positive degrades the probe rather than the invocation —
+// REXEC_JOBS simply stays unset unless the caller or the configuration named a
+// count.
+func effectiveWorkerCPUs(c worker.Compatibility) int {
+	cpus := 0
+	for _, source := range []int{c.CPUOnline, c.CPUAffinity, c.CPUQuota} {
+		if source > 0 && (cpus == 0 || source < cpus) {
+			cpus = source
+		}
 	}
-	return detected, parallel.EffectiveJobs(detected, inv.opts.jobs, a.cfg.Execution.Jobs)
+	return cpus
 }
 
 // transform applies command-aware parallelism, probing for pytest-xdist only
-// when the command is a recognized pytest form (spec §11.9.3).
-func transform(ctx context.Context, a *app, inv invocation, argv []string, jobs int, paths remotePaths) (final []string, injected bool) {
-	opts := parallel.Options{AutoParallel: inv.opts.autoParallel(a.cfg.Execution.AutoParallel)}
-
+// when the command is a recognized pytest form (FR-018).
+func (rc *runContext) transform(
+	ctx context.Context,
+	inv targetInvocation,
+	argv []string,
+	jobs jobsDecision,
+	activation worker.Activation,
+	paths runPaths,
+	env map[string]string,
+) (final []string, injected bool) {
 	// Shell expressions are never rewritten: rexec does not parse shell syntax,
-	// so it cannot know what command the expression will run (spec §11.5).
+	// so it cannot know what command the expression will run.
 	if inv.opts.shellSet {
 		slog.Info("parallelism", "decision", "shell mode: argv not rewritten")
 		return argv, false
 	}
 
-	if opts.AutoParallel && jobs > 0 {
+	opts := parallel.Options{AutoParallel: jobs.RewriteArgv}
+	if jobs.RewriteArgv && jobs.Count > 0 {
 		if probe, ok := xdistProbeArgv(argv); ok {
-			// The probe runs in the command's own environment, --env forwarding
-			// included: a forwarded VIRTUAL_ENV or UV_PROJECT_ENVIRONMENT selects
-			// which interpreter answers, so probing without it could report xdist
-			// from an environment the command never uses. REXEC_JOBS is the one
-			// deliberate omission — the probe is not the parallel work.
-			opts.PytestXdistAvailable = probeXdist(ctx, a, probe, paths, buildEnv(a.cfg, paths, 0, inv.opts.env))
+			// The probe runs in the command's own activated environment, --env
+			// forwarding included: a forwarded VIRTUAL_ENV or a converged tool's
+			// PATH entry selects which interpreter answers, so probing without
+			// them could report xdist from an environment the command never uses.
+			// REXEC_JOBS is the one deliberate omission — the probe is not the
+			// parallel work.
+			probeEnv := maps.Clone(env)
+			delete(probeEnv, "REXEC_JOBS")
+			opts.PytestXdistAvailable = rc.probeXdist(ctx, probe, activation, paths, probeEnv)
 		}
 	}
 
-	decision := parallel.Transform(argv, jobs, opts)
+	decision := parallel.Transform(argv, jobs.Count, opts)
 	slog.Info("parallelism", "decision", decision.Reason, "injected", decision.Injected)
 	return decision.Argv, decision.Injected
 }
 
 // probeXdist reports whether pytest-xdist can be imported in the environment
-// the pytest command itself would use. Any failure — including a broken probe
-// or a transport hiccup — is read as "unavailable", because spec §11.9.3
-// requires pytest to run unchanged unless xdist is known to be present.
-func probeXdist(ctx context.Context, a *app, probe []string, paths remotePaths, env map[string]string) bool {
+// the pytest command itself would use. Any failure — a broken probe, a missing
+// interpreter, a transport hiccup — is read as "unavailable", because pytest
+// must run unchanged unless xdist is known to be present (FR-018).
+func (rc *runContext) probeXdist(ctx context.Context, probe []string, activation worker.Activation, paths runPaths, env map[string]string) bool {
+	activated, err := activatedArgv(activation.PathEntries, probe)
+	if err != nil {
+		return false
+	}
 	// Probe output is discarded rather than streamed: the caller's streams
-	// belong exclusively to the requested command (spec §11.6).
-	code, err := a.client.Run(ctx, remote.Command{
-		Dir:    paths.WorkDir,
+	// belong exclusively to the requested command.
+	code, err := rc.client.Run(ctx, remote.Command{
+		Dir:    paths.workDir,
 		Env:    env,
-		Argv:   probe,
+		Argv:   activated,
 		Stdout: io.Discard,
 		Stderr: io.Discard,
 	})
@@ -294,84 +514,61 @@ func probeXdist(ctx context.Context, a *app, probe []string, paths remotePaths, 
 	return available
 }
 
-// buildEnv assembles the remote environment: the effective job count, the
-// configured [env] entries with their remote placeholders expanded, and finally
-// the caller's --env forwarding, which wins over configuration.
+// commandEnv assembles the remote environment: the effective job count, the
+// configured [env] entries with their worker-reported placeholders expanded,
+// and finally the caller's --env forwarding, which wins over configuration.
 //
 // Nothing from the local process environment is forwarded implicitly, so a
-// secret in the caller's shell never reaches the remote host (spec §11.3, §24).
-func buildEnv(cfg config.Config, paths remotePaths, jobs int, forwarded []string) map[string]string {
-	env := make(map[string]string, len(cfg.Env)+len(forwarded)+1)
-	if jobs > 0 {
-		env["REXEC_JOBS"] = strconv.Itoa(jobs)
+// secret in the caller's shell never reaches the worker (NFR-004).
+func (rc *runContext) commandEnv(a worker.Activation, paths runPaths, jobs jobsDecision, forwarded []string) (map[string]string, error) {
+	env := make(map[string]string, len(rc.root.Env)+len(forwarded)+1)
+	if jobs.ExportJobs && jobs.Count > 0 {
+		env["REXEC_JOBS"] = strconv.Itoa(jobs.Count)
 	}
-	for name, value := range cfg.Env {
-		env[name] = config.ExpandRemote(value, paths.CacheDir, paths.WorkspaceState)
-	}
+	// The workspace placeholder resolves to this invocation's own workspace
+	// root, not to the shared workspaces root the layout reports.
+	scoped := worker.Activation{PathEntries: a.PathEntries, WorkspaceDir: paths.workspace, CacheDir: paths.cache}
+	maps.Copy(env, scoped.ExpandEnv(rc.root.Env))
 	maps.Copy(env, envMap(forwarded))
-	return env
+	return env, nil
 }
 
-// pullArtifacts retrieves the requested outputs after the command completed,
-// whether it succeeded or not, and reconciles the two statuses (spec §13.2).
+// activationScript prepends the converged tools' bin directories to PATH and
+// then execs the requested command.
 //
-// A retrieval failure after a successful command becomes ExitArtifactFailure,
-// since reporting 0 would claim outputs the caller does not have. After a failed
-// command the command's own status is kept, because that is the failure the
-// caller needs to see first; both conditions are reported.
-func pullArtifacts(ctx context.Context, syncer *sync.Syncer, a *app, inv invocation, code int, rec *runRecorder) (int, error) {
-	if len(inv.opts.pull) == 0 {
-		return code, nil
+// A shell wrapper is required rather than an environment assignment because the
+// prefix has to be joined onto the worker's own non-interactive PATH, which the
+// client cannot know: `PATH=/a:/b` as a plain assignment would erase the
+// worker's PATH and break every system utility a command relies on. Argument
+// boundaries survive because the requested argv arrives as separate operands
+// and is re-executed with "$@", and stdin is untouched because exec replaces
+// the shell in place (FR-010).
+const activationScript = `PATH="$1:$PATH"; export PATH; shift; exec "$@"`
+
+// activatedArgv wraps argv so it runs with the converged tools on PATH.
+//
+// A PATH entry containing ":" or a control byte would silently split into two
+// directories, so it is refused before command start instead of being cleaned:
+// the entries originate in worker receipts, and a receipt that needs cleaning is
+// not one this client should activate (NFR-001).
+func activatedArgv(pathEntries, argv []string) ([]string, error) {
+	if len(pathEntries) == 0 {
+		return argv, nil
 	}
-	slog.Info("pulling artifacts", "paths", inv.opts.pull, "dest", a.ws.Root)
-	rec.enterPhase("pull")
-	pullStart := time.Now()
-	err := syncer.Pull(ctx, inv.opts.pull, a.ws.Root)
-	rec.observePull(time.Since(pullStart))
-	if err != nil {
-		if code == 0 {
-			return remote.ExitArtifactFailure, fmt.Errorf("the remote command succeeded but artifact retrieval failed: %w", err)
+	for _, entry := range pathEntries {
+		if strings.ContainsAny(entry, ":\x00\n\r") {
+			return nil, fmt.Errorf("converged tool path %q is not usable as a single PATH entry", entry)
 		}
-		return code, fmt.Errorf("the remote command exited %d and artifact retrieval also failed: %w", code, err)
 	}
-	return code, nil
+	argvOut := make([]string, 0, len(argv)+4)
+	argvOut = append(argvOut, "sh", "-c", activationScript, "rexec-activate", strings.Join(pathEntries, ":"))
+	return append(argvOut, argv...), nil
 }
 
-// runLocal executes the command on this workstation with the caller's own
-// environment and working directory.
-//
-// No REXEC_JOBS is synthesized and no parallelism is injected: a fallback
-// changes only where the command runs, never how much of the local machine it
-// consumes (spec §11.9.5, AC-23).
-func runLocal(ctx context.Context, argv []string, dir string, rec *runRecorder) (int, error) {
-	rec.observeCommand(argv)
-	rec.enterPhase("local-execute")
-	start := time.Now()
-	code, err := exec.Run(ctx, exec.Cmd{
-		Argv:   argv,
-		Dir:    dir,
-		Stdin:  os.Stdin,
-		Stdout: os.Stdout,
-		Stderr: os.Stderr,
-	})
-	rec.observeExec(time.Since(start))
-	rec.observeCommandResult(code, "not-started")
-	switch {
-	// A local command killed by a signal is a result, not a rexec failure:
-	// there is no transport in between, so the shell's 128+N status is exactly
-	// what the caller would have seen running the command directly. Only the ssh
-	// child gets reclassified (spec §11.7).
-	case err == nil, exec.IsSignaled(err):
-		return code, nil
-
-	// A command that never started because its executable is missing is the same
-	// result a shell would report: status 127, not a rexec client failure
-	// (spec §11.7.1, §18.4). Reporting 21 here would make a typo in a --local
-	// command indistinguishable from rexec's own configuration faults.
-	case exec.IsStartFailure(err):
-		return exec.ExitStartFailure, fmt.Errorf("local execution: %w", err)
-
-	default:
-		return remote.ExitClientFailure, fmt.Errorf("local execution: %w", err)
+// runlogModeFor names the command expression a record describes.
+func runlogModeFor(inv targetInvocation) string {
+	if inv.opts.shellSet {
+		return runlog.CommandModeShell
 	}
+	return runlog.CommandModeArgv
 }

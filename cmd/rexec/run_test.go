@@ -2,193 +2,954 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
+	"time"
 
+	"github.com/L3DigitalNet/remote-execution/internal/config"
 	"github.com/L3DigitalNet/remote-execution/internal/lock"
 	"github.com/L3DigitalNet/remote-execution/internal/remote"
+	"github.com/L3DigitalNet/remote-execution/internal/runlog"
+	"github.com/L3DigitalNet/remote-execution/internal/worker"
 )
 
-func TestLocalModeNeverContactsTheHost(t *testing.T) {
-	p := newInproc(t)
+// Lifecycle fixtures.
+//
+// The worker protocol is answered in process rather than over the fake ssh
+// script, because the compatibility probe reads an operator-owned manifest at a
+// compiled absolute path that a test cannot create. Answering at the transport
+// seam still exercises the real internal/worker parsing, validation, receipt
+// handling and activation — only the shell scripts are stood in for, and
+// internal/worker owns their proof. Everything after activation (layout,
+// locking, rsync, execution, pull) runs through the ordinary fake transports.
 
-	if code := run([]string{"--local", "--", "sh", "-c", "echo local; exit 7"}); code != 7 {
-		t.Errorf("exit status = %d, want the local command's 7", code)
+// rootConfig writes a schema-1 root configuration into the sandbox repository.
+// extra is appended verbatim so a test can add sections.
+func (p *inproc) rootConfig(t *testing.T, extra string) {
+	t.Helper()
+	body := "schema = 1\n\n[remote]\nhost = \"" + fakeHost + "\"\n\n[ssh]\nconnect_timeout_seconds = 1\n" + extra
+	if err := os.WriteFile(filepath.Join(p.repo, config.RootFileName), []byte(body), 0o600); err != nil {
+		t.Fatalf("write root config: %v", err)
+	}
+}
+
+// fakeWorker answers the client protocol from an in-memory receipt store backed
+// by a temporary directory that stands in for the worker's owned roots.
+type fakeWorker struct {
+	t      *testing.T
+	root   string
+	layout worker.Layout
+
+	mu sync.Mutex
+	// receipts holds published receipts by identity digest, which is what makes
+	// a second invocation warm.
+	receipts map[string]string
+	// installs counts cold transactions, so a test can prove that a warm
+	// invocation reinstalls nothing (NFR-006).
+	installs int
+	ops      []string
+
+	// compatOverrides replaces individual record fields to simulate a drifted
+	// or hostile baseline.
+	compatOverrides map[string]string
+	// failOp fails one named operation at the transport level.
+	failOp string
+	// abortConverge makes every cold transaction report an install failure.
+	abortConverge bool
+	// blockConverge is closed by the test to release a stalled transaction; a
+	// nil channel never blocks.
+	blockConverge chan struct{}
+}
+
+// installFakeWorker redirects the run lifecycle at an in-process worker for the
+// rest of the test.
+func installFakeWorker(t *testing.T) *fakeWorker {
+	t.Helper()
+
+	root := t.TempDir()
+	w := &fakeWorker{
+		t:        t,
+		root:     root,
+		receipts: map[string]string{},
+		layout: worker.Layout{
+			Workspaces: filepath.Join(root, "workspaces"),
+			Tools:      filepath.Join(root, worker.StoreSchema, "tools"),
+			Receipts:   filepath.Join(root, worker.StoreSchema, "receipts"),
+			Cache:      filepath.Join(root, "cache"),
+			Temp:       filepath.Join(root, worker.StoreSchema, "tmp"),
+			LockPath:   filepath.Join(root, "locks", "cold-install.lock"),
+		},
+	}
+	previous := newWorkerTransport
+	newWorkerTransport = func(*remote.Client) worker.Transport { return w }
+	t.Cleanup(func() { newWorkerTransport = previous })
+	return w
+}
+
+func (w *fakeWorker) compatRecord() string {
+	fields := map[string]string{
+		"record":          worker.CompatibilityRecord,
+		"baseline_schema": worker.BaselineSchema,
+		"protocol_schema": worker.ProtocolSchema,
+		"store_schema":    worker.StoreSchema,
+		"receipt_schema":  worker.ReceiptSchema,
+		"layout_schema":   worker.LayoutSchema,
+		"mise_version":    config.MiseVersion,
+		"platform":        "linux-x86_64",
+		"backends":        "aqua,cargo,core,gem,github,go,http,npm,pipx",
+		"root_workspaces": w.layout.Workspaces,
+		"root_tools":      w.layout.Tools,
+		"root_receipts":   w.layout.Receipts,
+		"root_cache":      w.layout.Cache,
+		"root_temp":       w.layout.Temp,
+		"lock_path":       w.layout.LockPath,
+		"cpu_online":      "8",
+		"cpu_affinity":    "8",
+		"cpu_quota":       "0",
+		"free_bytes":      "1099511627776",
+	}
+	maps.Copy(fields, w.compatOverrides)
+	var b strings.Builder
+	for name, value := range fields {
+		fmt.Fprintf(&b, "%s=%s\n", name, value)
+	}
+	return b.String()
+}
+
+func (w *fakeWorker) Run(ctx context.Context, op worker.Op) (int, error) {
+	w.mu.Lock()
+	w.ops = append(w.ops, op.Name)
+	failOp, abort, block := w.failOp, w.abortConverge, w.blockConverge
+	w.mu.Unlock()
+
+	if failOp == op.Name {
+		return 0, errors.New("fake worker: channel lost")
+	}
+	switch op.Name {
+	case "compatibility":
+		_, _ = io.WriteString(op.Stdout, w.compatRecord())
+		return 0, nil
+	case "warm":
+		return w.warm(op)
+	case "converge":
+		if block != nil {
+			select {
+			case <-block:
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+		}
+		if abort {
+			return 4, nil // statusInstallFail
+		}
+		return w.converge(op)
+	default:
+		return 0, fmt.Errorf("unexpected protocol op %q", op.Name)
+	}
+}
+
+// warm answers the read-only receipt lookup. The digests are the trailing argv
+// elements of the operation internal/worker built.
+func (w *fakeWorker) warm(op worker.Op) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, digest := range op.Argv[5:] {
+		if payload, ok := w.receipts[digest]; ok {
+			writef(op.Stdout, "rexec-receipt %s %s\n", digest, payload)
+			continue
+		}
+		writef(op.Stdout, "rexec-absent %s\n", digest)
+	}
+	return 0, nil
+}
+
+// converge performs the cold handshake exactly as the production script does:
+// consume the generated configuration, report the install location, ask the
+// client to author a receipt, then publish whatever it returns.
+func (w *fakeWorker) converge(op worker.Op) (int, error) {
+	digest := op.Argv[9]
+	reader := newLineReader(op.Stdin)
+	if _, err := reader.line(); err != nil {
+		return 7, nil // statusProtocol
+	}
+	rel := base64.StdEncoding.EncodeToString([]byte("installs/tool/1.0"))
+	writef(op.Stdout, "rexec-install %s true\n", rel)
+	writef(op.Stdout, "rexec-ready %s\n", digest)
+
+	payload, err := reader.line()
+	if err != nil {
+		return 7, nil
+	}
+	if payload == "ABORT" {
+		return 8, nil // statusAborted
+	}
+	w.mu.Lock()
+	w.receipts[digest] = payload
+	w.installs++
+	w.mu.Unlock()
+	writef(op.Stdout, "rexec-status installed\n")
+	writef(op.Stdout, "rexec-receipt %s %s\n", digest, payload)
+	return 0, nil
+}
+
+func (w *fakeWorker) coldInstalls() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.installs
+}
+
+func (w *fakeWorker) sawOp(name string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Contains(w.ops, name)
+}
+
+// writef writes one protocol line. A failed write means the client already
+// abandoned the operation, which the exit status this fixture returns already
+// reports, so nothing here can act on the error.
+func writef(w io.Writer, format string, a ...any) {
+	_, _ = fmt.Fprintf(w, format, a...)
+}
+
+// lineReader reads the newline-delimited protocol requests one at a time.
+// bufio.Scanner cannot be used across the handshake because it reads ahead,
+// which would consume the receipt line before it was written.
+type lineReader struct{ r io.Reader }
+
+func newLineReader(r io.Reader) *lineReader { return &lineReader{r: r} }
+
+func (l *lineReader) line() (string, error) {
+	if l.r == nil {
+		return "", io.EOF
+	}
+	var b strings.Builder
+	buf := make([]byte, 1)
+	for {
+		n, err := l.r.Read(buf)
+		if n == 1 {
+			if buf[0] == '\n' {
+				return b.String(), nil
+			}
+			b.WriteByte(buf[0])
+			continue
+		}
+		if err != nil {
+			if b.Len() > 0 {
+				return b.String(), nil
+			}
+			return "", err
+		}
+	}
+}
+
+// canary installs a sentinel executable that appends to a marker file whenever
+// it is executed, and returns a function reporting whether it ever ran.
+//
+// It is the local-start negative control: FR-006 makes "zero local starts"
+// observable, and the only way to observe it is to make an execution leave
+// evidence behind. The sentinel is reachable on PATH, so any code path that
+// decided to run the requested command locally would find it.
+func canary(t *testing.T, p *inproc) (name string, started func() bool) {
+	t.Helper()
+	marker := filepath.Join(t.TempDir(), "canary-started")
+	p.script(t, "rexec-local-canary", "#!/bin/sh\nprintf 'started\\n' >> "+marker+"\n")
+	return "rexec-local-canary", func() bool {
+		_, err := os.Stat(marker)
+		return err == nil
+	}
+}
+
+// ---- lifecycle: success path ----
+
+func TestRemoteRunCompletesTheLifecycle(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "\n[tools]\ngo = \"1.26.5\"\n")
+	w := installFakeWorker(t)
+
+	if code := run([]string{"--", "sh", "-c", "echo streamed; exit 7"}); code != 7 {
+		t.Fatalf("exit status = %d, want the command's 7", code)
 	}
 	stdout, _ := p.output()
-	if !strings.Contains(stdout, "local") {
-		t.Errorf("stdout = %q, want the command's output", stdout)
+	if !strings.Contains(stdout, "streamed") {
+		t.Errorf("stdout = %q, want the command's streamed output", stdout)
 	}
-	if got := p.sshCommands(t); got != "" {
-		t.Errorf("--local used the transport: %q", got)
+	for _, op := range []string{"compatibility", "warm", "converge"} {
+		if !w.sawOp(op) {
+			t.Errorf("protocol op %q never ran; ops = %v", op, w.ops)
+		}
 	}
-	if got := p.rsyncCommands(t); got != "" {
-		t.Errorf("--local synchronized: %q", got)
+	if !strings.Contains(p.rsyncCommands(t), "--delete") {
+		t.Errorf("the workspace was not synchronized: %q", p.rsyncCommands(t))
+	}
+	if !strings.Contains(p.sshCommands(t), "exit 7") {
+		t.Errorf("the command never reached the transport: %q", p.sshCommands(t))
+	}
+
+	rec := onlyRecord(t, p)
+	if rec.Outcome != string(reasonCommandExit) || rec.ExitCode != 7 {
+		t.Errorf("record = %+v, want a command_exit outcome with status 7", rec)
+	}
+	if rec.RemoteExecution != "started" || rec.CommandExitCode == nil || *rec.CommandExitCode != 7 {
+		t.Errorf("record = %+v, want an observed remote completion", rec)
 	}
 }
 
-// A local command that does not exist exits 127, exactly as a shell reports a
-// missing program (spec §11.7.1). Reporting rexec's own client-failure status
-// would make a typo indistinguishable from a broken rexec configuration.
-func TestLocalModeReportsUnstartableCommand(t *testing.T) {
+// The command runs under the converged tools' PATH, and the worker-reported
+// roots are what the [env] placeholders expand to.
+func TestRemoteRunActivatesTheConvergedEnvironment(t *testing.T) {
 	p := newInproc(t)
+	p.rootConfig(t, "\n[tools]\ngo = \"1.26.5\"\n\n[env]\nCACHE = \"{remote_cache}/uv\"\nSTATE = \"{remote_state}\"\n")
+	w := installFakeWorker(t)
 
-	if code := run([]string{"--local", "--", "rexec-no-such-command"}); code != exitCommandNotFound {
-		t.Errorf("exit status = %d, want %d", code, exitCommandNotFound)
+	code := run([]string{"--jobs", "3", "--env", "FORWARDED=yes", "--",
+		"sh", "-c", `printf '%s|%s|%s|%s\n' "$REXEC_JOBS" "$FORWARDED" "$CACHE" "$PATH"`})
+	if code != 0 {
+		t.Fatalf("exit status = %d, want 0", code)
 	}
-	_, stderr := p.output()
-	if !strings.Contains(stderr, "rexec-no-such-command") {
-		t.Errorf("stderr = %q, want a diagnostic naming the missing command", stderr)
+	stdout, _ := p.output()
+	if !strings.Contains(stdout, "3|yes|") {
+		t.Errorf("stdout = %q, want the job count and forwarded value", stdout)
+	}
+	if !strings.Contains(stdout, w.layout.Cache+"/uv") {
+		t.Errorf("stdout = %q, want the worker-reported cache root expanded", stdout)
+	}
+	if !strings.Contains(stdout, filepath.Join(w.layout.Tools)) {
+		t.Errorf("stdout = %q, want the converged tool bin directory on PATH", stdout)
 	}
 }
 
-// The guarded fallback of spec §18.1: the same unavailable host either runs the
-// command locally or refuses, depending on the invocation and configuration.
-func TestUnavailableHostFallbackPolicy(t *testing.T) {
+// NFR-006: a repeated unchanged invocation reuses published receipts and
+// installs nothing.
+func TestWarmInvocationReinstallsNothing(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "\n[tools]\ngo = \"1.26.5\"\n")
+	w := installFakeWorker(t)
+
+	if code := run([]string{"--", "true"}); code != 0 {
+		t.Fatalf("cold run exit status = %d, want 0", code)
+	}
+	if got := w.coldInstalls(); got != 1 {
+		t.Fatalf("cold installs = %d, want 1", got)
+	}
+	if code := run([]string{"--", "true"}); code != 0 {
+		t.Fatalf("warm run exit status = %d, want 0", code)
+	}
+	if got := w.coldInstalls(); got != 1 {
+		t.Errorf("cold installs after the warm run = %d, want the receipt reused", got)
+	}
+
+	records := readHistory(t, p)
+	if len(records) != 2 {
+		t.Fatalf("history holds %d records, want 2", len(records))
+	}
+	if records[0].ToolsInstalled != 1 || records[0].ToolsWarm != 0 {
+		t.Errorf("cold record = %+v, want one installed tool", records[0])
+	}
+	if records[1].ToolsInstalled != 0 || records[1].ToolsWarm != 1 {
+		t.Errorf("warm record = %+v, want one reused tool and no install", records[1])
+	}
+}
+
+// ---- local-start canary across every fault class ----
+
+func TestNoFaultEverStartsTheCommandLocally(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
-		extraTOML  string
 		args       []string
-		wantCode   int
-		wantStderr string
-		wantRanLo  bool
+		wantStatus int
+		wantReason outcomeReason
+		arrange    func(t *testing.T, p *inproc, w *fakeWorker)
 	}{
 		{
-			name:       "fallback runs the command locally",
-			args:       []string{"--", "sh", "-c", "exit 9"},
-			wantCode:   9,
-			wantStderr: "unavailable; running locally",
-			wantRanLo:  true,
+			name:       "removed local flag",
+			args:       []string{"--local"},
+			wantStatus: statusUsage,
 		},
 		{
-			name:       "remote-only refuses",
-			args:       []string{"--remote-only", "--", "sh", "-c", "exit 9"},
-			wantCode:   remote.ExitRemoteUnavailable,
-			wantStderr: "--remote-only was requested",
+			name:       "removed remote-only flag",
+			args:       []string{"--remote-only"},
+			wantStatus: statusUsage,
 		},
 		{
-			name:       "disabled fallback refuses",
-			extraTOML:  "fallback_to_local = false\n",
-			args:       []string{"--", "sh", "-c", "exit 9"},
-			wantCode:   remote.ExitRemoteUnavailable,
-			wantStderr: "fallback_to_local = false",
+			name:       "missing root configuration",
+			wantStatus: statusClientOrCancelled,
+			wantReason: reasonClientConfig,
+			arrange: func(t *testing.T, p *inproc, _ *fakeWorker) {
+				if err := os.Remove(filepath.Join(p.repo, config.RootFileName)); err != nil {
+					t.Fatalf("remove root config: %v", err)
+				}
+			},
+		},
+		{
+			name:       "unmigrated .rexecignore",
+			wantStatus: statusClientOrCancelled,
+			wantReason: reasonClientConfig,
+			arrange: func(t *testing.T, p *inproc, _ *fakeWorker) {
+				if err := os.WriteFile(filepath.Join(p.repo, config.IgnoreFileName), []byte("secrets/\n"), 0o600); err != nil {
+					t.Fatalf("write .rexecignore: %v", err)
+				}
+			},
+		},
+		{
+			name:       "incompatible worker baseline",
+			wantStatus: statusWorkerUnavailable,
+			wantReason: reasonWorkerUnavailable,
+			arrange: func(_ *testing.T, _ *inproc, w *fakeWorker) {
+				w.compatOverrides = map[string]string{"store_schema": "store-v0"}
+			},
+		},
+		{
+			name:       "worker channel lost during compatibility",
+			wantStatus: statusWorkerUnavailable,
+			wantReason: reasonWorkerUnavailable,
+			arrange:    func(_ *testing.T, _ *inproc, w *fakeWorker) { w.failOp = "compatibility" },
+		},
+		{
+			name:       "convergence cannot satisfy the declared environment",
+			wantStatus: statusSetupUnsatisfied,
+			wantReason: reasonSetupUnsatisfied,
+			arrange:    func(_ *testing.T, _ *inproc, w *fakeWorker) { w.abortConverge = true },
+		},
+		{
+			name:       "synchronization fails",
+			wantStatus: statusSyncFailure,
+			wantReason: reasonSyncFailure,
+			arrange:    func(t *testing.T, _ *inproc, _ *fakeWorker) { t.Setenv("REXEC_TEST_RSYNC_EXIT", "12") },
+		},
+		{
+			name:       "source tree never quiesces",
+			wantStatus: statusSyncFailure,
+			wantReason: reasonSyncFailure,
+			arrange:    func(t *testing.T, _ *inproc, _ *fakeWorker) { t.Setenv("REXEC_TEST_RSYNC_CHURN", "1") },
+		},
+		{
+			name:       "synchronization killed mid-flight",
+			wantStatus: statusSyncFailure,
+			wantReason: reasonSyncFailure,
+			arrange:    func(t *testing.T, _ *inproc, _ *fakeWorker) { t.Setenv("REXEC_TEST_RSYNC_KILL", "1") },
+		},
+		{
+			name:       "transport dies once the command may have started",
+			wantStatus: statusCompletionUnknown,
+			wantReason: reasonCompletionUnknown,
+			arrange:    func(t *testing.T, _ *inproc, _ *fakeWorker) { t.Setenv("REXEC_TEST_SSH_KILL_MATCH", "cd *") },
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newInproc(t)
-			if tc.extraTOML != "" {
-				p.writeConfig(t, "[default]\nhost = \""+fakeHost+"\"\n"+tc.extraTOML)
+			p.rootConfig(t, "\n[tools]\ngo = \"1.26.5\"\n")
+			w := installFakeWorker(t)
+			name, started := canary(t, p)
+			if tc.arrange != nil {
+				tc.arrange(t, p, w)
 			}
-			t.Setenv("REXEC_TEST_SSH_FAIL", "1")
 
-			code := run(tc.args)
-			if code != tc.wantCode {
-				t.Errorf("exit status = %d, want %d", code, tc.wantCode)
+			args := append(append([]string{}, tc.args...), "--", name)
+			if code := run(args); code != tc.wantStatus {
+				t.Errorf("exit status = %d, want %d", code, tc.wantStatus)
 			}
-			_, stderr := p.output()
-			if !strings.Contains(stderr, tc.wantStderr) {
-				t.Errorf("stderr = %q, want it to contain %q", stderr, tc.wantStderr)
+			if started() {
+				t.Fatal("the requested command was started despite a pre-command or transport fault")
 			}
-			if !tc.wantRanLo && strings.Contains(stderr, "running locally") {
-				t.Errorf("stderr = %q, want no fallback diagnostic", stderr)
+			if tc.wantReason == "" {
+				return
+			}
+			rec := onlyRecord(t, p)
+			if rec.Outcome != string(tc.wantReason) {
+				t.Errorf("outcome = %q, want %q (record %+v)", rec.Outcome, tc.wantReason, rec)
 			}
 		})
 	}
 }
 
-// An interrupt during the preflight probe must be reported as an interruption,
-// not as an offline host, since announcing a fallback and then starting a
-// command on the same dead context would produce a misleading diagnostic.
-func TestPreflightCancellationIsNotFallback(t *testing.T) {
+// A rejected command line must not reach the transport at all, which is the
+// pre-transport half of FR-003.
+func TestRemovedFlagsNeverReachTheWorker(t *testing.T) {
 	p := newInproc(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	p.rootConfig(t, "")
+	installFakeWorker(t)
 
-	code, err := cmdRun(ctx, invocation{argv: []string{"true"}})
-	if code != remote.ExitClientFailure {
-		t.Errorf("exit status = %d, want %d (ExitClientFailure)", code, remote.ExitClientFailure)
-	}
-	if err == nil || !strings.Contains(err.Error(), "interrupted during preflight") {
-		t.Errorf("err = %v, want an interruption diagnostic", err)
+	if code := run([]string{"--local", "--", "true"}); code != statusUsage {
+		t.Errorf("exit status = %d, want %d", code, statusUsage)
 	}
 	_, stderr := p.output()
-	if strings.Contains(stderr, "running locally") {
-		t.Errorf("stderr = %q, want no fallback diagnostic", stderr)
+	if !strings.Contains(stderr, "removed in rexec v0.2") {
+		t.Errorf("stderr = %q, want the removal guidance", stderr)
+	}
+	if got := p.sshCommands(t); got != "" {
+		t.Errorf("a removed flag reached the transport: %q", got)
 	}
 }
 
-func TestRemoteRunPropagatesExitStatus(t *testing.T) {
-	p := newInproc(t)
+// ---- stdin, streams and status ----
 
-	if code := run([]string{"--", "sh", "-c", "echo remote; exit 7"}); code != 7 {
-		t.Errorf("exit status = %d, want the remote command's 7", code)
+func TestStdinReachesTheCommandUnchanged(t *testing.T) {
+	binary := make([]byte, 0, 70000)
+	for i := range 70000 {
+		binary = append(binary, byte(i%251))
 	}
-	stdout, _ := p.output()
-	if !strings.Contains(stdout, "remote") {
-		t.Errorf("stdout = %q, want the command's streamed output", stdout)
-	}
-	if !strings.Contains(p.sshCommands(t), "exit 7") {
-		t.Errorf("the command never reached the transport: %q", p.sshCommands(t))
-	}
-	if !strings.Contains(p.rsyncCommands(t), "--delete") {
-		t.Errorf("the workspace was not synchronized: %q", p.rsyncCommands(t))
+	for _, tc := range []struct {
+		name  string
+		args  []string
+		input []byte
+	}{
+		{name: "small argv", args: []string{"--", "sh", "-c", "cat > stdin.out"}, input: []byte("hello\n")},
+		{name: "small shell", args: []string{"--shell", "cat > stdin.out"}, input: []byte("hello\n")},
+		{name: "large argv", args: []string{"--", "sh", "-c", "cat > stdin.out"}, input: []byte(strings.Repeat("payload-", 40000))},
+		{name: "binary shell", args: []string{"--shell", "cat > stdin.out"}, input: binary},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newInproc(t)
+			p.rootConfig(t, "")
+			w := installFakeWorker(t)
+			feedStdin(t, tc.input)
+
+			if code := run(tc.args); code != 0 {
+				t.Fatalf("exit status = %d, want 0", code)
+			}
+			// The fake transport executes the remote command in the worker
+			// worktree, so the bytes land there.
+			got, err := os.ReadFile(filepath.Join(worktreeFor(w, t), "stdin.out")) // #nosec G304 -- test sandbox path.
+			if err != nil {
+				t.Fatalf("read forwarded stdin: %v", err)
+			}
+			if len(got) != len(tc.input) {
+				t.Fatalf("forwarded %d bytes, want %d (truncation)", len(got), len(tc.input))
+			}
+			if string(got) != string(tc.input) {
+				t.Error("forwarded stdin bytes differ from the input")
+			}
+		})
 	}
 }
 
-func TestRemoteRunShellExpression(t *testing.T) {
-	p := newInproc(t)
+// The requested command's status is returned unchanged even when it collides
+// with a rexec failure status; the correlated reason is the discriminator
+// (IR-005, EC-003).
+func TestCollidingCommandStatusesPassThrough(t *testing.T) {
+	for _, status := range []int{2, 3, 20, 21, 22, 23, 24, 25, 127} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			p := newInproc(t)
+			p.rootConfig(t, "")
+			installFakeWorker(t)
 
-	if code := run([]string{"--shell", "echo one && exit 5"}); code != 5 {
-		t.Errorf("exit status = %d, want 5", code)
-	}
-	stdout, _ := p.output()
-	if !strings.Contains(stdout, "one") {
-		t.Errorf("stdout = %q, want the expression's output", stdout)
+			if code := run([]string{"--", "sh", "-c", "exit " + strconv.Itoa(status)}); code != status {
+				t.Errorf("exit status = %d, want the command's %d", code, status)
+			}
+			rec := onlyRecord(t, p)
+			if rec.Outcome != string(reasonCommandExit) {
+				t.Errorf("outcome = %q, want %q", rec.Outcome, reasonCommandExit)
+			}
+			if rec.FailureKind != "" {
+				t.Errorf("failure_kind = %q, want it empty for a completed command", rec.FailureKind)
+			}
+		})
 	}
 }
 
-// The remote environment is assembled by rexec alone: the configured [env]
-// entries with their placeholders expanded, --env forwarding on top, and
-// REXEC_JOBS from the effective job count.
-func TestRemoteRunBuildsTheEnvironment(t *testing.T) {
-	p := newInproc(t)
-	p.hostConfig(t, "\n[env]\nCACHE = \"{remote_cache}/uv\"\n")
+// ---- cancellation ----
 
-	code := run([]string{"--jobs", "3", "--env", "FORWARDED=yes", "--",
-		"sh", "-c", `printf '%s %s %s\n' "$REXEC_JOBS" "$FORWARDED" "$CACHE"`})
-	if code != 0 {
+func TestPreCommandCancellationNeverStartsTheCommand(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "\n[tools]\ngo = \"1.26.5\"\n")
+	w := installFakeWorker(t)
+	name, started := canary(t, p)
+
+	// The transaction stalls until the context is cancelled, which is the
+	// cold-install wait ERR-008 requires to remain interruptible.
+	w.blockConverge = make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+
+	code, err := cmdRunTarget(ctx, targetInvocation{argv: []string{name}})
+	if code != statusClientOrCancelled {
+		t.Errorf("exit status = %d, want %d", code, statusClientOrCancelled)
+	}
+	if err == nil {
+		t.Fatal("a cancelled convergence reported no diagnostic")
+	}
+	if started() {
+		t.Error("a cancelled pre-command phase started the requested command")
+	}
+	rec := onlyRecord(t, p)
+	if rec.Outcome != string(reasonPreCommandCancelled) {
+		t.Errorf("outcome = %q, want %q (record %+v)", rec.Outcome, reasonPreCommandCancelled, rec)
+	}
+}
+
+// Once the command may have started, cancellation is completion-unknown: no
+// pull, no retry, and the remote process group is terminated (ERR-009).
+func TestCancellationAfterPossibleStartTerminatesTheProcessGroup(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	installFakeWorker(t)
+
+	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		waitForFile(pidFile)
+		cancel()
+	}()
+
+	// The remote command forks a grandchild and waits: only a signal delivered
+	// to the whole process group reaches it.
+	expr := "sh -c 'sleep 30 & printf %s $! > " + pidFile + "; wait' "
+	code, err := cmdRunTarget(ctx, targetInvocation{
+		opts: targetOptions{shell: expr, shellSet: true, pull: []string{"dist"}},
+	})
+	if code != statusCompletionUnknown {
+		t.Errorf("exit status = %d, want %d", code, statusCompletionUnknown)
+	}
+	if err == nil {
+		t.Fatal("a cancelled command reported no diagnostic")
+	}
+	if strings.Contains(p.rsyncCommands(t), "dist") {
+		t.Error("artifacts were pulled after an unknown completion")
+	}
+	if pid := readPID(t, pidFile); pid > 0 && processAlive(pid) {
+		t.Errorf("remote process %d survived cancellation; the process group was not terminated", pid)
+	}
+	rec := onlyRecord(t, p)
+	if rec.Outcome != string(reasonCompletionUnknownCancelled) || rec.RemoteExecution != "possibly-started" {
+		t.Errorf("record = %+v, want a completion-unknown cancellation", rec)
+	}
+}
+
+// ---- transport, SSH options and synchronization ----
+
+// IR-004: the effective schema-1 SSH options reach direct SSH and both rsync
+// directions. Their absence on any one of the three is the negative control.
+func TestEffectiveSSHOptionsReachEveryTransport(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "\n[sync]\nexclude = [\"custom/\"]\n")
+	installFakeWorker(t)
+
+	if code := run([]string{"--pull", "reports/cov.xml", "--", "sh", "-c", "mkdir -p reports; : > reports/cov.xml"}); code != 0 {
+		t.Fatalf("exit status = %d, want 0", code)
+	}
+
+	sshArgv := p.sshArgvs(t)
+	for _, want := range []string{"BatchMode=yes", "ConnectTimeout=1", "ServerAliveInterval=15", "ServerAliveCountMax=3"} {
+		if !strings.Contains(sshArgv, want) {
+			t.Errorf("ssh argv = %q, want %q", sshArgv, want)
+		}
+	}
+
+	var pushes, pulls int
+	for line := range strings.SplitSeq(strings.TrimSpace(p.rsyncCommands(t)), "\n") {
+		if line == "" {
+			continue
+		}
+		if !strings.Contains(line, "--rsh=ssh ") {
+			t.Errorf("rsync argv %q carries no remote shell", line)
+			continue
+		}
+		for _, want := range []string{"BatchMode=yes", "ConnectTimeout=1", "ServerAliveInterval=15", "ServerAliveCountMax=3"} {
+			if !strings.Contains(line, want) {
+				t.Errorf("rsync argv %q is missing SSH option %q", line, want)
+			}
+		}
+		if strings.Contains(line, "--delete") {
+			pushes++
+		} else {
+			pulls++
+		}
+	}
+	if pushes == 0 || pulls == 0 {
+		t.Errorf("rsync log covered %d push(es) and %d pull(s); want both directions", pushes, pulls)
+	}
+}
+
+// FR-008: the mandatory exclusions can never be dropped, both record files stay
+// out of the mirror, and `[sync].exclude` is the only configured authority.
+func TestSynchronizationExclusionsAreMandatoryAndOrdered(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "\n[sync]\nexclude = [\"custom/\"]\n")
+	installFakeWorker(t)
+
+	if code := run([]string{"--", "true"}); code != 0 {
+		t.Fatalf("exit status = %d, want 0", code)
+	}
+	push := ""
+	for line := range strings.SplitSeq(strings.TrimSpace(p.rsyncCommands(t)), "\n") {
+		if strings.Contains(line, "--delete") {
+			push = line
+			break
+		}
+	}
+	if push == "" {
+		t.Fatal("no rsync push was recorded")
+	}
+	gitAt := strings.Index(push, "--exclude=.git/")
+	recAt := strings.Index(push, "--exclude=.rexec/")
+	customAt := strings.Index(push, "--exclude=custom/")
+	if gitAt < 0 || recAt < 0 || customAt < 0 {
+		t.Fatalf("push argv %q is missing a required exclusion", push)
+	}
+	if gitAt >= recAt || recAt >= customAt {
+		t.Errorf("push argv %q does not apply mandatory rules before configured ones", push)
+	}
+	if !strings.Contains(push, "--delete-delay") {
+		t.Errorf("push argv %q does not propagate local deletions", push)
+	}
+}
+
+// FR-009: a nested invocation runs in the worker directory matching the
+// caller's own position under the repository root.
+func TestNestedWorkingDirectoryIsPreserved(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	nested := filepath.Join(p.repo, "packages", "api")
+	if err := os.MkdirAll(nested, 0o750); err != nil {
+		t.Fatalf("create nested directory: %v", err)
+	}
+	t.Chdir(nested)
+	// The fake rsync transfers nothing, so the mirror subdirectory a real
+	// transfer would have created is seeded here; the assertion is about which
+	// remote directory the command runs in, not about rsync.
+	remoteNested := filepath.Join(worktreeFor(w, t), "packages", "api")
+	if err := os.MkdirAll(remoteNested, 0o750); err != nil {
+		t.Fatalf("seed remote nested directory: %v", err)
+	}
+
+	if code := run([]string{"--", "true"}); code != 0 {
+		_, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0 (stderr: %s)", code, stderr)
+	}
+	want := "cd " + remoteNested
+	if !strings.Contains(p.sshCommands(t), want) {
+		t.Errorf("remote commands = %q, want %q", p.sshCommands(t), want)
+	}
+}
+
+// ---- artifact pull ----
+
+func TestArtifactRetrieval(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		pullExit    string
+		command     string
+		wantCode    int
+		wantOutcome outcomeReason
+		wantPull    outcomeReason
+	}{
+		{
+			name:        "successful pull keeps the command status",
+			pullExit:    "0",
+			command:     "mkdir -p reports; : > reports/cov.xml",
+			wantCode:    0,
+			wantOutcome: reasonCommandExit,
+		},
+		{
+			name:        "failed pull after a successful command",
+			pullExit:    "5",
+			command:     "mkdir -p reports; : > reports/cov.xml",
+			wantCode:    statusPullOnly,
+			wantOutcome: reasonPullFailure,
+			wantPull:    reasonPullFailure,
+		},
+		{
+			name:        "failed pull after a failed command keeps the command status",
+			pullExit:    "5",
+			command:     "mkdir -p reports; : > reports/cov.xml; exit 4",
+			wantCode:    4,
+			wantOutcome: reasonCommandExit,
+			wantPull:    reasonPullFailure,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newInproc(t)
+			p.rootConfig(t, "")
+			installFakeWorker(t)
+			t.Setenv("REXEC_TEST_RSYNC_PULL_EXIT", tc.pullExit)
+
+			// A partial artifact written before the failure must survive: FR-013
+			// forbids rexec from deleting bytes it already placed locally.
+			partial := filepath.Join(p.repo, "reports", "cov.xml")
+			if err := os.MkdirAll(filepath.Dir(partial), 0o750); err != nil {
+				t.Fatalf("seed partial artifact: %v", err)
+			}
+			if err := os.WriteFile(partial, []byte("partial"), 0o600); err != nil {
+				t.Fatalf("seed partial artifact: %v", err)
+			}
+
+			code := run([]string{"--pull", "reports/cov.xml", "--", "sh", "-c", tc.command})
+			if code != tc.wantCode {
+				t.Errorf("exit status = %d, want %d", code, tc.wantCode)
+			}
+			if _, err := os.Stat(partial); err != nil {
+				t.Errorf("a partially retrieved artifact was removed: %v", err)
+			}
+			rec := onlyRecord(t, p)
+			if rec.Outcome != string(tc.wantOutcome) {
+				t.Errorf("outcome = %q, want %q", rec.Outcome, tc.wantOutcome)
+			}
+			if rec.PullOutcome != string(tc.wantPull) {
+				t.Errorf("pull_outcome = %q, want %q", rec.PullOutcome, tc.wantPull)
+			}
+		})
+	}
+}
+
+// A traversing artifact is rejected before it can reach rsync (FR-012).
+func TestPullEscapeIsRejectedBeforeTransfer(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	installFakeWorker(t)
+
+	if code := run([]string{"--pull", "../escape", "--", "true"}); code != exitUsage {
+		t.Errorf("exit status = %d, want %d", code, exitUsage)
+	}
+	if got := p.rsyncCommands(t); got != "" {
+		t.Errorf("a traversing --pull reached rsync: %q", got)
+	}
+}
+
+// ---- concurrency and jobs ----
+
+func TestBusyWorkspaceFailsFastWithNoWait(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	installFakeWorker(t)
+	holdTargetWorkspaceLock(t)
+
+	if code := run([]string{"--no-wait", "--", "true"}); code != statusClientOrCancelled {
+		t.Errorf("exit status = %d, want %d", code, statusClientOrCancelled)
+	}
+	_, stderr := p.output()
+	if !strings.Contains(stderr, "is busy") {
+		t.Errorf("stderr = %q, want the busy-workspace diagnostic", stderr)
+	}
+	rec := onlyRecord(t, p)
+	if rec.Phase != phaseLock || rec.Outcome != string(reasonClientConfig) || rec.LockWaitMS < 0 {
+		t.Errorf("lock failure record = %+v, want actionable exit-21 evidence", rec)
+	}
+}
+
+// holdTargetWorkspaceLock takes the run lifecycle's workspace lock for the rest
+// of the test, so the invocation under test observes a busy workspace. flock is
+// held per open file description, so a second acquisition from this same
+// process is refused exactly as another process's would be.
+func holdTargetWorkspaceLock(t *testing.T) {
+	t.Helper()
+
+	rc, err := newRunContext()
+	if err != nil {
+		t.Fatalf("newRunContext: %v", err)
+	}
+	path, err := rc.lockPath()
+	if err != nil {
+		t.Fatalf("lockPath: %v", err)
+	}
+	held, err := lock.Acquire(context.Background(), path, false)
+	if err != nil {
+		t.Fatalf("acquire workspace lock: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := held.Release(); err != nil {
+			t.Errorf("release workspace lock: %v", err)
+		}
+	})
+}
+
+// FR-018: --jobs outranks [execution].jobs, which outranks the worker's
+// reported CPUs; a worker that reports none leaves REXEC_JOBS unset.
+func TestJobPrecedenceAndProbeDegradation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		extra    string
+		args     []string
+		noCPUs   bool
+		wantJobs string
+	}{
+		{name: "worker cpus", wantJobs: "8"},
+		{name: "configured count", extra: "\n[execution]\njobs = 5\n", wantJobs: "5"},
+		{name: "explicit flag wins", extra: "\n[execution]\njobs = 5\n", args: []string{"--jobs", "2"}, wantJobs: "2"},
+		{name: "no usable worker cpu count", noCPUs: true, wantJobs: ""},
+		{name: "explicit flag survives a degraded probe", noCPUs: true, args: []string{"--jobs", "4"}, wantJobs: "4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newInproc(t)
+			p.rootConfig(t, tc.extra)
+			w := installFakeWorker(t)
+			// The fake transport executes remote commands as local children, so
+			// they inherit this process's environment; clearing REXEC_JOBS keeps
+			// an outer rexec invocation from answering for the worker.
+			t.Setenv("REXEC_JOBS", "")
+			if tc.noCPUs {
+				w.compatOverrides = map[string]string{"cpu_online": "0", "cpu_affinity": "0", "cpu_quota": "0"}
+			}
+
+			args := append(append([]string{}, tc.args...), "--", "sh", "-c", `printf 'jobs=[%s]\n' "$REXEC_JOBS"`)
+			if code := run(args); code != 0 {
+				t.Fatalf("exit status = %d, want 0", code)
+			}
+			stdout, _ := p.output()
+			if want := "jobs=[" + tc.wantJobs + "]"; !strings.Contains(stdout, want) {
+				t.Errorf("stdout = %q, want %q", stdout, want)
+			}
+		})
+	}
+}
+
+// A cgroup quota narrower than the online count is a hard ceiling.
+func TestWorkerCPUCeilingIsTheNarrowestSource(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		given worker.Compatibility
+		want  int
+	}{
+		{name: "online only", given: worker.Compatibility{CPUOnline: 16}, want: 16},
+		{name: "affinity narrows", given: worker.Compatibility{CPUOnline: 16, CPUAffinity: 4}, want: 4},
+		{name: "quota narrows", given: worker.Compatibility{CPUOnline: 16, CPUAffinity: 16, CPUQuota: 2}, want: 2},
+		{name: "nothing positive", given: worker.Compatibility{}, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := effectiveWorkerCPUs(tc.given); got != tc.want {
+				t.Errorf("effectiveWorkerCPUs(%+v) = %d, want %d", tc.given, got, tc.want)
+			}
+		})
+	}
+}
+
+// A shell expression is never rewritten: rexec does not parse shell syntax, so
+// it cannot know which command the expression will run.
+func TestShellExpressionsAreNeverRewritten(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	installFakeWorker(t)
+	p.script(t, "pytest", "#!/bin/sh\nprintf 'pytest args: %s\\n' \"$*\"\n")
+
+	if code := run([]string{"--jobs", "4", "--shell", "pytest tests"}); code != 0 {
 		t.Fatalf("exit status = %d, want 0", code)
 	}
 	stdout, _ := p.output()
-	if !strings.Contains(stdout, "3 yes ") {
-		t.Errorf("stdout = %q, want the job count and forwarded value", stdout)
-	}
-	if !strings.Contains(stdout, "/uv") {
-		t.Errorf("stdout = %q, want the expanded {remote_cache} placeholder", stdout)
+	if strings.Contains(stdout, "-n") {
+		t.Errorf("stdout = %q, want the shell expression passed through unchanged", stdout)
 	}
 }
 
-// A failed CPU probe disables automatic parallelism instead of failing the run
-// (spec §11.9.1).
-func TestRemoteRunSurvivesCPUDetectionFailure(t *testing.T) {
-	p := newInproc(t)
-	t.Setenv("REXEC_JOBS", "")
-	t.Setenv("REXEC_TEST_NO_CPU", "1")
-
-	code := run([]string{"--", "sh", "-c", `printf 'jobs=[%s]\n' "$REXEC_JOBS"`})
-	if code != 0 {
-		t.Fatalf("exit status = %d, want 0", code)
-	}
-	stdout, _ := p.output()
-	if !strings.Contains(stdout, "jobs=[]") {
-		t.Errorf("stdout = %q, want no REXEC_JOBS when detection failed", stdout)
-	}
-}
-
-// Automatic parallelism for pytest depends on xdist actually being importable
-// in the environment the pytest command would use (spec §11.9.3).
+// Automatic parallelism for pytest depends on xdist being importable in the
+// environment the pytest command would use (FR-018).
 func TestPytestParallelismFollowsTheXdistProbe(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -200,54 +961,11 @@ func TestPytestParallelismFollowsTheXdistProbe(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newInproc(t)
-			// The probe asks the resolved pytest itself for its --help, so the
-			// stub answers it: an xdist-enabled pytest advertises
-			// --numprocesses there, and one without it does not.
+			p.rootConfig(t, "")
+			installFakeWorker(t)
 			p.script(t, "pytest", xdistStubPytest(tc.hasXdist))
 
 			if code := run([]string{"--jobs", "4", "--", "pytest", "tests"}); code != 0 {
-				t.Fatalf("exit status = %d, want 0", code)
-			}
-			stdout, _ := p.output()
-			injected := strings.Contains(stdout, "pytest args: -n")
-			if injected != tc.wantInject {
-				t.Errorf("pytest invocation %q: injected -n = %v, want %v", stdout, injected, tc.wantInject)
-			}
-		})
-	}
-}
-
-// The probe must run in the same environment the command will, --env forwarding
-// included: a forwarded variable can select the very interpreter that decides
-// whether xdist is there (spec §11.9.3, finding #6).
-func TestXdistProbeSeesForwardedEnvironment(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		args       []string
-		wantInject bool
-	}{
-		// The stub only advertises xdist when REXEC_TEST_XDIST_ENV reaches it,
-		// so injection happens if and only if --env was forwarded to the probe.
-		{name: "forwarded", args: []string{"--env", "REXEC_TEST_XDIST_ENV=yes"}, wantInject: true},
-		{name: "not forwarded", wantInject: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p := newInproc(t)
-			p.script(t, "pytest", `#!/bin/sh
-case "$1" in
--p)
-	if [ "${REXEC_TEST_XDIST_ENV:-}" = "yes" ]; then
-		printf -- '  -n numprocesses, --numprocesses=numprocesses\n'
-	fi
-	exit 0
-	;;
-esac
-printf 'pytest args: %s\n' "$*"
-`)
-
-			args := append([]string{"--jobs", "4"}, tc.args...)
-			args = append(args, "--", "pytest", "tests")
-			if code := run(args); code != 0 {
 				t.Fatalf("exit status = %d, want 0", code)
 			}
 			stdout, _ := p.output()
@@ -277,351 +995,221 @@ printf 'pytest args: %s\n' "$*"
 `
 }
 
-// A shell expression is never rewritten: rexec does not parse shell syntax, so
-// it cannot know which command the expression will run (spec §11.5).
-func TestShellExpressionsAreNeverRewritten(t *testing.T) {
-	p := newInproc(t)
-	p.script(t, "pytest", "#!/bin/sh\nprintf 'pytest args: %s\\n' \"$*\"\n")
+// ---- diagnostics ----
 
-	if code := run([]string{"--jobs", "4", "--shell", "pytest tests"}); code != 0 {
-		t.Fatalf("exit status = %d, want 0", code)
-	}
-	stdout, _ := p.output()
-	if strings.Contains(stdout, "-n") {
-		t.Errorf("stdout = %q, want the shell expression passed through unchanged", stdout)
-	}
-}
-
-// Exit 127 passes through unchanged, augmented with the diagnostic that names
-// `rexec setup` when the missing executable is a declared requirement.
+// Exit 127 passes through unchanged, augmented with a diagnostic that names the
+// declared tool when the missing executable is one.
 func TestMissingRemoteToolIsReported(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		extraTOML   string
-		wantAdvice  bool
-		commandName string
+		name       string
+		extra      string
+		command    string
+		wantAdvice bool
 	}{
-		{name: "undeclared tool", commandName: "rexec-absent-tool"},
-		{
-			name:        "declared provisioning requirement",
-			extraTOML:   "\n[provision.tools.rexec-absent-tool]\nprobe = \"command -v rexec-absent-tool\"\n",
-			wantAdvice:  true,
-			commandName: "rexec-absent-tool",
-		},
+		{name: "undeclared tool", command: "rexec-absent-tool"},
+		{name: "declared tool", extra: "\n[tools]\ngo = \"1.26.5\"\n", command: "go", wantAdvice: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newInproc(t)
-			p.hostConfig(t, tc.extraTOML)
+			p.rootConfig(t, tc.extra)
+			installFakeWorker(t)
+			restrictCommand(t, p, tc.command)
 
-			if code := run([]string{"--", tc.commandName}); code != exitCommandNotFound {
+			if code := run([]string{"--", tc.command}); code != exitCommandNotFound {
 				t.Errorf("exit status = %d, want %d", code, exitCommandNotFound)
 			}
 			_, stderr := p.output()
 			if !strings.Contains(stderr, "was not found on "+fakeHost) {
 				t.Errorf("stderr = %q, want the missing-tool diagnostic", stderr)
 			}
-			advised := strings.Contains(stderr, "run `rexec setup`")
-			if advised != tc.wantAdvice {
-				t.Errorf("stderr = %q: setup advice = %v, want %v", stderr, advised, tc.wantAdvice)
+			if advised := strings.Contains(stderr, "declared in [tools]"); advised != tc.wantAdvice {
+				t.Errorf("stderr = %q: declared-tool advice = %v, want %v", stderr, advised, tc.wantAdvice)
 			}
 		})
 	}
 }
 
-func TestArtifactRetrieval(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		pullExit  string
-		command   string
-		wantCode  int
-		wantError string
-	}{
-		{name: "successful pull keeps the command status", pullExit: "0", command: "mkdir -p reports; : > reports/cov.xml; exit 0"},
-		{
-			name:      "failed pull after a successful command",
-			pullExit:  "5",
-			command:   "mkdir -p reports; : > reports/cov.xml; exit 0",
-			wantCode:  remote.ExitArtifactFailure,
-			wantError: "artifact retrieval failed",
-		},
-		{
-			name:      "failed pull after a failed command keeps the command status",
-			pullExit:  "5",
-			command:   "mkdir -p reports; : > reports/cov.xml; exit 4",
-			wantCode:  4,
-			wantError: "artifact retrieval also failed",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p := newInproc(t)
-			t.Setenv("REXEC_TEST_RSYNC_PULL_EXIT", tc.pullExit)
+// ---- helpers ----
 
-			code := run([]string{"--pull", "reports/cov.xml", "--", "sh", "-c", tc.command})
-			if code != tc.wantCode {
-				t.Errorf("exit status = %d, want %d", code, tc.wantCode)
-			}
-			_, stderr := p.output()
-			if tc.wantError != "" && !strings.Contains(stderr, tc.wantError) {
-				t.Errorf("stderr = %q, want it to contain %q", stderr, tc.wantError)
-			}
-			if !strings.Contains(p.rsyncCommands(t), "cov.xml") {
-				t.Errorf("rsync log = %q, want a pull for the requested artifact", p.rsyncCommands(t))
-			}
-		})
-	}
-}
-
-// Spec §18.2: only an availability failure with the command provably not
-// started may fall back locally; every other rsync failure must be reported.
-func TestSynchronizationFailurePolicy(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		rsyncExit    string
-		churn        bool
-		args         []string
-		wantCode     int
-		wantFallback bool
-	}{
-		{
-			name:         "host became unreachable mid-transfer",
-			rsyncExit:    "255",
-			args:         []string{"--", "sh", "-c", "exit 6"},
-			wantCode:     6,
-			wantFallback: true,
-		},
-		{
-			name:      "configuration or permission failure",
-			rsyncExit: "12",
-			args:      []string{"--", "sh", "-c", "exit 6"},
-			wantCode:  remote.ExitSyncFailure,
-		},
-		{
-			name:      "unavailability with remote-only",
-			rsyncExit: "255",
-			args:      []string{"--remote-only", "--", "sh", "-c", "exit 6"},
-			wantCode:  remote.ExitSyncFailure,
-		},
-		{
-			name:      "source tree never quiesces",
-			rsyncExit: "0",
-			churn:     true,
-			args:      []string{"--", "sh", "-c", "exit 6"},
-			wantCode:  remote.ExitSyncFailure,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p := newInproc(t)
-			t.Setenv("REXEC_TEST_RSYNC_EXIT", tc.rsyncExit)
-			if tc.churn {
-				t.Setenv("REXEC_TEST_RSYNC_CHURN", "1")
-			}
-
-			if code := run(tc.args); code != tc.wantCode {
-				t.Errorf("exit status = %d, want %d", code, tc.wantCode)
-			}
-			_, stderr := p.output()
-			fellBack := strings.Contains(stderr, "running locally")
-			if fellBack != tc.wantFallback {
-				t.Errorf("stderr = %q: fell back locally = %v, want %v", stderr, fellBack, tc.wantFallback)
-			}
-		})
-	}
-}
-
-func TestBusyWorkspaceFailsFastWithNoWait(t *testing.T) {
-	p := newInproc(t)
-	holdWorkspaceLock(t)
-
-	code := run([]string{"--no-wait", "--", "sh", "-c", "exit 0"})
-	if code != remote.ExitClientFailure {
-		t.Errorf("exit status = %d, want %d (ExitClientFailure)", code, remote.ExitClientFailure)
-	}
-	_, stderr := p.output()
-	if !strings.Contains(stderr, "is busy") {
-		t.Errorf("stderr = %q, want the busy-workspace diagnostic", stderr)
-	}
+// onlyRecord returns the single history record the invocation left behind.
+func onlyRecord(t *testing.T, p *inproc) runlog.Record {
+	t.Helper()
 	records := readHistory(t, p)
 	if len(records) != 1 {
-		t.Fatalf("history holds %d records, want the lock failure", len(records))
+		t.Fatalf("history holds %d records, want 1: %+v", len(records), records)
 	}
-	failed := records[0]
-	if failed.Phase != "lock" || failed.FailureKind != "client-failure" ||
-		!strings.Contains(failed.Reason, "is busy") || failed.LockWaitMS < 0 {
-		t.Errorf("lock failure record = %+v, want actionable exit-21 evidence", failed)
-	}
+	return records[0]
 }
 
-// holdWorkspaceLock takes the workspace lock for the rest of the test, so the
-// invocation under test observes a busy workspace. flock is held per open file
-// description, so a second acquisition from this same process is refused
-// exactly as another process's would be.
-func holdWorkspaceLock(t *testing.T) {
+// worktreeFor reports the worker mirror path this sandbox's workspace maps to.
+func worktreeFor(w *fakeWorker, t *testing.T) string {
 	t.Helper()
+	rc, err := newRunContext()
+	if err != nil {
+		t.Fatalf("newRunContext: %v", err)
+	}
+	return filepath.Join(w.layout.Workspaces, rc.workspaceID, worktreeDirName)
+}
 
-	a := newTestApp(t)
-	path, err := a.lockPath()
-	if err != nil {
-		t.Fatalf("lockPath: %v", err)
+// feedStdin points os.Stdin at a regular file holding data for the rest of the
+// test. A file rather than a pipe keeps a large payload from deadlocking the
+// test against its own writer.
+func feedStdin(t *testing.T, data []byte) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "stdin")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatalf("write stdin fixture: %v", err)
 	}
-	held, err := lock.Acquire(context.Background(), path, false)
+	f, err := os.Open(path) // #nosec G304 -- test sandbox path.
 	if err != nil {
-		t.Fatalf("acquire workspace lock: %v", err)
+		t.Fatalf("open stdin fixture: %v", err)
 	}
-	t.Cleanup(func() {
-		if err := held.Release(); err != nil {
-			t.Errorf("release workspace lock: %v", err)
+	t.Cleanup(func() { _ = f.Close() })
+	setStdin(t, f)
+}
+
+// restrictCommand shadows one command name with a script that reports the
+// shell's "command not found" status, so a tool present on the developer's
+// machine cannot make the test pass for the wrong reason.
+func restrictCommand(t *testing.T, p *inproc, name string) {
+	t.Helper()
+	p.script(t, name, "#!/bin/sh\nexit 127\n")
+}
+
+func waitForFile(path string) {
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if info, err := os.Stat(path); err == nil && info.Size() > 0 {
+			return
 		}
-	})
-}
-
-// A repository configuration that cannot produce a valid remote layout fails
-// before anything is transferred.
-func TestRemoteRunRejectsUnusableRemoteRoot(t *testing.T) {
-	p := newInproc(t)
-	if err := os.WriteFile(filepath.Join(p.repo, ".rexec.toml"),
-		[]byte("[remote]\nremote_state_root = \"~other/state\"\n"), 0o600); err != nil {
-		t.Fatalf("write repository config: %v", err)
-	}
-
-	if code := run([]string{"--", "true"}); code != remote.ExitClientFailure {
-		t.Errorf("exit status = %d, want %d (ExitClientFailure)", code, remote.ExitClientFailure)
-	}
-	if strings.Contains(p.rsyncCommands(t), "--delete") {
-		t.Errorf("synchronization started despite an unusable remote root: %q", p.rsyncCommands(t))
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
-// A transport failure while creating the remote layout stops the run before
-// anything is transferred.
-func TestRemoteRunReportsDirectoryCreationFailure(t *testing.T) {
-	p := newInproc(t)
-	t.Setenv("REXEC_TEST_SSH_FAIL_MATCH", "mkdir*")
-
-	// Creating the layout is a control operation that runs before the requested
-	// command exists, so its failure is a client failure rather than the
-	// "completion is unknown" status (finding #8).
-	if code := run([]string{"--", "true"}); code != remote.ExitClientFailure {
-		t.Errorf("exit status = %d, want %d (ExitClientFailure)", code, remote.ExitClientFailure)
+func readPID(t *testing.T, path string) int {
+	t.Helper()
+	data, err := os.ReadFile(path) // #nosec G304 -- test sandbox path.
+	if err != nil {
+		return 0
 	}
-	if strings.Contains(p.rsyncCommands(t), "--delete") {
-		t.Errorf("synchronization started after the layout failed: %q", p.rsyncCommands(t))
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		return 0
+	}
+	return pid
+}
+
+// processAlive reports whether pid still exists, retrying briefly because
+// termination is asynchronous.
+func processAlive(pid int) bool {
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); err != nil {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return true
+}
+
+// Production always drives convergence through internal/worker's SSH adapter;
+// the test seam must not be able to hide a second transport implementation.
+func TestProductionWorkerTransportIsTheSSHAdapter(t *testing.T) {
+	t.Parallel()
+
+	client := &remote.Client{Host: "worker"}
+	transport, ok := newWorkerTransport(client).(worker.SSHTransport)
+	if !ok {
+		t.Fatalf("newWorkerTransport returned %T, want worker.SSHTransport", newWorkerTransport(client))
+	}
+	if transport.Runner != worker.ProtocolRunner(client) {
+		t.Error("the SSH adapter does not carry the validated client")
 	}
 }
 
-// Once the command has started, completion is unknown: the status says so and
-// no artifacts are pulled, because a partially written output copied back would
-// look authoritative (spec §18.6).
-func TestTransportFailureDuringExecutionSkipsArtifacts(t *testing.T) {
+// The converged tools reach the command through a PATH prefix joined onto the
+// worker's own PATH; an entry that would split into two directories is refused
+// before command start rather than cleaned (NFR-001).
+func TestActivatedArgv(t *testing.T) {
+	t.Parallel()
+
+	if got, err := activatedArgv(nil, []string{"make", "-j4"}); err != nil || len(got) != 2 {
+		t.Errorf("activatedArgv(no tools) = (%q, %v), want the argv unchanged", got, err)
+	}
+
+	got, err := activatedArgv([]string{"/store/a/bin", "/store/b/bin"}, []string{"make", "-j4"})
+	if err != nil {
+		t.Fatalf("activatedArgv: %v", err)
+	}
+	want := []string{"sh", "-c", activationScript, "rexec-activate", "/store/a/bin:/store/b/bin", "make", "-j4"}
+	if !slices.Equal(got, want) {
+		t.Errorf("activatedArgv = %q, want %q", got, want)
+	}
+
+	for _, hostile := range []string{"/store/a:b/bin", "/store/a\nbin"} {
+		if _, err := activatedArgv([]string{hostile}, []string{"make"}); err == nil {
+			t.Errorf("activatedArgv accepted the unusable PATH entry %q", hostile)
+		}
+	}
+}
+
+// FR-007: the worker receives one contained path segment, and two repositories
+// that sanitize to the same name still map to different mirrors because the
+// identity hash survives.
+func TestWorkerWorkspaceID(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		given string
+		want  string
+	}{
+		{name: "already safe", given: "repo-0123456789ab", want: "repo-0123456789ab"},
+		{name: "hostile characters", given: "my repo/../x-0123456789ab", want: "my-repo-..-x-0123456789ab"},
+		{name: "leading punctuation", given: "..-abc", want: "abc"},
+		{name: "empty", given: "", want: "workspace"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := workerWorkspaceID(tc.given); got != tc.want {
+				t.Errorf("workerWorkspaceID(%q) = %q, want %q", tc.given, got, tc.want)
+			}
+		})
+	}
+
+	long := strings.Repeat("x", 200) + "-0123456789ab"
+	got := workerWorkspaceID(long)
+	if len(got) != maxWorkspaceSegment {
+		t.Errorf("workerWorkspaceID(long) length = %d, want %d", len(got), maxWorkspaceSegment)
+	}
+	if !strings.HasSuffix(got, "-0123456789ab") {
+		t.Errorf("workerWorkspaceID(long) = %q, want the collision-resistant suffix retained", got)
+	}
+}
+
+// NFR-002: a transport failure once the command may have started produces
+// exactly one execution attempt. A retry would risk duplicating side effects
+// the worker has already had.
+func TestTransportLossNeverRetriesTheCommand(t *testing.T) {
 	p := newInproc(t)
+	p.rootConfig(t, "")
+	installFakeWorker(t)
 	t.Setenv("REXEC_TEST_SSH_FAIL_MATCH", "cd *")
 
-	code := run([]string{"--pull", "reports/cov.xml", "--", "true"})
-	if code != remote.ExitTransportAfterStart {
-		t.Errorf("exit status = %d, want %d (ExitTransportAfterStart)", code, remote.ExitTransportAfterStart)
+	if code := run([]string{"--", "sh", "-c", "true"}); code != statusCompletionUnknown {
+		t.Fatalf("exit status = %d, want %d", code, statusCompletionUnknown)
 	}
-	if strings.Contains(p.rsyncCommands(t), "cov.xml") {
-		t.Errorf("artifacts were pulled after an unknown completion: %q", p.rsyncCommands(t))
+	attempts := 0
+	for line := range strings.SplitSeq(strings.TrimSpace(p.sshCommands(t)), "\n") {
+		if strings.HasPrefix(line, "cd ") {
+			attempts++
+		}
 	}
-	_, stderr := p.output()
-	if strings.Contains(stderr, "running locally") {
-		t.Errorf("stderr = %q, want no fallback once the command may have started", stderr)
+	if attempts != 1 {
+		t.Errorf("the command reached the transport %d times, want exactly 1", attempts)
 	}
-}
-
-// Killing the local ssh client while the command runs is a transport failure,
-// not a remote result. Reporting the shell's 128+N status would be
-// indistinguishable from the remote program itself dying of a signal, while the
-// remote process very likely keeps running (spec §18.6, §27.12, AC-13).
-func TestLocallyKilledSSHIsReportedAsTransportFailure(t *testing.T) {
-	p := newInproc(t)
-	t.Setenv("REXEC_TEST_SSH_KILL_MATCH", "cd *")
-
-	code := run([]string{"--pull", "reports/cov.xml", "--", "true"})
-	if code != remote.ExitTransportAfterStart {
-		t.Errorf("exit status = %d, want %d (ExitTransportAfterStart)", code, remote.ExitTransportAfterStart)
-	}
-	_, stderr := p.output()
-	if !strings.Contains(stderr, "completion is unknown") {
-		t.Errorf("stderr = %q, want a diagnostic stating that remote completion is unknown", stderr)
-	}
-	if strings.Contains(stderr, "running locally") {
-		t.Errorf("stderr = %q, want no local re-run once the command may have started", stderr)
-	}
-	if strings.Contains(p.rsyncCommands(t), "cov.xml") {
-		t.Errorf("artifacts were pulled after an unknown completion: %q", p.rsyncCommands(t))
-	}
-}
-
-// The reclassification is confined to the ssh child: a local command killed by
-// a signal reports the shell's own 128+N status, exactly as running it without
-// rexec would (spec §11.7).
-func TestLocalExecutionKilledBySignalKeepsItsStatus(t *testing.T) {
-	newInproc(t)
-
-	const wantSIGKILL = 128 + 9
-	if code := run([]string{"--local", "--", "sh", "-c", "kill -KILL $$"}); code != wantSIGKILL {
-		t.Errorf("exit status = %d, want %d (128+SIGKILL passthrough)", code, wantSIGKILL)
-	}
-}
-
-// A synchronization killed mid-flight is a synchronization failure, not an
-// unclassified client fault: nothing has started on the host, but the mirror is
-// in an unknown state, so the run stops rather than falling back (spec §18.2).
-func TestKilledSynchronizationReportsSyncFailure(t *testing.T) {
-	p := newInproc(t)
-	t.Setenv("REXEC_TEST_RSYNC_KILL", "1")
-
-	code := run([]string{"--", "true"})
-	if code != remote.ExitSyncFailure {
-		t.Errorf("exit status = %d, want %d (ExitSyncFailure)", code, remote.ExitSyncFailure)
-	}
-	_, stderr := p.output()
-	if strings.Contains(stderr, "running locally") {
-		t.Errorf("stderr = %q, want no local fallback for a killed transfer", stderr)
-	}
-}
-
-// Without a resolvable configuration directory there is no way to know which
-// configuration applies, so the invocation fails rather than guessing.
-func TestNewAppRequiresAResolvableConfigDirectory(t *testing.T) {
-	newInproc(t)
-	t.Setenv("HOME", "")
-	t.Setenv("XDG_CONFIG_HOME", "")
-
-	if _, err := newApp(); err == nil {
-		t.Fatal("newApp succeeded with no resolvable user configuration directory")
-	}
-}
-
-func TestLockPathRequiresAResolvableCacheDirectory(t *testing.T) {
-	newInproc(t)
-	a := newTestApp(t)
-	t.Setenv("HOME", "")
-	t.Setenv("XDG_CACHE_HOME", "")
-
-	if _, err := a.lockPath(); err == nil {
-		t.Fatal("lockPath succeeded with no resolvable user cache directory")
-	}
-}
-
-// A --local command that does not exist is the program's own 127, so the history
-// record classifies no rexec-level failure — exactly as a remote command-not-found
-// does (spec §18.5).
-func TestUnstartableLocalCommandIsRecordedAsAResult(t *testing.T) {
-	p := newInproc(t)
-
-	if code := run([]string{"--local", "--", "rexec-no-such-command"}); code != exitCommandNotFound {
-		t.Fatalf("exit status = %d, want %d", code, exitCommandNotFound)
-	}
-
-	records := readHistory(t, p)
-	if len(records) != 1 {
-		t.Fatalf("history holds %d records, want 1", len(records))
-	}
-	if got := records[0].FailureKind; got != "" {
-		t.Errorf("failure_kind = %q, want it empty for a missing program", got)
-	}
-	if records[0].ExitCode != exitCommandNotFound {
-		t.Errorf("exit_code = %d, want %d", records[0].ExitCode, exitCommandNotFound)
+	rec := onlyRecord(t, p)
+	if rec.Outcome != string(reasonCompletionUnknown) || rec.RemoteExecution != "possibly-started" {
+		t.Errorf("record = %+v, want a completion-unknown outcome", rec)
 	}
 }

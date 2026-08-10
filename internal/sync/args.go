@@ -1,5 +1,10 @@
 package sync
 
+import (
+	"strings"
+	"unicode"
+)
+
 // modeFlags recurses and preserves symlinks, permissions, times, and
 // device/special files. Deliberately not -a: -a additionally implies -og
 // (owner/group), which is meaningless across two accounts and only produces
@@ -31,6 +36,37 @@ var baseTransferFlags = []string{modeFlags, "--delete", "--delete-delay"}
 // involve a shell, so the flag is inert there.
 const secludedArgs = "-s"
 
+// remoteShellArg renders the remote-shell command rsync must use, or "" when
+// the transfer is local and needs none.
+//
+// SPEC-IUFN IR-004 requires the effective validated SSH options to reach the
+// rsync remote shell as well as direct SSH: without them an rsync transfer
+// would authenticate interactively, keep no keepalive, and hang indefinitely on
+// a wedged worker while the direct SSH path bounded itself correctly.
+//
+// rsync word-splits this value on whitespace, so a token containing a space
+// would silently become two arguments. Rather than invent a quoting convention
+// for a splitter we do not control, a token like that is dropped from the
+// rendered shell entirely — every token rexec generates comes from a fixed
+// option name plus a bounded integer, so the guard is a fail-closed assertion,
+// not a routine path.
+func remoteShellArg(remoteShell []string) string {
+	if len(remoteShell) == 0 {
+		return ""
+	}
+	safe := make([]string, 0, len(remoteShell))
+	for _, token := range remoteShell {
+		if token == "" || strings.ContainsFunc(token, unicode.IsSpace) {
+			continue
+		}
+		safe = append(safe, token)
+	}
+	if len(safe) == 0 {
+		return ""
+	}
+	return strings.Join(safe, " ")
+}
+
 // BuildArgs returns the complete argv for one push pass, from the executable
 // name through the source and destination operands.
 //
@@ -40,12 +76,18 @@ const secludedArgs = "-s"
 // verbose diagnostic instead of hidden in a temporary file whose lifetime would
 // have to be managed across the convergence loop.
 //
-// itemize adds --itemize-changes, whose report is the convergence signal.
-func BuildArgs(rsyncPath, source, dest string, excludes []string, itemize bool) []string {
-	argv := make([]string, 0, len(excludes)+len(baseTransferFlags)+6)
+// remoteShell carries the effective SSH options (see [remoteShellArg]); an
+// empty slice selects rsync's own default, which is what a local transfer
+// needs. itemize adds --itemize-changes, whose report is the convergence
+// signal.
+func BuildArgs(rsyncPath, source, dest string, remoteShell, excludes []string, itemize bool) []string {
+	argv := make([]string, 0, len(excludes)+len(baseTransferFlags)+7)
 	argv = append(argv, rsyncPath)
 	argv = append(argv, baseTransferFlags...)
 	argv = append(argv, secludedArgs)
+	if rsh := remoteShellArg(remoteShell); rsh != "" {
+		argv = append(argv, "--rsh="+rsh)
+	}
 	if itemize {
 		argv = append(argv, "--itemize-changes")
 	}
@@ -72,8 +114,11 @@ func BuildArgs(rsyncPath, source, dest string, excludes []string, itemize bool) 
 // `<root>/dist` on both the first and every later pull. Trailing-slashing the
 // source instead would be an error for a file, and omitting the trailing slash
 // on dest would nest `dist/dist` once `dist` exists.
-func BuildPullArgs(rsyncPath, source, dest string) []string {
+func BuildPullArgs(rsyncPath, source, dest string, remoteShell []string) []string {
 	// The mode flags carry over; --delete/--delete-delay are dropped.
-	argv := []string{rsyncPath, modeFlags, secludedArgs, "--", source, dest}
-	return argv
+	argv := []string{rsyncPath, modeFlags, secludedArgs}
+	if rsh := remoteShellArg(remoteShell); rsh != "" {
+		argv = append(argv, "--rsh="+rsh)
+	}
+	return append(argv, "--", source, dest)
 }

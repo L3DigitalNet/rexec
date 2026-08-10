@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path"
@@ -12,6 +13,7 @@ import (
 	"github.com/L3DigitalNet/remote-execution/internal/remote"
 	"github.com/L3DigitalNet/remote-execution/internal/shell"
 	"github.com/L3DigitalNet/remote-execution/internal/sync"
+	"github.com/L3DigitalNet/remote-execution/internal/worker"
 )
 
 // Client-side exit codes owned by cmd/rexec. They extend the reserved range
@@ -79,9 +81,12 @@ func classify(err error) int {
 // It exists because rsync killed by a signal reaches this package as a bare
 // *exec.SignalError rather than a *sync.RsyncError, and classify's fallback —
 // "unrecognized means client failure" — would then report a transfer that was
-// killed mid-flight as a configuration fault. Only the synchronization call
-// site may make this substitution: the same error from a local fallback command
-// is a legitimate 128+N result.
+// killed mid-flight as a configuration fault.
+//
+// The run lifecycle no longer calls it: every synchronization failure there is
+// classified by reason rather than by status. It is retained for the management
+// subcommands, which still classify by status and whose `sync` path has the
+// same signalled-rsync problem.
 func syncExitCode(err error) int {
 	if exec.IsSignaled(err) {
 		return remote.ExitSyncFailure
@@ -121,36 +126,79 @@ func failureKind(err error) string {
 	return remote.ClientFailure.String()
 }
 
-// rsync exit statuses that mean the remote end became unreachable rather than
-// that the transfer itself is misconfigured. Spec §18.2 permits local fallback
-// only for the availability cases, because every other failure (bad exclude,
-// local I/O error, remote permissions, full disk) is a defect that fallback
-// would hide.
+// cancellation reports the pre-command cancellation diagnostic when ctx is
+// done, or nil when it is still live.
 //
-// 255 is the ssh client's own status passed through by rsync; 10 is a socket
-// I/O error, which is how a connection dropped mid-transfer surfaces; 30 and 35
-// are the two I/O timeouts.
-//
-// 12 ("error in rsync protocol data stream") is deliberately absent even though
-// a dropped connection can produce it: it is also what rsync reports when the
-// remote rsync binary is missing or not on PATH. That is a remote configuration
-// defect, which spec §18.2 and §18.4 require to fail rather than be hidden by a
-// silent local run, and the two causes are indistinguishable from the exit
-// status alone. Ambiguity therefore resolves toward failing.
-var rsyncUnavailableExits = map[int]bool{10: true, 30: true, 35: true, 255: true}
-
-// syncFailureAllowsFallback reports whether a Converge error is an availability
-// failure with the remote command provably not started, which is the only class
-// spec §18.2 lets fall back locally.
-//
-// An unstable source tree (spec §18.3) and a failure to start rsync at all are
-// deliberately excluded: neither says anything about host availability.
-func syncFailureAllowsFallback(err error) bool {
-	if err == nil || errors.Is(err, sync.ErrUnstableTree) {
-		return false
+// It exists because the underlying packages cannot tell the two apart at the
+// points that matter: internal/remote reports every control failure the same
+// way whether the worker is offline or the caller pressed Ctrl-C mid-probe, and
+// ERR-008 requires a distinct reason and record for the second. The recorder is
+// stamped here so the phase the caller interrupted survives into the history
+// record.
+func (rc *runContext) cancellation(ctx context.Context, rec *runRecorder, phase string) error {
+	if ctx.Err() == nil {
+		return nil
 	}
-	code, ok := sync.ExitCode(err)
-	return ok && rsyncUnavailableExits[code]
+	rec.enterPhase(phase)
+	return fmt.Errorf("interrupted during %s: %w", phase, ctx.Err())
+}
+
+// fail records one classified rexec failure and returns the status it carries.
+//
+// Every non-command exit in the run lifecycle passes through here, so the
+// status and the correlated reason can never disagree: the status comes from
+// statusForReason, never from a literal at a call site (IR-005).
+func (rc *runContext) fail(rec *runRecorder, reason outcomeReason, err error) (int, error) {
+	rec.observeOutcome(reason)
+	status, ok := statusForReason(reason)
+	if !ok {
+		status = statusClientOrCancelled
+	}
+	return status, err
+}
+
+// failWorker classifies a worker-protocol failure raised before command start.
+//
+// Cancellation outranks the protocol reason: a caller who interrupted a cold
+// install needs to be told the command never started, not that the worker was
+// unavailable. Otherwise the split is between "this worker cannot serve this
+// client at all" — an availability failure the operator fixes — and "the
+// declared environment could not be satisfied", which is a configuration or
+// upstream problem the repository fixes (ERR-002, ERR-003).
+func (rc *runContext) failWorker(ctx context.Context, rec *runRecorder, phase string, err error) (int, error) {
+	if cancelled := rc.cancellation(ctx, rec, phase); cancelled != nil {
+		return rc.fail(rec, reasonPreCommandCancelled, cancelled)
+	}
+	return rc.fail(rec, workerFailureReason(err), err)
+}
+
+// workerFailureReason maps internal/worker's taxonomy onto the client outcome
+// taxonomy.
+func workerFailureReason(err error) outcomeReason {
+	switch worker.ReasonOf(err) {
+	case worker.ReasonCancelled:
+		return reasonPreCommandCancelled
+	case worker.ReasonCompatibilityMalformed,
+		worker.ReasonCompatibilityMismatch,
+		worker.ReasonLayoutInvalid,
+		worker.ReasonStoreSchemaMismatch,
+		worker.ReasonBackendUnsupported,
+		worker.ReasonTransportLost,
+		worker.ReasonProtocolMalformed:
+		return reasonWorkerUnavailable
+	case "":
+		// Not a worker error at all: a transport or client fault raised by
+		// internal/remote before the protocol could answer.
+		if remote.KindOf(err) == remote.ClientFailure {
+			return reasonClientConfig
+		}
+		return reasonWorkerUnavailable
+	default:
+		// Install, timeout, capacity, lock, verification and receipt failures
+		// all mean the same thing to the caller: the declared environment is not
+		// satisfied and the command was not started.
+		return reasonSetupUnsatisfied
+	}
 }
 
 // cancellationError converts a done context into the diagnostic rexec reports

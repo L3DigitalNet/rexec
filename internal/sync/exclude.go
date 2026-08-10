@@ -59,6 +59,33 @@ func DefaultExcludes() []string {
 	}
 }
 
+// BuildRootExcludes assembles the ordered schema-1 exclusion list.
+//
+// Order is the policy, because rsync applies the first matching rule: the
+// mandatory rules (`.git/`, `.rexec/`) come first and can never be overridden,
+// then the built-in defaults, then `[sync].exclude` — most general to most
+// project-specific. `.rexecignore` deliberately contributes nothing: schema 1
+// rejects the file outright during configuration loading, so a repository that
+// still carries one fails before this point rather than having its patterns
+// silently dropped here.
+//
+// The mandatory pair is what keeps `.rexec/history.jsonl` and
+// `.rexec/diagnostics.log` — the two correlated record files — out of every
+// transfer, so no configuration can push a repository-local record into the
+// worker mirror.
+func BuildRootExcludes(configured []string) []string {
+	defaults := DefaultExcludes()
+	excludes := make([]string, 0, len(defaults)+len(configured)+2)
+	excludes = append(excludes, MandatoryExcludes()...)
+	excludes = append(excludes, defaults...)
+	for _, pattern := range configured {
+		if trimmed := strings.TrimSpace(pattern); trimmed != "" {
+			excludes = append(excludes, trimmed)
+		}
+	}
+	return excludes
+}
+
 // BuildExcludes assembles the full ordered exclude list for a repository.
 //
 // Order is the policy, because rsync applies the first matching rule: the

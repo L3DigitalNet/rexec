@@ -101,13 +101,6 @@ func (s sandbox) writeConfig(t *testing.T, body string) {
 	}
 }
 
-// unreachableConfig points rexec at a host that cannot resolve, with the
-// shortest connection timeout the configuration allows.
-func (s sandbox) unreachableConfig(t *testing.T) {
-	t.Helper()
-	s.writeConfig(t, "[default]\nhost = \""+unreachableHost+"\"\n\n[ssh]\nconnect_timeout_seconds = 1\n")
-}
-
 type result struct {
 	stdout string
 	stderr string
@@ -139,36 +132,66 @@ func (s sandbox) run(t *testing.T, args ...string) result {
 	return result{stdout: stdout.String(), stderr: stderr.String(), code: cmd.ProcessState.ExitCode()}
 }
 
-func TestLocalExecutionPropagatesExitStatus(t *testing.T) {
-	s := newSandbox(t)
-
-	got := s.run(t, "--local", "--", "sh", "-c", "exit 37")
-	if got.code != 37 {
-		t.Errorf("exit status = %d, want 37 (stderr: %s)", got.code, got.stderr)
+// unreachableRootConfig writes a schema-1 root configuration pointing at a host
+// that cannot resolve, with the shortest connection timeout the schema allows.
+func (s sandbox) unreachableRootConfig(t *testing.T) {
+	t.Helper()
+	body := "schema = 1\n\n[remote]\nhost = \"" + unreachableHost + "\"\n\n[ssh]\nconnect_timeout_seconds = 1\n"
+	if err := os.WriteFile(filepath.Join(s.repo, ".rexec.toml"), []byte(body), 0o600); err != nil {
+		t.Fatalf("write root config: %v", err)
 	}
 }
 
-func TestLocalExecutionStreamsStdout(t *testing.T) {
-	s := newSandbox(t)
+// The released binary must have no local execution path at all. This is the
+// end-to-end form of the local-start canary: the requested command would create
+// ran.txt if anything ever executed it, and no fault class may.
+func TestBuiltBinaryNeverExecutesLocally(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		args       []string
+		configure  func(t *testing.T, s sandbox)
+		wantStatus int
+	}{
+		{
+			name:       "removed --local",
+			args:       []string{"--local", "--", "sh", "-c", "echo ran > ran.txt"},
+			configure:  func(t *testing.T, s sandbox) { s.unreachableRootConfig(t) },
+			wantStatus: exitUsage,
+		},
+		{
+			name:       "removed --remote-only",
+			args:       []string{"--remote-only", "--", "sh", "-c", "echo ran > ran.txt"},
+			configure:  func(t *testing.T, s sandbox) { s.unreachableRootConfig(t) },
+			wantStatus: exitUsage,
+		},
+		{
+			name:       "unreachable worker",
+			args:       []string{"--", "sh", "-c", "echo ran > ran.txt"},
+			configure:  func(t *testing.T, s sandbox) { s.unreachableRootConfig(t) },
+			wantStatus: statusWorkerUnavailable,
+		},
+		{
+			name:       "missing root configuration",
+			args:       []string{"--", "sh", "-c", "echo ran > ran.txt"},
+			configure:  func(*testing.T, sandbox) {},
+			wantStatus: statusClientOrCancelled,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSandbox(t)
+			tc.configure(t, s)
 
-	got := s.run(t, "--local", "--", "sh", "-c", "echo out")
-	if got.code != 0 {
-		t.Fatalf("exit status = %d, want 0 (stderr: %s)", got.code, got.stderr)
-	}
-	if !strings.Contains(got.stdout, "out") {
-		t.Errorf("stdout = %q, want it to contain %q", got.stdout, "out")
-	}
-}
-
-func TestLocalShellMode(t *testing.T) {
-	s := newSandbox(t)
-
-	got := s.run(t, "--local", "--shell", "echo one && exit 5")
-	if got.code != 5 {
-		t.Fatalf("exit status = %d, want 5 (stderr: %s)", got.code, got.stderr)
-	}
-	if !strings.Contains(got.stdout, "one") {
-		t.Errorf("stdout = %q, want it to contain %q", got.stdout, "one")
+			got := s.run(t, tc.args...)
+			if got.code != tc.wantStatus {
+				t.Errorf("exit status = %d, want %d (stderr: %s)", got.code, tc.wantStatus, got.stderr)
+			}
+			if _, err := os.Stat(filepath.Join(s.repo, "ran.txt")); !os.IsNotExist(err) {
+				t.Errorf("the requested command ran locally (stat error: %v)", err)
+			}
+			if strings.Contains(got.stderr, "running locally") {
+				t.Errorf("stderr = %q, want no fallback diagnostic", got.stderr)
+			}
+		})
 	}
 }
 
@@ -192,52 +215,6 @@ func TestPathPrintsWorkspacePath(t *testing.T) {
 	}
 	if !strings.HasSuffix(line, "/worktree") {
 		t.Errorf("path = %q, want it to end in /worktree", line)
-	}
-}
-
-func TestUnavailableHostFallsBackLocally(t *testing.T) {
-	s := newSandbox(t)
-	s.unreachableConfig(t)
-
-	got := s.run(t, "--", "sh", "-c", "echo ran > ran.txt; exit 7")
-
-	if want := "rexec: " + unreachableHost + " unavailable; running locally\n"; !strings.Contains(got.stderr, want) {
-		t.Errorf("stderr = %q, want it to contain %q", got.stderr, want)
-	}
-	if got.code != 7 {
-		t.Errorf("exit status = %d, want the local command's 7", got.code)
-	}
-	if _, err := os.Stat(filepath.Join(s.repo, "ran.txt")); err != nil {
-		t.Errorf("the command did not run locally: %v", err)
-	}
-}
-
-func TestRemoteOnlyDoesNotRunLocally(t *testing.T) {
-	s := newSandbox(t)
-	s.unreachableConfig(t)
-
-	got := s.run(t, "--remote-only", "--", "sh", "-c", "echo ran > ran.txt")
-
-	if got.code != 20 {
-		t.Errorf("exit status = %d, want 20 (ExitRemoteUnavailable); stderr: %s", got.code, got.stderr)
-	}
-	if _, err := os.Stat(filepath.Join(s.repo, "ran.txt")); !os.IsNotExist(err) {
-		t.Errorf("--remote-only executed the command locally (stat error: %v)", err)
-	}
-	if strings.Contains(got.stderr, "running locally") {
-		t.Errorf("stderr = %q, want no fallback diagnostic", got.stderr)
-	}
-}
-
-func TestFallbackDoesNotInjectParallelism(t *testing.T) {
-	s := newSandbox(t)
-	s.unreachableConfig(t)
-
-	// `printenv REXEC_JOBS` exits non-zero when the variable is unset, which is
-	// exactly the assertion AC-23 needs: a fallback must not synthesize one.
-	got := s.run(t, "--jobs", "8", "--", "printenv", "REXEC_JOBS")
-	if got.code == 0 {
-		t.Errorf("REXEC_JOBS was exported to the local fallback command: %q", got.stdout)
 	}
 }
 

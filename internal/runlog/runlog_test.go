@@ -35,7 +35,12 @@ func sample() Record {
 		Reason:           "",
 		RemoteExecution:  "started",
 		CommandExitCode:  &commandExit,
-		FallbackReason:   "",
+		Outcome:          "command_exit",
+		PullOutcome:      "",
+		CommandMode:      CommandModeArgv,
+		ConvergeMS:       800,
+		ToolsWarm:        3,
+		ToolsInstalled:   0,
 		PreflightMS:      25,
 		LockWaitMS:       4,
 		ExitCode:         1,
@@ -132,10 +137,11 @@ func TestRecordFieldNames(t *testing.T) {
 
 	want := []string{
 		"invocation_id", "started_at", "ts", "duration_ms", "version",
-		"workspace_id", "host", "mode", "argv", "rel_dir",
-		"sync_passes", "sync_ms", "cpus_detected", "jobs_effective",
+		"workspace_id", "host", "mode", "command_mode", "argv", "rel_dir",
+		"sync_passes", "sync_ms", "converge_ms", "tools_warm", "tools_installed",
+		"cpus_detected", "jobs_effective",
 		"parallel_injected", "exec_ms", "phase", "reason", "remote_execution",
-		"command_exit_code", "fallback_reason", "preflight_ms", "lock_wait_ms",
+		"command_exit_code", "outcome", "pull_outcome", "preflight_ms", "lock_wait_ms",
 		"exit_code", "failure_kind", "artifacts", "pull_ms",
 	}
 	for _, key := range want {

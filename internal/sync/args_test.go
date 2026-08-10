@@ -2,13 +2,14 @@ package sync
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
 func TestBuildArgsInitialPass(t *testing.T) {
 	t.Parallel()
 
-	got := BuildArgs("rsync", "/repo/", "worker:/remote/wt/", []string{".git/", "secrets/"}, false)
+	got := BuildArgs("rsync", "/repo/", "worker:/remote/wt/", nil, []string{".git/", "secrets/"}, false)
 	want := []string{
 		"rsync", "-rlptD", "--delete", "--delete-delay", "-s",
 		"--exclude=.git/", "--exclude=secrets/",
@@ -22,7 +23,7 @@ func TestBuildArgsInitialPass(t *testing.T) {
 func TestBuildArgsItemizePass(t *testing.T) {
 	t.Parallel()
 
-	got := BuildArgs("rsync", "/repo/", "worker:/remote/wt/", nil, true)
+	got := BuildArgs("rsync", "/repo/", "worker:/remote/wt/", nil, nil, true)
 	want := []string{
 		"rsync", "-rlptD", "--delete", "--delete-delay", "-s",
 		"--itemize-changes", "--", "/repo/", "worker:/remote/wt/",
@@ -37,7 +38,7 @@ func TestBuildArgsPreservesExcludeOrder(t *testing.T) {
 	t.Parallel()
 
 	excludes := []string{"a/", "b/", "c/", "a/"}
-	got := BuildArgs("rsync", "/s/", "/d/", excludes, false)
+	got := BuildArgs("rsync", "/s/", "/d/", nil, excludes, false)
 
 	var seen []string
 	for _, arg := range got {
@@ -53,7 +54,7 @@ func TestBuildArgsPreservesExcludeOrder(t *testing.T) {
 func TestBuildArgsOmitsCompressionAndArchive(t *testing.T) {
 	t.Parallel()
 
-	got := BuildArgs("rsync", "/s/", "/d/", nil, false)
+	got := BuildArgs("rsync", "/s/", "/d/", nil, nil, false)
 	for _, forbidden := range []string{"-z", "--compress", "-a", "--archive"} {
 		if slices.Contains(got, forbidden) {
 			t.Errorf("BuildArgs must not pass %q: %q", forbidden, got)
@@ -64,7 +65,7 @@ func TestBuildArgsOmitsCompressionAndArchive(t *testing.T) {
 func TestBuildArgsCustomRsyncPath(t *testing.T) {
 	t.Parallel()
 
-	got := BuildArgs("/opt/bin/rsync", "/s/", "/d/", nil, false)
+	got := BuildArgs("/opt/bin/rsync", "/s/", "/d/", nil, nil, false)
 	if got[0] != "/opt/bin/rsync" {
 		t.Errorf("argv[0] = %q, want %q", got[0], "/opt/bin/rsync")
 	}
@@ -73,7 +74,7 @@ func TestBuildArgsCustomRsyncPath(t *testing.T) {
 func TestBuildPullArgs(t *testing.T) {
 	t.Parallel()
 
-	got := BuildPullArgs("rsync", "worker:/remote/wt/dist", "/repo/")
+	got := BuildPullArgs("rsync", "worker:/remote/wt/dist", "/repo/", nil)
 	want := []string{"rsync", "-rlptD", "-s", "--", "worker:/remote/wt/dist", "/repo/"}
 	if !slices.Equal(got, want) {
 		t.Errorf("BuildPullArgs\n got %q\nwant %q", got, want)
@@ -84,7 +85,7 @@ func TestBuildPullArgs(t *testing.T) {
 func TestBuildPullArgsNeverDeletes(t *testing.T) {
 	t.Parallel()
 
-	got := BuildPullArgs("rsync", "host:/wt/dist", "/repo/")
+	got := BuildPullArgs("rsync", "host:/wt/dist", "/repo/", nil)
 	for _, forbidden := range []string{"--delete", "--delete-delay", "--delete-after"} {
 		if slices.Contains(got, forbidden) {
 			t.Errorf("BuildPullArgs must not pass %q: %q", forbidden, got)
@@ -125,7 +126,7 @@ func TestSyncerPathsWithSpacesAreNotQuoted(t *testing.T) {
 		LocalRoot:      "/home/dev/my repo",
 		RemoteWorktree: "/srv/rexec/work trees/abc",
 	}
-	argv := BuildArgs(s.rsyncPath(), s.source(), s.destination(), nil, false)
+	argv := BuildArgs(s.rsyncPath(), s.source(), s.destination(), nil, nil, false)
 
 	source, dest := argv[len(argv)-2], argv[len(argv)-1]
 	if source != "/home/dev/my repo/" {
@@ -148,5 +149,59 @@ func TestSyncerAddsTrailingSlashOnlyOnce(t *testing.T) {
 	}
 	if got := s.destination(); got != "h:/wt/" {
 		t.Errorf("destination = %q, want %q", got, "h:/wt/")
+	}
+}
+
+// IR-004: the effective SSH options must reach both rsync directions, and a
+// token rsync would word-split is dropped rather than silently becoming two
+// arguments.
+func TestRemoteShellArg(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		given []string
+		want  string
+	}{
+		{name: "none", given: nil, want: ""},
+		{
+			name:  "options survive in order",
+			given: []string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"},
+			want:  "ssh -o BatchMode=yes -o ConnectTimeout=5",
+		},
+		{
+			name:  "a splittable token is dropped",
+			given: []string{"ssh", "-o", "Proxy Command=evil"},
+			want:  "ssh -o",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := remoteShellArg(tc.given); got != tc.want {
+				t.Errorf("remoteShellArg(%q) = %q, want %q", tc.given, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBuildArgsCarriesTheRemoteShellInBothDirections(t *testing.T) {
+	t.Parallel()
+
+	shell := []string{"ssh", "-o", "BatchMode=yes"}
+	push := BuildArgs("rsync", "/repo/", "worker:/wt/", shell, nil, false)
+	pull := BuildPullArgs("rsync", "worker:/wt/dist", "/repo/", shell)
+	for name, argv := range map[string][]string{"push": push, "pull": pull} {
+		if !slices.Contains(argv, "--rsh=ssh -o BatchMode=yes") {
+			t.Errorf("%s argv = %q, want the remote shell option", name, argv)
+		}
+	}
+
+	// A local (host-less) transfer involves no shell at all, so rsync's own
+	// default must not be overridden.
+	local := BuildArgs("rsync", "/a/", "/b/", nil, nil, false)
+	for _, arg := range local {
+		if strings.HasPrefix(arg, "--rsh=") {
+			t.Errorf("local argv = %q, want no remote shell", local)
+		}
 	}
 }

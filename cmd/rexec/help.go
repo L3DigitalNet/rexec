@@ -535,12 +535,16 @@ Each history record carries:
   duration_ms       total invocation duration
   version           the rexec build that wrote the record
   workspace_id      stable per-checkout identifier
-  host              the ssh alias; empty for --local, which selects no host
-  mode              remote, local-fallback or local
+  host              the ssh alias
+  mode              remote
+  command_mode      argv or shell
   argv              redacted effective command summary after parallelism rewriting
   rel_dir           your directory relative to the repository root
   sync_passes       rsync passes convergence needed
   sync_ms           synchronization duration
+  converge_ms       worker compatibility and tool convergence duration
+  tools_warm        declared tools reused from a published receipt
+  tools_installed   declared tools acquired by this invocation
   cpus_detected     remote logical CPUs, 0 when detection did not run or failed
   jobs_effective    the value exported as REXEC_JOBS, 0 when none was
   parallel_injected whether the argv was rewritten with a concurrency option
@@ -549,7 +553,8 @@ Each history record carries:
   reason            bounded single-line diagnostic when rexec records an error
   remote_execution  not-started, started or possibly-started
   command_exit_code requested command status; null when no result is known
-  fallback_reason   why a remote attempt became a local run
+  outcome           correlated reason that disambiguates exit_code
+  pull_outcome      artifact-retrieval reason, separate from outcome
   preflight_ms      remote availability-check duration
   lock_wait_ms      workspace-lock acquisition duration
   exit_code         the status rexec returned

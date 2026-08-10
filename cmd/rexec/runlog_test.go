@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/L3DigitalNet/remote-execution/internal/config"
 	"github.com/L3DigitalNet/remote-execution/internal/runlog"
 )
 
@@ -35,74 +36,64 @@ func readHistory(t *testing.T, p *inproc) []runlog.Record {
 	return records
 }
 
-// A remote run and a fallback run must both be recorded, and each must say where
-// it actually ran: the log's whole value is telling those two apart after the
-// fact, when the terminal output is long gone.
-func TestHistoryRecordsRemoteAndFallbackRuns(t *testing.T) {
+// The §18.5 field inventory: every run record carries correlation, identity,
+// mode, phase timings, the command-start boundary, the outcome and its reason.
+// The inventory is asserted as a whole rather than field by field, because a
+// record that silently loses one field is exactly the regression the
+// observability contract exists to prevent.
+func TestRunRecordCarriesTheFullFieldInventory(t *testing.T) {
 	p := newInproc(t)
+	p.rootConfig(t, "\n[tools]\ngo = \"1.26.5\"\n")
+	installFakeWorker(t)
 
-	if code := run([]string{"--", "sh", "-c", "exit 3"}); code != 3 {
-		t.Fatalf("remote run exit status = %d, want 3", code)
-	}
-
-	// The same command with the host removed falls back locally.
-	t.Setenv("REXEC_TEST_SSH_FAIL", "1")
-	if code := run([]string{"--", "sh", "-c", "exit 4"}); code != 4 {
-		t.Fatalf("fallback run exit status = %d, want 4", code)
+	if code := run([]string{"--pull", "reports/cov.xml", "--",
+		"sh", "-c", "mkdir -p reports; : > reports/cov.xml; exit 3"}); code != 3 {
+		t.Fatalf("exit status = %d, want 3", code)
 	}
 
-	records := readHistory(t, p)
-	if len(records) != 2 {
-		t.Fatalf("history holds %d records, want 2: %+v", len(records), records)
-	}
-
-	remoteRec, fallbackRec := records[0], records[1]
-	if remoteRec.Mode != runlog.ModeRemote {
-		t.Errorf("first record mode = %q, want %q", remoteRec.Mode, runlog.ModeRemote)
-	}
-	if remoteRec.ExitCode != 3 {
-		t.Errorf("first record exit_code = %d, want 3", remoteRec.ExitCode)
-	}
-	if remoteRec.CommandExitCode == nil || *remoteRec.CommandExitCode != 3 || remoteRec.RemoteExecution != "started" {
-		t.Errorf("first record command outcome = %+v, want known remote exit 3", remoteRec)
-	}
-	if remoteRec.FailureKind != "" {
-		t.Errorf("first record failure_kind = %q, want empty for a command that merely exited non-zero", remoteRec.FailureKind)
-	}
-	if remoteRec.CPUsDetected <= 0 {
-		t.Errorf("first record cpus_detected = %d, want the detected remote count", remoteRec.CPUsDetected)
-	}
-	if remoteRec.JobsEffective <= 0 {
-		t.Errorf("first record jobs_effective = %d, want a positive count", remoteRec.JobsEffective)
-	}
-	if remoteRec.SyncPasses <= 0 {
-		t.Errorf("first record sync_passes = %d, want the convergence count", remoteRec.SyncPasses)
-	}
-	if remoteRec.Host != fakeHost {
-		t.Errorf("first record host = %q, want %q", remoteRec.Host, fakeHost)
-	}
-
-	if fallbackRec.Mode != runlog.ModeLocalFallback {
-		t.Errorf("second record mode = %q, want %q", fallbackRec.Mode, runlog.ModeLocalFallback)
-	}
-	if fallbackRec.ExitCode != 4 {
-		t.Errorf("second record exit_code = %d, want 4", fallbackRec.ExitCode)
-	}
-	if fallbackRec.CPUsDetected != 0 {
-		t.Errorf("second record cpus_detected = %d, want 0: no host was reachable", fallbackRec.CPUsDetected)
-	}
-	if fallbackRec.CommandExitCode == nil || *fallbackRec.CommandExitCode != 4 ||
-		fallbackRec.RemoteExecution != "not-started" || fallbackRec.FallbackReason != "remote-unavailable" {
-		t.Errorf("fallback record command outcome = %+v, want classified local fallback", fallbackRec)
-	}
-
-	for i, rec := range records {
-		if rec.WorkspaceID == "" || rec.Timestamp == "" || rec.Version == "" {
-			t.Errorf("record %d is missing identity fields: %+v", i, rec)
+	rec := onlyRecord(t, p)
+	for name, present := range map[string]bool{
+		"invocation_id":    rec.InvocationID != "",
+		"started_at":       rec.StartedAt != "",
+		"ts":               rec.Timestamp != "",
+		"version":          rec.Version != "",
+		"workspace_id":     rec.WorkspaceID != "",
+		"host":             rec.Host == fakeHost,
+		"mode":             rec.Mode == runlog.ModeRemote,
+		"command_mode":     rec.CommandMode == runlog.CommandModeArgv,
+		"argv":             len(rec.Argv) > 0,
+		"rel_dir":          rec.RelDir != "",
+		"sync_passes":      rec.SyncPasses > 0,
+		"converge_ms":      rec.ConvergeMS >= 0,
+		"tools_installed":  rec.ToolsInstalled == 1,
+		"cpus_detected":    rec.CPUsDetected == 8,
+		"jobs_effective":   rec.JobsEffective == 8,
+		"phase":            rec.Phase != "",
+		"remote_execution": rec.RemoteExecution == "started",
+		"command_exit":     rec.CommandExitCode != nil && *rec.CommandExitCode == 3,
+		"exit_code":        rec.ExitCode == 3,
+		"outcome":          rec.Outcome == string(reasonCommandExit),
+		"artifacts":        len(rec.Artifacts) == 1,
+		"duration_ms":      rec.DurationMS >= 0,
+	} {
+		if !present {
+			t.Errorf("record field %q is missing or wrong: %+v", name, rec)
 		}
-		if len(rec.Argv) == 0 {
-			t.Errorf("record %d has no argv", i)
-		}
+	}
+}
+
+// A shell invocation records the same inventory under the shell command mode.
+func TestShellRunRecordsItsCommandMode(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	installFakeWorker(t)
+
+	if code := run([]string{"--shell", "exit 0"}); code != 0 {
+		t.Fatalf("exit status = %d, want 0", code)
+	}
+	rec := onlyRecord(t, p)
+	if rec.CommandMode != runlog.CommandModeShell || rec.Mode != runlog.ModeRemote {
+		t.Errorf("record = %+v, want a remote shell invocation", rec)
 	}
 }
 
@@ -110,8 +101,10 @@ func TestHistoryRecordsRemoteAndFallbackRuns(t *testing.T) {
 // developer's `git status`.
 func TestRunLogDirectoryIsSelfIgnoring(t *testing.T) {
 	p := newInproc(t)
+	p.rootConfig(t, "")
+	installFakeWorker(t)
 
-	if code := run([]string{"--local", "--", "true"}); code != 0 {
+	if code := run([]string{"--", "true"}); code != 0 {
 		t.Fatalf("exit status = %d, want 0", code)
 	}
 
@@ -124,66 +117,44 @@ func TestRunLogDirectoryIsSelfIgnoring(t *testing.T) {
 	}
 }
 
-// A --local run is recorded too, and names no host because it never chose one.
-func TestHistoryRecordsLocalMode(t *testing.T) {
-	p := newInproc(t)
-
-	if code := run([]string{"--local", "--", "sh", "-c", "exit 5"}); code != 5 {
-		t.Fatalf("exit status = %d, want 5", code)
-	}
-
-	records := readHistory(t, p)
-	if len(records) != 1 {
-		t.Fatalf("history holds %d records, want 1", len(records))
-	}
-	rec := records[0]
-	if rec.Mode != runlog.ModeLocal {
-		t.Errorf("mode = %q, want %q", rec.Mode, runlog.ModeLocal)
-	}
-	if rec.Host != "" {
-		t.Errorf("host = %q, want empty for a --local run", rec.Host)
-	}
-	if rec.SyncPasses != 0 || rec.CPUsDetected != 0 {
-		t.Errorf("record = %+v, want no remote phases recorded", rec)
-	}
-}
-
 // A rexec-level failure is classified in the record, unlike a command that
 // simply exited non-zero.
 func TestHistoryRecordsFailureKind(t *testing.T) {
 	p := newInproc(t)
-	t.Setenv("REXEC_TEST_SSH_FAIL", "1")
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	w.failOp = "compatibility"
 
-	if code := run([]string{"--remote-only", "--", "true"}); code == 0 {
-		t.Fatal("--remote-only against an unavailable host succeeded")
+	if code := run([]string{"--", "true"}); code != statusWorkerUnavailable {
+		t.Fatalf("exit status = %d, want %d", code, statusWorkerUnavailable)
 	}
 
-	records := readHistory(t, p)
-	if len(records) != 1 {
-		t.Fatalf("history holds %d records, want 1", len(records))
-	}
-	rec := records[0]
-	if got := rec.FailureKind; got != "remote-unavailable" {
-		t.Errorf("failure_kind = %q, want %q", got, "remote-unavailable")
+	rec := onlyRecord(t, p)
+	if rec.Outcome != string(reasonWorkerUnavailable) {
+		t.Errorf("outcome = %q, want %q", rec.Outcome, reasonWorkerUnavailable)
 	}
 	if rec.InvocationID == "" || rec.StartedAt == "" || rec.DurationMS < 0 {
 		t.Errorf("record is missing correlation/timing fields: %+v", rec)
 	}
-	if rec.Phase != "preflight" || rec.Reason == "" || rec.RemoteExecution != "not-started" {
+	if rec.Phase != phaseCompatibility || rec.Reason == "" || rec.RemoteExecution != "not-started" {
 		t.Errorf("record lacks actionable failure context: %+v", rec)
 	}
 }
 
 // diagnostics.log always captures correlated debug detail and retains prior
 // invocations: re-running with -vv is not an option once a failure is noticed.
+// DR-003 gives it no automatic bound, so nothing here may rotate or truncate it.
 func TestDiagnosticsLogAppendsCorrelatedDebugRecords(t *testing.T) {
 	p := newInproc(t)
+	p.rootConfig(t, "")
+	installFakeWorker(t)
 
 	if code := run([]string{"--", "sh", "-c", "true"}); code != 0 {
 		t.Fatalf("exit status = %d, want 0", code)
 	}
 
-	data, err := os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.DiagnosticsName)) // #nosec G304 -- test sandbox path.
+	path := filepath.Join(p.repo, runlog.DirName, runlog.DiagnosticsName)
+	data, err := os.ReadFile(path) // #nosec G304 -- test sandbox path.
 	if err != nil {
 		t.Fatalf("read diagnostics.log: %v", err)
 	}
@@ -201,13 +172,18 @@ func TestDiagnosticsLogAppendsCorrelatedDebugRecords(t *testing.T) {
 		t.Errorf("stderr = %q, want no debug records at the default verbosity", stderr)
 	}
 
-	// A later run appends its own correlated records without erasing the first.
-	if code := run([]string{"--local", "--", "true"}); code != 0 {
+	// A later run appends its own correlated records without erasing the first,
+	// and the file only grows.
+	before := len(data)
+	if code := run([]string{"--", "true"}); code != 0 {
 		t.Fatalf("second run exit status = %d, want 0", code)
 	}
-	data, err = os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.DiagnosticsName)) // #nosec G304 -- test sandbox path.
+	data, err = os.ReadFile(path) // #nosec G304 -- test sandbox path.
 	if err != nil {
 		t.Fatalf("re-read diagnostics.log: %v", err)
+	}
+	if len(data) <= before {
+		t.Errorf("diagnostics.log shrank from %d to %d bytes; it is append-only", before, len(data))
 	}
 	records := readHistory(t, p)
 	if len(records) != 2 || records[0].InvocationID == records[1].InvocationID {
@@ -215,105 +191,110 @@ func TestDiagnosticsLogAppendsCorrelatedDebugRecords(t *testing.T) {
 	}
 	for _, rec := range records {
 		if !strings.Contains(string(data), "invocation_id="+rec.InvocationID) {
-			t.Errorf("diagnostics.log lacks invocation %q: %q", rec.InvocationID, data)
+			t.Errorf("diagnostics.log lacks invocation %q", rec.InvocationID)
 		}
-	}
-	if !strings.Contains(string(data), "remote command") {
-		t.Errorf("diagnostics.log erased first run: %q", data)
 	}
 }
 
-func TestRunLogsDoNotPersistCommandSecrets(t *testing.T) {
+// DR-003: history.jsonl is bounded by the configured rotation size, which is
+// the same value `config show` publishes. Diagnostics are not bounded.
+func TestHistoryRotatesAtTheConfiguredBound(t *testing.T) {
 	p := newInproc(t)
-	const secret = "credential-value-should-not-persist" // #nosec G101 -- synthetic marker verifies persistent-log redaction.
+	p.rootConfig(t, "\n[logging]\nhistory_max_bytes = 512\n")
+	installFakeWorker(t)
 
-	if code := run([]string{"--local", "--", "/usr/bin/printf", "%s", secret}); code != 0 {
-		t.Fatalf("exit status = %d, want 0", code)
-	}
-
-	records := readHistory(t, p)
-	if len(records) != 1 {
-		t.Fatalf("history holds %d records, want 1", len(records))
-	}
-	encoded, err := json.Marshal(records[0])
-	if err != nil {
-		t.Fatalf("encode record: %v", err)
-	}
-	diagnostics, err := os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.DiagnosticsName)) // #nosec G304 -- test sandbox path.
-	if err != nil {
-		t.Fatalf("read diagnostics.log: %v", err)
-	}
-	for name, data := range map[string][]byte{"history": encoded, "diagnostics": diagnostics} {
-		if strings.Contains(string(data), secret) {
-			t.Errorf("%s contains the command secret: %q", name, data)
+	for range 4 {
+		if code := run([]string{"--", "true"}); code != 0 {
+			t.Fatalf("exit status = %d, want 0", code)
 		}
 	}
-	if want := []string{"printf", "<2 arguments redacted>"}; !slices.Equal(records[0].Argv, want) {
-		t.Errorf("recorded argv = %q, want %q", records[0].Argv, want)
+
+	history := filepath.Join(p.repo, runlog.DirName, runlog.HistoryName)
+	info, err := os.Stat(history)
+	if err != nil {
+		t.Fatalf("stat history: %v", err)
+	}
+	if info.Size() >= 2*512 {
+		t.Errorf("history is %d bytes; the configured 512-byte bound never rotated it", info.Size())
+	}
+	if _, err := os.Stat(filepath.Join(p.repo, runlog.DirName, runlog.RotatedHistoryName)); err != nil {
+		t.Errorf("no rotated generation was retained: %v", err)
 	}
 }
 
-func TestRunLogsMakeShellSourceOpaque(t *testing.T) {
-	p := newInproc(t)
-	const secret = "shell-secret-should-not-persist"
+// NFR-004: no caller argument value, shell source, environment value or command
+// output may survive into either persistent record.
+func TestRunLogsDoNotPersistSecretMarkers(t *testing.T) {
+	const (
+		argSecret    = "arg-marker-should-not-persist"    // #nosec G101 -- synthetic redaction marker.
+		envSecret    = "env-marker-should-not-persist"    // #nosec G101 -- synthetic redaction marker.
+		shellSecret  = "shell-marker-should-not-persist"  // #nosec G101 -- synthetic redaction marker.
+		outputSecret = "output-marker-should-not-persist" // #nosec G101 -- synthetic redaction marker.
+	)
 
-	if code := run([]string{"--local", "--shell=printf ok; : " + secret}); code != 0 {
-		t.Fatalf("exit status = %d, want 0", code)
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	installFakeWorker(t)
+
+	if code := run([]string{"--env", "SECRET=" + envSecret, "--",
+		"printf", "%s %s\n", argSecret, outputSecret}); code != 0 {
+		t.Fatalf("argv run exit status = %d, want 0", code)
+	}
+	if code := run([]string{"--shell", "printf 'ok'; : " + shellSecret}); code != 0 {
+		t.Fatalf("shell run exit status = %d, want 0", code)
+	}
+
+	persisted := readPersistedRecords(t, p)
+	for _, secret := range []string{argSecret, envSecret, shellSecret, outputSecret} {
+		if strings.Contains(persisted, secret) {
+			t.Errorf("a persistent record retained the marker %q", secret)
+		}
 	}
 
 	records := readHistory(t, p)
-	if len(records) != 1 {
-		t.Fatalf("history holds %d records, want 1", len(records))
-	}
-	want := []string{"sh", "-c", "<shell expression redacted>"}
-	if !slices.Equal(records[0].Argv, want) {
+	if want := []string{"printf", "<3 arguments redacted>"}; !slices.Equal(records[0].Argv, want) {
 		t.Errorf("recorded argv = %q, want %q", records[0].Argv, want)
 	}
-	diagnostics, err := os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.DiagnosticsName)) // #nosec G304 -- test sandbox path.
-	if err != nil {
-		t.Fatalf("read diagnostics.log: %v", err)
+	if want := []string{"sh", "-c", "<shell expression redacted>"}; !slices.Equal(records[1].Argv, want) {
+		t.Errorf("recorded shell argv = %q, want %q", records[1].Argv, want)
 	}
-	if strings.Contains(string(diagnostics), secret) {
-		t.Errorf("diagnostics.log contains shell source: %q", diagnostics)
+}
+
+// readPersistedRecords returns both record files as one string, which is the
+// whole persistent surface a redaction assertion has to cover.
+func readPersistedRecords(t *testing.T, p *inproc) string {
+	t.Helper()
+	var b strings.Builder
+	for _, name := range []string{runlog.HistoryName, runlog.DiagnosticsName} {
+		data, err := os.ReadFile(filepath.Join(p.repo, runlog.DirName, name)) // #nosec G304 -- test sandbox path.
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		b.Write(data)
 	}
+	return b.String()
 }
 
 func TestConfigurationFailureLeavesHistoryAndDiagnostics(t *testing.T) {
 	p := newInproc(t)
-	if err := os.WriteFile(filepath.Join(p.repo, ".rexec.toml"), []byte("unknown_key = true\n"), 0o600); err != nil {
+	installFakeWorker(t)
+	if err := os.WriteFile(filepath.Join(p.repo, config.RootFileName), []byte("schema = 1\nunknown_key = true\n"), 0o600); err != nil {
 		t.Fatalf("write invalid config: %v", err)
 	}
 
-	if code := run([]string{"--", "true"}); code != 21 {
-		t.Fatalf("exit status = %d, want 21", code)
+	if code := run([]string{"--", "true"}); code != statusClientOrCancelled {
+		t.Fatalf("exit status = %d, want %d", code, statusClientOrCancelled)
 	}
-	records := readHistory(t, p)
-	if len(records) != 1 {
-		t.Fatalf("history holds %d records, want 1", len(records))
-	}
-	rec := records[0]
-	if rec.Phase != "configuration" || rec.FailureKind != "client-failure" || rec.Reason == "" {
+	rec := onlyRecord(t, p)
+	if rec.Phase != phaseConfiguration || rec.Outcome != string(reasonClientConfig) || rec.Reason == "" {
 		t.Errorf("config failure record = %+v, want actionable context", rec)
 	}
 	diagnostics, err := os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.DiagnosticsName)) // #nosec G304 -- test sandbox path.
 	if err != nil {
 		t.Fatalf("read diagnostics: %v", err)
 	}
-	if !strings.Contains(string(diagnostics), rec.InvocationID) || !strings.Contains(string(diagnostics), "configuration") {
-		t.Errorf("diagnostics = %q, want correlated configuration failure", diagnostics)
-	}
-	if err := os.Remove(filepath.Join(p.repo, ".rexec.toml")); err != nil {
-		t.Fatalf("remove invalid config: %v", err)
-	}
-	if code := run([]string{"--local", "--", "true"}); code != 0 {
-		t.Fatalf("follow-up exit status = %d, want 0", code)
-	}
-	diagnostics, err = os.ReadFile(filepath.Join(p.repo, runlog.DirName, runlog.DiagnosticsName)) // #nosec G304 -- test sandbox path.
-	if err != nil {
-		t.Fatalf("re-read diagnostics: %v", err)
-	}
 	if !strings.Contains(string(diagnostics), rec.InvocationID) {
-		t.Errorf("follow-up invocation erased configuration evidence: %q", diagnostics)
+		t.Errorf("diagnostics = %q, want correlated configuration failure", diagnostics)
 	}
 }
 
@@ -330,9 +311,10 @@ func TestRecorderUsesEffectiveCommandSummary(t *testing.T) {
 
 func TestLoggingDisabledWritesNothing(t *testing.T) {
 	p := newInproc(t)
-	p.hostConfig(t, "\n[logging]\nenabled = false\n")
+	p.rootConfig(t, "\n[logging]\nenabled = false\n")
+	installFakeWorker(t)
 
-	if code := run([]string{"--local", "--", "true"}); code != 0 {
+	if code := run([]string{"--", "true"}); code != 0 {
 		t.Fatalf("exit status = %d, want 0", code)
 	}
 
@@ -345,6 +327,8 @@ func TestLoggingDisabledWritesNothing(t *testing.T) {
 // nothing but a -v diagnostic.
 func TestLoggingFailureDoesNotAffectTheCommand(t *testing.T) {
 	p := newInproc(t)
+	p.rootConfig(t, "")
+	installFakeWorker(t)
 
 	// A regular file where the log directory belongs makes every runlog
 	// operation fail.
@@ -352,7 +336,7 @@ func TestLoggingFailureDoesNotAffectTheCommand(t *testing.T) {
 		t.Fatalf("seed blocker: %v", err)
 	}
 
-	if code := run([]string{"-v", "--local", "--", "sh", "-c", "echo ran; exit 6"}); code != 6 {
+	if code := run([]string{"-v", "--", "sh", "-c", "echo ran; exit 6"}); code != 6 {
 		t.Fatalf("exit status = %d, want the command's 6", code)
 	}
 	stdout, stderr := p.output()
@@ -368,7 +352,8 @@ func TestLoggingFailureDoesNotAffectTheCommand(t *testing.T) {
 // configuration can drop the rule that keeps it out.
 func TestRunLogNeverReachesTheMirror(t *testing.T) {
 	p := newInproc(t)
-	p.hostConfig(t, "\n[sync]\nexclude = [\"custom/\"]\n")
+	p.rootConfig(t, "\n[sync]\nexclude = [\"custom/\"]\n")
+	installFakeWorker(t)
 
 	if code := run([]string{"--", "sh", "-c", "true"}); code != 0 {
 		t.Fatalf("exit status = %d, want 0", code)

@@ -173,3 +173,19 @@ func TestBuildExcludesAlwaysExcludesRunLog(t *testing.T) {
 		t.Errorf("excludes = %q, want %q", got, RunLogExclude)
 	}
 }
+
+// Schema 1 makes [sync].exclude the sole configured exclusion authority. A
+// `.rexecignore` sitting beside the root configuration must contribute nothing:
+// configuration loading rejects the file outright, so honouring it here would
+// resurrect the second authority the hard cut removed (FR-008, DR-001).
+func TestBuildRootExcludesIgnoresTheLegacyIgnoreFile(t *testing.T) {
+	t.Parallel()
+
+	got := BuildRootExcludes([]string{"custom/", "  ", "reports/"})
+
+	want := append(MandatoryExcludes(), DefaultExcludes()...)
+	want = append(want, "custom/", "reports/")
+	if !slices.Equal(got, want) {
+		t.Errorf("BuildRootExcludes()\n got %q\nwant %q", got, want)
+	}
+}

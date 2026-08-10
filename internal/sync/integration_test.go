@@ -342,3 +342,72 @@ func TestNewPropagatesExcludeFailure(t *testing.T) {
 		t.Fatal("New = nil error, want the exclude-assembly failure")
 	}
 }
+
+// The schema-1 syncer is the one the run lifecycle builds, so the properties
+// that matter are proved against the real rsync through NewRoot rather than
+// through a hand-assembled Syncer: both correlated record files stay local,
+// `.git/` stays local, `[sync].exclude` applies, and a stale `.rexecignore`
+// contributes nothing (FR-008, DR-001, DR-003).
+func TestIntegrationRootSyncerWithholdsRecordsAndIgnoresLegacyIgnoreFile(t *testing.T) {
+	requireRsync(t)
+
+	local, remote := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(local, "src", "main.go"), "package main")
+	writeFile(t, filepath.Join(local, ".git", "HEAD"), "ref: refs/heads/main")
+	writeFile(t, filepath.Join(local, ".rexec", "history.jsonl"), "{}")
+	writeFile(t, filepath.Join(local, ".rexec", "diagnostics.log"), "debug")
+	writeFile(t, filepath.Join(local, "config-excluded", "keep.txt"), "local only")
+	// A repository that has not migrated still carries the file; it must not
+	// influence the transfer, because configuration loading is what rejects it.
+	writeFile(t, filepath.Join(local, ".rexecignore"), "src/\n")
+
+	root := config.Root{Sync: config.SyncPolicy{Exclude: []string{"config-excluded/"}, MaxPasses: 3}}
+	syncer := NewRoot(root, local, remote, nil)
+	syncer.Stderr = os.Stderr
+
+	if _, err := syncer.Converge(context.Background()); err != nil {
+		t.Fatalf("Converge: %v", err)
+	}
+
+	mustExist(t, filepath.Join(remote, "src", "main.go"))
+	mustNotExist(t, filepath.Join(remote, ".git"))
+	mustNotExist(t, filepath.Join(remote, ".rexec"))
+	mustNotExist(t, filepath.Join(remote, "config-excluded"))
+}
+
+// Saved dirty and untracked content is a first-class input and a local deletion
+// must reach the mirror: the local checkout is authoritative, so the mirror
+// tracks it in both directions (FR-008, NG-004).
+func TestIntegrationRootSyncerMirrorsSavedEditsAndDeletions(t *testing.T) {
+	requireRsync(t)
+
+	local, remote := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(local, "tracked.txt"), "v1")
+	writeFile(t, filepath.Join(local, "untracked.txt"), "never committed")
+
+	root := config.Root{Sync: config.SyncPolicy{MaxPasses: 3}}
+	syncer := NewRoot(root, local, remote, nil)
+	syncer.Stderr = os.Stderr
+
+	if _, err := syncer.Converge(context.Background()); err != nil {
+		t.Fatalf("first Converge: %v", err)
+	}
+	mustExist(t, filepath.Join(remote, "untracked.txt"))
+
+	writeFile(t, filepath.Join(local, "tracked.txt"), "v2 dirty")
+	if err := os.Remove(filepath.Join(local, "untracked.txt")); err != nil {
+		t.Fatalf("remove local file: %v", err)
+	}
+	if _, err := syncer.Converge(context.Background()); err != nil {
+		t.Fatalf("second Converge: %v", err)
+	}
+
+	got, err := os.ReadFile(filepath.Join(remote, "tracked.txt")) // #nosec G304 -- test sandbox path.
+	if err != nil {
+		t.Fatalf("read mirrored file: %v", err)
+	}
+	if string(got) != "v2 dirty" {
+		t.Errorf("mirrored content = %q, want the saved dirty content", got)
+	}
+	mustNotExist(t, filepath.Join(remote, "untracked.txt"))
+}

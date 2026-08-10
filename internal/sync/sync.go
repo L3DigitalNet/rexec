@@ -4,9 +4,13 @@
 // This package is the authority boundary of rexec. Three properties are load
 // bearing and every change here must preserve them:
 //
-//   - Excludes decide what leaves the workstation. `.git/` is mandatory
-//     (spec §9.3) and `.rexecignore` is how a developer keeps secrets local
-//     (spec §9.4, AC-15). A dropped pattern is a disclosure, not a cosmetic bug.
+//   - Excludes decide what leaves the workstation. `.git/` and the record
+//     directory are mandatory, and the configured patterns are how a developer
+//     keeps secrets local. A dropped pattern is a disclosure, not a cosmetic
+//     bug. Two exclusion authorities exist during the v0.2 transition:
+//     [BuildRootExcludes] is the schema-1 authority and never reads
+//     `.rexecignore`, while [BuildExcludes] is the v0.1 assembly the management
+//     subcommands still use.
 //   - Deletion semantics keep the mirror a mirror. Without --delete a file
 //     removed locally survives remotely and silently participates in the remote
 //     build (spec §9.6, AC-02).
@@ -90,8 +94,8 @@ type Syncer struct {
 	RemoteWorktree string
 
 	// Excludes are rsync exclude patterns in application order, normally the
-	// result of [BuildExcludes]. Order is preserved because rsync applies the
-	// first matching rule.
+	// result of [BuildRootExcludes] or [BuildExcludes]. Order is preserved
+	// because rsync applies the first matching rule.
 	Excludes []string
 
 	// MaxPasses bounds the convergence passes attempted after the initial
@@ -100,6 +104,11 @@ type Syncer struct {
 
 	// RsyncPath overrides the rsync executable name or path.
 	RsyncPath string
+
+	// RemoteShell is the ssh invocation, with its effective schema-1 options,
+	// that rsync must use for a hosted transfer. It applies to both directions,
+	// so a pull is bounded by the same connection policy as a push (IR-004).
+	RemoteShell []string
 
 	// Stderr receives rsync's diagnostics as they are produced. Nil means the
 	// process's standard error.
@@ -132,6 +141,25 @@ func New(cfg config.Config, localRoot, remoteWorktree string) (*Syncer, error) {
 		Excludes:       excludes,
 		MaxPasses:      cfg.MaxSyncPasses,
 	}, nil
+}
+
+// NewRoot builds a Syncer from the schema-1 root configuration.
+//
+// It differs from [New] in exactly one respect that matters: the exclusion set
+// comes from [BuildRootExcludes], which never reads `.rexecignore`. Schema 1
+// makes `[sync].exclude` the sole configured exclusion authority and rejects a
+// root `.rexecignore` during configuration loading, so silently merging one
+// here would resurrect the second authority the hard cut removed (FR-008,
+// DR-001).
+func NewRoot(root config.Root, localRoot, remoteWorktree string, remoteShell []string) *Syncer {
+	return &Syncer{
+		Host:           root.Remote.Host,
+		LocalRoot:      localRoot,
+		RemoteWorktree: remoteWorktree,
+		Excludes:       BuildRootExcludes(root.Sync.Exclude),
+		MaxPasses:      root.Sync.MaxPasses,
+		RemoteShell:    remoteShell,
+	}
 }
 
 // RsyncError reports that rsync ran to completion but exited non-zero for a
@@ -297,7 +325,7 @@ type passResult struct {
 // true, since its report is empty by construction and must never be mistaken
 // for stability.
 func (s *Syncer) push(ctx context.Context, itemize bool) (passResult, error) {
-	argv := BuildArgs(s.rsyncPath(), s.source(), s.destination(), s.Excludes, itemize)
+	argv := BuildArgs(s.rsyncPath(), s.source(), s.destination(), s.RemoteShell, s.Excludes, itemize)
 	out, code, err := s.run(ctx, exec.Cmd{Argv: argv, Stderr: s.Stderr})
 	if err != nil {
 		return passResult{}, fmt.Errorf("sync: rsync push: %w", err)

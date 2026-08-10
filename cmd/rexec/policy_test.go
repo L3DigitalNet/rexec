@@ -15,6 +15,7 @@ import (
 	"github.com/L3DigitalNet/remote-execution/internal/provision"
 	"github.com/L3DigitalNet/remote-execution/internal/remote"
 	"github.com/L3DigitalNet/remote-execution/internal/sync"
+	"github.com/L3DigitalNet/remote-execution/internal/worker"
 )
 
 func TestBuildRemotePaths(t *testing.T) {
@@ -153,38 +154,6 @@ func TestClassify(t *testing.T) {
 	}
 }
 
-func TestSyncFailureAllowsFallback(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{"nil", nil, false},
-		{"ssh transport status", &sync.RsyncError{Code: 255}, true},
-		{"socket io error", &sync.RsyncError{Code: 10}, true},
-		// 12 is also what rsync reports when the remote rsync binary is missing,
-		// so it must fail hard rather than hide a configuration defect
-		// (spec §18.2, §18.4).
-		{"protocol stream error", &sync.RsyncError{Code: 12}, false},
-		{"io timeout", &sync.RsyncError{Code: 30}, true},
-		{"bad exclude rule", &sync.RsyncError{Code: 1}, false},
-		{"remote permission or disk error", &sync.RsyncError{Code: 11}, false},
-		{"unstable tree is never availability", sync.ErrUnstableTree, false},
-		{"rsync could not start", errors.New("exec: rsync: not found"), false},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			if got := syncFailureAllowsFallback(tc.err); got != tc.want {
-				t.Errorf("syncFailureAllowsFallback(%v) = %v, want %v", tc.err, got, tc.want)
-			}
-		})
-	}
-}
-
 func TestXdistProbeArgv(t *testing.T) {
 	t.Parallel()
 
@@ -234,28 +203,27 @@ func TestXdistProbeArgv(t *testing.T) {
 	}
 }
 
-func TestBuildEnv(t *testing.T) {
+func TestCommandEnv(t *testing.T) {
 	t.Parallel()
 
-	cfg := config.Defaults()
-	cfg.Env = map[string]string{
+	rc := &runContext{root: config.Root{Env: map[string]string{
 		"UV_CACHE_DIR":           "{remote_cache}/uv",
 		"UV_PROJECT_ENVIRONMENT": "{remote_cache}/python-env",
 		"REXEC_STATE":            "{remote_state}",
 		"OVERRIDDEN":             "from-config",
-	}
-	paths, err := buildRemotePaths("/state", "/cache", "mac", "foo-abc", "pkg")
-	if err != nil {
-		t.Fatalf("buildRemotePaths: %v", err)
-	}
+	}}}
+	paths := runPaths{workspace: "/w/ws/repo-abc", worktree: "/w/ws/repo-abc/worktree", cache: "/w/cache"}
 
-	env := buildEnv(cfg, paths, 24, []string{"OVERRIDDEN=from-flag", "EXTRA=1"})
+	env, err := rc.commandEnv(worker.Activation{}, paths, jobsDecision{Count: 24, ExportJobs: true}, []string{"OVERRIDDEN=from-flag", "EXTRA=1"})
+	if err != nil {
+		t.Fatalf("commandEnv: %v", err)
+	}
 
 	want := map[string]string{
 		"REXEC_JOBS":             "24",
-		"UV_CACHE_DIR":           "/cache/foo-abc/uv",
-		"UV_PROJECT_ENVIRONMENT": "/cache/foo-abc/python-env",
-		"REXEC_STATE":            "/state/workspaces/mac/foo-abc",
+		"UV_CACHE_DIR":           "/w/cache/uv",
+		"UV_PROJECT_ENVIRONMENT": "/w/cache/python-env",
+		"REXEC_STATE":            "/w/ws/repo-abc",
 		"OVERRIDDEN":             "from-flag",
 		"EXTRA":                  "1",
 	}
@@ -269,29 +237,30 @@ func TestBuildEnv(t *testing.T) {
 	}
 }
 
-func TestBuildEnvOmitsJobsWhenUnknown(t *testing.T) {
+// Nothing from the caller's own process environment may be forwarded
+// implicitly, and REXEC_JOBS stays unset when no count could be established.
+func TestCommandEnvOmitsJobsWhenUnknown(t *testing.T) {
 	t.Parallel()
 
-	paths, err := buildRemotePaths("/state", "/cache", "mac", "foo-abc", ".")
+	rc := &runContext{}
+	env, err := rc.commandEnv(worker.Activation{}, runPaths{}, jobsDecision{}, nil)
 	if err != nil {
-		t.Fatalf("buildRemotePaths: %v", err)
+		t.Fatalf("commandEnv: %v", err)
 	}
-
-	env := buildEnv(config.Defaults(), paths, 0, nil)
-	if _, ok := env["REXEC_JOBS"]; ok {
-		t.Error("REXEC_JOBS must not be exported when no job count could be established")
+	if len(env) != 0 {
+		t.Errorf("env = %v, want it empty", env)
 	}
 }
 
 func TestCommandArgv(t *testing.T) {
 	t.Parallel()
 
-	argv := commandArgv(invocation{argv: []string{"make", "-j4"}})
+	argv := commandArgv(targetInvocation{argv: []string{"make", "-j4"}})
 	if !slices.Equal(argv, []string{"make", "-j4"}) {
 		t.Errorf("commandArgv(argv form) = %q", argv)
 	}
 
-	argv = commandArgv(invocation{opts: options{shell: "a && b", shellSet: true}})
+	argv = commandArgv(targetInvocation{opts: targetOptions{shell: "a && b", shellSet: true}})
 	if !slices.Equal(argv, []string{"sh", "-c", "a && b"}) {
 		t.Errorf("commandArgv(shell form) = %q", argv)
 	}

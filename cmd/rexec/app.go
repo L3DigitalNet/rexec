@@ -6,10 +6,12 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/L3DigitalNet/remote-execution/internal/config"
 	"github.com/L3DigitalNet/remote-execution/internal/remote"
+	"github.com/L3DigitalNet/remote-execution/internal/runlog"
 	"github.com/L3DigitalNet/remote-execution/internal/workspace"
 )
 
@@ -84,6 +86,150 @@ func newApp() (*app, error) {
 		"source_host", sourceHost,
 	)
 	return a, nil
+}
+
+// runContext is the resolved local authority for one target run invocation:
+// where the caller is, which repository that is, what the root configuration
+// declares, and how to reach the worker.
+//
+// It deliberately does not embed [app]. The legacy app carries the layered v0.1
+// configuration, which DR-001 excludes from the target release entirely: one
+// regular schema-1 root file plus compiled defaults is the whole of effective
+// configuration, so the run path must have no field through which a user-level
+// or parent value could arrive.
+type runContext struct {
+	cwd string
+	ws  workspace.Workspace
+
+	// root is the validated schema-1 configuration. It is the zero value when
+	// loading failed, in which case only the record-writing path may run.
+	root config.Root
+
+	// workspaceID is the contained single path segment the worker joins onto
+	// its reported workspaces root (SPEC-8T82 IR-004).
+	workspaceID string
+
+	// invocationID correlates the history record, the diagnostics stream and
+	// the worker convergence request (DR-003).
+	invocationID string
+
+	// cpus is the worker's effective logical CPU count, 0 until compatibility
+	// reports it or when no source was positive.
+	cpus int
+
+	client *remote.Client
+}
+
+// newRunContext discovers the repository and loads its root configuration.
+//
+// A failure still returns a usable context whenever the Git root was
+// discovered, so the caller can write the correlated configuration-failure
+// record that ERR-001 requires. Nothing here contacts the worker: FR-003 makes
+// every rejection a pre-transport event.
+func newRunContext() (*runContext, error) {
+	rc := &runContext{invocationID: runlog.NewInvocationID()}
+
+	cwd, err := os.Getwd()
+	if err != nil {
+		return rc, fmt.Errorf("determine working directory: %w", err)
+	}
+	rc.cwd = cwd
+
+	ws, err := workspace.Discover(cwd)
+	if err != nil {
+		return rc, err
+	}
+	rc.ws = ws
+
+	host, err := os.Hostname()
+	if err != nil {
+		return rc, fmt.Errorf("determine local hostname: %w", err)
+	}
+	// The identity hash must retain the raw hostname: the path sanitizer is
+	// intentionally many-to-one, so hashing its output would let "build_agent"
+	// and "build-agent" share one worker workspace and one local lock (FR-007).
+	rc.workspaceID = workerWorkspaceID(workspace.ID(host, ws.Root))
+
+	root, err := config.LoadRoot(ws.Root)
+	if err != nil {
+		return rc, err
+	}
+	rc.root = root
+	rc.client = &remote.Client{
+		Host: root.Remote.Host,
+		SSH: config.SSHConfig{
+			BatchMode:                  root.SSH.BatchMode,
+			ConnectTimeoutSeconds:      root.SSH.ConnectTimeoutSeconds,
+			ServerAliveIntervalSeconds: root.SSH.ServerAliveIntervalSeconds,
+			ServerAliveCountMax:        root.SSH.ServerAliveCountMax,
+		},
+	}
+
+	slog.Info("workspace",
+		"host", root.Remote.Host,
+		"repo_root", ws.Root,
+		"rel_dir", ws.RelDir,
+		"workspace_id", rc.workspaceID,
+	)
+	return rc, nil
+}
+
+// workerWorkspaceSegment is the alphabet the worker accepts for the one path
+// component a client contributes. It mirrors internal/worker's own check, which
+// stays the authority; sanitizing here means a repository directory name with a
+// space or a non-ASCII character produces a usable identity instead of a
+// rejected invocation.
+var workerWorkspaceSegment = regexp.MustCompile(`[^A-Za-z0-9._-]`)
+
+// maxWorkspaceSegment matches internal/worker's bound.
+const maxWorkspaceSegment = 128
+
+// workerWorkspaceID renders a local workspace identity as one contained worker
+// path segment.
+//
+// Truncation keeps the tail rather than the head: workspace.ID appends the
+// collision-resistant hash, so trimming from the front preserves uniqueness
+// while trimming from the back would merge two long-named repositories onto one
+// mirror.
+func workerWorkspaceID(id string) string {
+	safe := workerWorkspaceSegment.ReplaceAllString(id, "-")
+	if len(safe) > maxWorkspaceSegment {
+		safe = safe[len(safe)-maxWorkspaceSegment:]
+	}
+	safe = strings.TrimLeft(safe, "._-")
+	if safe == "" {
+		return "workspace"
+	}
+	return safe
+}
+
+// lockPath is the per-workspace lock file. The lock is local because it
+// serializes this workstation's invocations against one mirror; a different
+// source host owns a different workspace id and a different mirror (NFR-003).
+func (rc *runContext) lockPath() (string, error) {
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		return "", fmt.Errorf("locate user cache directory: %w", err)
+	}
+	return filepath.Join(dir, "rexec", "locks", rc.workspaceID+".lock"), nil
+}
+
+// remoteShell is the ssh invocation rsync must use, carrying the same effective
+// schema-1 options the direct SSH path applies (IR-004).
+//
+// It is derived from [remote.Client.SSHArgs] rather than rebuilt, so SSH option
+// policy has exactly one owner. SSHArgs ends with "--", the host alias and the
+// remote command; the remote shell is everything before that triple, because
+// rsync appends the destination itself.
+func (rc *runContext) remoteShell() []string {
+	if rc.client == nil {
+		return nil
+	}
+	argv := rc.client.SSHArgs("")
+	if len(argv) < 3 {
+		return nil
+	}
+	return argv[:len(argv)-3]
 }
 
 // userConfigPath resolves ~/.config/rexec/config.toml (spec §14.1) through

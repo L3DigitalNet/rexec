@@ -86,15 +86,20 @@ const (
 
 // Execution modes recorded in [Record.Mode].
 const (
-	// ModeRemote means the command ran on the remote host.
+	// ModeRemote means the command ran on the worker. It is the only execution
+	// mode in the v0.2 contract: rexec has no local execution path, so a record
+	// never has to say where a command ran, only how it was expressed
+	// (see [Record.CommandMode]).
 	ModeRemote = "remote"
+)
 
-	// ModeLocalFallback means the host was unavailable before the command
-	// started and it ran locally instead.
-	ModeLocalFallback = "local-fallback"
+// Command expression modes recorded in [Record.CommandMode].
+const (
+	// CommandModeArgv means the caller supplied `-- command [args...]`.
+	CommandModeArgv = "argv"
 
-	// ModeLocal means --local was requested, so no remote work was attempted.
-	ModeLocal = "local"
+	// CommandModeShell means the caller supplied `--shell expression`.
+	CommandModeShell = "shell"
 )
 
 // Modes recorded for the management subcommands, each named after the
@@ -141,6 +146,10 @@ type Record struct {
 	// Mode identifies an execution location or management subcommand.
 	Mode string `json:"mode"`
 
+	// CommandMode distinguishes an argv invocation from a `--shell` one. It is
+	// empty for a management subcommand, which expresses no user command.
+	CommandMode string `json:"command_mode"`
+
 	// Argv is a redacted summary of the effective command after any parallelism
 	// rewriting. Shell source and argument values are never retained.
 	Argv []string `json:"argv"`
@@ -158,6 +167,15 @@ type Record struct {
 	SyncMS int64 `json:"sync_ms"`
 	ExecMS int64 `json:"exec_ms"`
 	PullMS int64 `json:"pull_ms"`
+
+	// ConvergeMS is the wall-clock time spent validating worker compatibility
+	// and converging the declared exact environment, and ToolsWarm/
+	// ToolsInstalled split that work into reuse and acquisition. The split is
+	// the observable half of the warm-path guarantee: a repeated unchanged
+	// invocation must install nothing (SPEC-IUFN NFR-006).
+	ConvergeMS     int64 `json:"converge_ms"`
+	ToolsWarm      int   `json:"tools_warm"`
+	ToolsInstalled int   `json:"tools_installed"`
 
 	// CPUsDetected is the remote logical CPU count, 0 when detection did not
 	// run or failed.
@@ -184,8 +202,16 @@ type Record struct {
 	// overrides without losing the command's outcome.
 	CommandExitCode *int `json:"command_exit_code"`
 
-	// FallbackReason classifies why a remote attempt became a local run.
-	FallbackReason string `json:"fallback_reason"`
+	// Outcome is the correlated classification that disambiguates ExitCode.
+	// A completed command's status is returned unchanged even when it collides
+	// with a rexec failure status, so the status alone is never a reliable
+	// discriminator; this reason is (SPEC-IUFN IR-005, EC-003).
+	Outcome string `json:"outcome"`
+
+	// PullOutcome carries the artifact-retrieval classification separately,
+	// because a failed command plus a failed pull must report both reasons
+	// while returning only the command's status (FR-013).
+	PullOutcome string `json:"pull_outcome"`
 
 	// PreflightMS and LockWaitMS expose the two phases that finish before sync
 	// timing begins and commonly explain an otherwise opaque exit 21.
