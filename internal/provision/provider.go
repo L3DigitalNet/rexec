@@ -182,13 +182,17 @@ func (h host) Apply(ctx context.Context, plan Plan, opts ApplyOptions) error {
 		}
 	}
 
+	missing := make(map[string]bool, len(plan.MissingTools))
+	for _, name := range plan.MissingTools {
+		missing[name] = true
+	}
 	// Tools are re-probed rather than trusted from the plan: a tool that was
 	// missing may be provided by a package just installed. Whatever remains has
 	// no typed install recipe, which the caller must report rather than paper
 	// over with root shell.
 	var unresolved []string
 	for _, tool := range plan.Tools {
-		if !slices.Contains(plan.MissingTools, tool.Name) {
+		if !missing[tool.Name] {
 			continue
 		}
 		ok, _, err := h.probeTool(ctx, tool)
@@ -221,8 +225,12 @@ func (h host) Verify(ctx context.Context, req Requirements) ([]CheckResult, erro
 	if err != nil {
 		return nil, err
 	}
+	installed := make(map[string]bool, len(satisfied))
+	for _, pkg := range satisfied {
+		installed[pkg] = true
+	}
 	for _, pkg := range packages {
-		result := CheckResult{Kind: CheckPackage, Name: pkg, Satisfied: slices.Contains(satisfied, pkg)}
+		result := CheckResult{Kind: CheckPackage, Name: pkg, Satisfied: installed[pkg]}
 		if result.Satisfied {
 			result.Detail = "installed"
 		} else {

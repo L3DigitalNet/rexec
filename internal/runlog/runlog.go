@@ -150,8 +150,11 @@ type Record struct {
 	SyncPasses int `json:"sync_passes"`
 
 	// SyncMS, ExecMS and PullMS are wall-clock milliseconds for the three
-	// phases, 0 for a phase that did not run.
+	// phases, 0 for a phase that did not run. They are declared together so the
+	// shared comment stays adjacent to every field it describes.
 	SyncMS int64 `json:"sync_ms"`
+	ExecMS int64 `json:"exec_ms"`
+	PullMS int64 `json:"pull_ms"`
 
 	// CPUsDetected is the remote logical CPU count, 0 when detection did not
 	// run or failed.
@@ -164,8 +167,6 @@ type Record struct {
 	// concurrency option.
 	ParallelInjected bool `json:"parallel_injected"`
 
-	ExecMS int64 `json:"exec_ms"`
-
 	// ExitCode is the status rexec returned to its caller.
 	ExitCode int `json:"exit_code"`
 
@@ -176,8 +177,6 @@ type Record struct {
 
 	// Artifacts are the --pull paths requested, in order.
 	Artifacts []string `json:"artifacts"`
-
-	PullMS int64 `json:"pull_ms"`
 }
 
 // Logger owns one repository's .rexec directory for the duration of an
@@ -281,7 +280,7 @@ func (l *Logger) Append(rec Record) error {
 	}
 	defer func() { _ = dir.Close() }()
 
-	lock, err := l.acquireLock(dir, RotateLockName, true)
+	lock, err := l.acquireLock(dir, RotateLockName, true /* wait */)
 	if err != nil {
 		return err
 	}
@@ -359,7 +358,7 @@ func (l *Logger) OpenLastRun() (*LockedFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	lock, err := l.acquireLock(dir, LastRunLockName, false)
+	lock, err := l.acquireLock(dir, LastRunLockName, false /* wait */)
 	if err != nil {
 		_ = dir.Close()
 		return nil, err

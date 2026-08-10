@@ -332,6 +332,25 @@ func TestCmdDoctorReportsAnUnsupportedHost(t *testing.T) {
 	}
 }
 
+// An /etc/os-release that carries no ID field is reported as a failed check
+// rather than as an empty OS name. doctor reads and parses the file instead of
+// sourcing it, so an unusable one surfaces here as a parse error.
+func TestCmdDoctorReportsAnUnparseableOSRelease(t *testing.T) {
+	p := newInproc(t)
+	t.Setenv("REXEC_TEST_OS_RELEASE", "VERSION_ID=42\n")
+
+	if code := run([]string{"doctor"}); code != remote.ExitClientFailure {
+		t.Errorf("exit status = %d, want %d (ExitClientFailure)", code, remote.ExitClientFailure)
+	}
+	stdout, _ := p.output()
+	if !strings.Contains(stdout, "[fail] remote OS:") {
+		t.Errorf("doctor report = %q, want a failed remote OS check", stdout)
+	}
+	if !strings.Contains(stdout, "no ID field") {
+		t.Errorf("doctor report = %q, want the parse failure named", stdout)
+	}
+}
+
 // A Debian host must be dispatched to the Debian provider, and the declared
 // requirement count must be the family's own list rather than the cross-family
 // union.

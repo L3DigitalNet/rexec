@@ -145,15 +145,18 @@ func cmakeAdapter(argv []string) (adapter, bool) {
 			continue
 		}
 		idx := i + 1
-		// --build consumes the following word as the build directory, so the
-		// injection point is after that pair rather than immediately after
-		// --build.
-		insertAt := min(idx+2, len(argv))
+		// --build consumes the following word as the build directory, so both
+		// the injection point and the start of the explicit-concurrency scan sit
+		// after that pair: the directory is part of the recognized command form,
+		// not a caller-supplied option, and scanning it would let a directory
+		// named "-j..." suppress injection. min() keeps both indices in range for
+		// a trailing `--build` with no directory after it.
+		afterBuildDir := min(idx+2, len(argv))
 		return adapter{
 			name:     "cmake --build",
 			flag:     "--parallel",
-			insertAt: insertAt,
-			scanFrom: idx + 1,
+			insertAt: afterBuildDir,
+			scanFrom: afterBuildDir,
 			explicit: explicitCMakeParallel,
 		}, true
 	}

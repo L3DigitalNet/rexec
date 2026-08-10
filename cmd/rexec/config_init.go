@@ -289,9 +289,14 @@ func createConfigTemplate(path, content string) error {
 		}
 		return fmt.Errorf("create %s: %w", path, err)
 	}
-	complete := false
+	// closed guards against a second Close from the cleanup path; complete
+	// distinguishes "wrote the whole file" from every error return, which must
+	// leave no half-written config behind.
+	closed, complete := false, false
 	defer func() {
-		_ = f.Close()
+		if !closed {
+			_ = f.Close()
+		}
 		if !complete {
 			_ = os.Remove(path)
 		}
@@ -299,6 +304,9 @@ func createConfigTemplate(path, content string) error {
 	if _, err := f.WriteString(content); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
+	// Closed explicitly rather than only in the defer: a buffered write can fail
+	// at close time, and a deferred close has nowhere to report it.
+	closed = true
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close %s: %w", path, err)
 	}
@@ -314,9 +322,16 @@ func replaceConfigTemplate(path, content string) error {
 		return fmt.Errorf("create temporary config beside %s: %w", path, err)
 	}
 	tmp := f.Name()
+	// Once the rename succeeds the temporary name no longer exists, so removing
+	// it would fail; renamed suppresses that, and closed prevents a second Close.
+	closed, renamed := false, false
 	defer func() {
-		_ = f.Close()
-		_ = os.Remove(tmp)
+		if !closed {
+			_ = f.Close()
+		}
+		if !renamed {
+			_ = os.Remove(tmp)
+		}
 	}()
 	if err := f.Chmod(configFilePerm); err != nil {
 		return fmt.Errorf("set permissions on temporary config for %s: %w", path, err)
@@ -324,11 +339,13 @@ func replaceConfigTemplate(path, content string) error {
 	if _, err := f.WriteString(content); err != nil {
 		return fmt.Errorf("write temporary config for %s: %w", path, err)
 	}
+	closed = true
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close temporary config for %s: %w", path, err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		return fmt.Errorf("replace %s: %w", path, err)
 	}
+	renamed = true
 	return nil
 }

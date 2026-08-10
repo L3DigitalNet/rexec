@@ -90,11 +90,14 @@ case "$cmd" in
 	printf 'fake apt-get: %s\n' "$cmd"
 	exit "${REXEC_TEST_APT_EXIT:-0}"
 	;;
-*PRETTY_NAME*)
-	printf '%s' "${REXEC_TEST_OS_PRETTY:-Fedora Linux 42 (Test)}"
-	exit 0
-	;;
 */etc/os-release*)
+	# REXEC_TEST_OS_RELEASE replaces the whole file, which is how a test reaches
+	# the parse-failure path; REXEC_TEST_OS_ID only varies the distribution of an
+	# otherwise well-formed file.
+	if [ -n "${REXEC_TEST_OS_RELEASE:-}" ]; then
+		printf '%s' "$REXEC_TEST_OS_RELEASE"
+		exit 0
+	fi
 	printf 'ID=%s\nVERSION_ID=42\nPRETTY_NAME="Fedora Linux 42 (Test)"\n' "${REXEC_TEST_OS_ID:-fedora}"
 	exit 0
 	;;

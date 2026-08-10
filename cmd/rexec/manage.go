@@ -311,15 +311,14 @@ func doctorRemote(ctx context.Context, a *app, c *checklist, req provision.Requi
 		{"state", paths.WorkspaceState},
 		{"cache", paths.CacheDir},
 	} {
-		label, dir := check.label, check.dir
-		code, _, err := a.remoteStatus(ctx, []string{"test", "-w", dir})
+		code, _, err := a.remoteStatus(ctx, []string{"test", "-w", check.dir})
 		switch {
 		case err != nil:
-			c.fail("remote %s root writable: %v", label, err)
+			c.fail("remote %s root writable: %v", check.label, err)
 		case code != 0:
-			c.fail("remote %s root writable: %s is not writable", label, dir)
+			c.fail("remote %s root writable: %s is not writable", check.label, check.dir)
 		default:
-			c.ok("remote %s root writable (%s)", label, dir)
+			c.ok("remote %s root writable (%s)", check.label, check.dir)
 		}
 	}
 
@@ -329,10 +328,16 @@ func doctorRemote(ctx context.Context, a *app, c *checklist, req provision.Requi
 		c.ok("remote disk space for %s: %s", paths.StateRoot, avail)
 	}
 
-	if out, err := a.remoteOutput(ctx, []string{"sh", "-c", ". /etc/os-release && printf %s \"$PRETTY_NAME\""}); err != nil {
+	// /etc/os-release is read and parsed rather than sourced with `.`, matching
+	// internal/provision.DetectOS. The file is data, and sourcing it would make
+	// this the one place rexec evaluates remote file content as shell — a rule the
+	// provisioner states explicitly and doctor should not quietly contradict.
+	if out, err := a.remoteOutput(ctx, []string{"cat", "--", "/etc/os-release"}); err != nil {
 		c.fail("remote OS: %v", err)
+	} else if info, parseErr := provision.ParseOSRelease(out); parseErr != nil {
+		c.fail("remote OS: %v", parseErr)
 	} else {
-		c.ok("remote OS: %s", strings.TrimSpace(out))
+		c.ok("remote OS: %s", info)
 	}
 	if out, err := a.remoteOutput(ctx, []string{"uname", "-m"}); err != nil {
 		c.fail("remote arch: %v", err)

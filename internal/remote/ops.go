@@ -140,7 +140,7 @@ func (c *Client) RemoveUnderRoot(ctx context.Context, root, target string) error
 			Kind: ClientFailure,
 			Op:   "remove",
 			Host: c.Host,
-			Err:  fmt.Errorf("remote removal paths must not contain newlines"),
+			Err:  errors.New("remote removal paths must not contain newlines"),
 		}
 	}
 
@@ -177,12 +177,12 @@ func (c *Client) ResolveUnderRoot(ctx context.Context, root, target string) (str
 			Kind: ClientFailure,
 			Op:   "resolve",
 			Host: c.Host,
-			Err:  fmt.Errorf("remote resolution paths must not contain newlines"),
+			Err:  errors.New("remote resolution paths must not contain newlines"),
 		}
 	}
 
 	var stdout, stderr strings.Builder
-	code, err := c.RunControl(ctx, "resolve", RemoteCommand{
+	code, err := c.RunControl(ctx, "resolve", Command{
 		Argv:   []string{"sh", "-c", resolveUnderRootScript, "rexec-resolve", root, validated},
 		Stdout: &stdout,
 		Stderr: &stderr,
@@ -205,7 +205,7 @@ func (c *Client) ResolveUnderRoot(ctx context.Context, root, target string) (str
 			Kind: ControlFailure,
 			Op:   "resolve",
 			Host: c.Host,
-			Err:  fmt.Errorf("remote resolver returned an invalid path"),
+			Err:  errors.New("remote resolver returned an invalid path"),
 		}
 	}
 	return resolved, nil
@@ -226,7 +226,7 @@ esac`
 // where the remote command may have started and completion is unknown, so the
 // caller must not retry locally; any other status is the remote command's own
 // exit and is returned with a nil error, whether zero or not.
-func (c *Client) Run(ctx context.Context, r RemoteCommand) (int, error) {
+func (c *Client) Run(ctx context.Context, r Command) (int, error) {
 	remoteCmd, err := BuildCommand(r)
 	if err != nil {
 		return ExitClientFailure, &Error{Kind: ClientFailure, Op: "run", Host: c.Host, Err: err}
@@ -290,7 +290,7 @@ func (c *Client) Run(ctx context.Context, r RemoteCommand) (int, error) {
 //
 // op is used only for diagnostics and should name the control operation (for
 // example, "probe" or "detect-os").
-func (c *Client) RunControl(ctx context.Context, op string, r RemoteCommand) (int, error) {
+func (c *Client) RunControl(ctx context.Context, op string, r Command) (int, error) {
 	remoteCmd, err := BuildCommand(r)
 	if err != nil {
 		return ExitClientFailure, &Error{Kind: ClientFailure, Op: op, Host: c.Host, Err: err}
@@ -310,7 +310,7 @@ func (c *Client) RunControl(ctx context.Context, op string, r RemoteCommand) (in
 // probe runs before the user's requested command.
 func (c *Client) probe(ctx context.Context, remoteCmd string) (string, int, error) {
 	var stdout, stderr strings.Builder
-	code, err := c.runControlCommand(ctx, "probe", remoteCmd, RemoteCommand{
+	code, err := c.runControlCommand(ctx, "probe", remoteCmd, Command{
 		Stdout: &stdout,
 		Stderr: &stderr,
 	})
@@ -328,7 +328,7 @@ func (c *Client) probe(ctx context.Context, remoteCmd string) (string, int, erro
 // attempted.
 func (c *Client) runControl(ctx context.Context, op, remoteCmd string) error {
 	var stderr strings.Builder
-	code, err := c.runControlCommand(ctx, op, remoteCmd, RemoteCommand{
+	code, err := c.runControlCommand(ctx, op, remoteCmd, Command{
 		Stderr: &stderr,
 	})
 	if err != nil {
@@ -345,7 +345,7 @@ func (c *Client) runControl(ctx context.Context, op, remoteCmd string) error {
 	return nil
 }
 
-func (c *Client) runControlCommand(ctx context.Context, op, remoteCmd string, r RemoteCommand) (int, error) {
+func (c *Client) runControlCommand(ctx context.Context, op, remoteCmd string, r Command) (int, error) {
 	code, err := c.runner().Run(ctx, exec.Cmd{
 		Argv:   c.SSHArgs(remoteCmd),
 		Stdin:  r.Stdin,

@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/L3DigitalNet/remote-execution/internal/shell"
@@ -14,8 +14,8 @@ import (
 // safely: empty argv, or an environment name that is not a POSIX shell name.
 var ErrInvalidCommand = errors.New("remote: invalid remote command")
 
-// RemoteCommand describes one command to execute on the remote host.
-type RemoteCommand struct {
+// Command describes one command to execute on the remote host.
+type Command struct {
 	// Dir is the absolute remote working directory. Empty means the login
 	// directory chosen by the remote shell.
 	Dir string
@@ -53,7 +53,7 @@ type RemoteCommand struct {
 //
 // Every interpolated value — directory, environment values, and each argv
 // element — is quoted by internal/shell. Nothing reaches the remote shell raw.
-func BuildCommand(r RemoteCommand) (string, error) {
+func BuildCommand(r Command) (string, error) {
 	if len(r.Argv) == 0 {
 		return "", fmt.Errorf("%w: empty argv", ErrInvalidCommand)
 	}
@@ -87,7 +87,7 @@ const redactedValue = "<redacted>"
 // environment value replaced by a placeholder, so a troubleshooting message can
 // still show the shape of the invocation (directory, assignment names, argv)
 // without disclosing a single secret.
-func redactedCommand(r RemoteCommand) string {
+func redactedCommand(r Command) string {
 	safe := r
 	safe.Env = make(map[string]string, len(r.Env))
 	for name := range r.Env {
@@ -122,7 +122,7 @@ func (e *redactedError) Unwrap() error { return e.err }
 // invocation is exactly the string BuildCommand produced. Without this, every
 // failed run with `--env` or `[env]` set would write those values into the
 // diagnostic and into .rexec/last-run.log.
-func redactEnvValues(err error, r RemoteCommand, remoteCmd string) error {
+func redactEnvValues(err error, r Command, remoteCmd string) error {
 	if err == nil || len(r.Env) == 0 {
 		return err
 	}
@@ -141,7 +141,7 @@ func sortedNames(env map[string]string) []string {
 	for name := range env {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
 }
 

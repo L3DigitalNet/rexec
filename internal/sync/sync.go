@@ -239,7 +239,7 @@ func (s *Syncer) Converge(ctx context.Context) (int, error) {
 
 	// The initial pass is not itemized: it is expected to transfer a lot, and
 	// its report would say nothing about stability anyway.
-	_, err := s.push(ctx, false)
+	_, err := s.push(ctx, false /* itemize */)
 	passes++
 	if err != nil {
 		return passes, err
@@ -258,7 +258,7 @@ func (s *Syncer) Converge(ctx context.Context) (int, error) {
 	partials := 0
 	var last passResult
 	for range budget {
-		last, err = s.push(ctx, true)
+		last, err = s.push(ctx, true /* itemize */)
 		passes++
 		if err != nil {
 			return passes, err

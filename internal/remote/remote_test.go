@@ -395,7 +395,7 @@ func TestRunClassification(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeRunner{responses: []response{tc.resp}}
-			code, err := testClient(f).Run(context.Background(), RemoteCommand{
+			code, err := testClient(f).Run(context.Background(), Command{
 				Dir:  "/remote/ws",
 				Argv: []string{"make", "test"},
 			})
@@ -452,7 +452,7 @@ func TestRunControlClassification(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeRunner{responses: []response{tc.resp}}
-			code, err := testClient(f).RunControl(context.Background(), "probe", RemoteCommand{
+			code, err := testClient(f).RunControl(context.Background(), "probe", Command{
 				Argv: []string{"command", "-v", "rsync"},
 			})
 			if code != tc.wantCode {
@@ -474,7 +474,7 @@ func TestRunControlClassification(t *testing.T) {
 
 func TestRunControlRejectsInvalidCommandBeforeSSH(t *testing.T) {
 	f := &fakeRunner{}
-	code, err := testClient(f).RunControl(context.Background(), "probe", RemoteCommand{})
+	code, err := testClient(f).RunControl(context.Background(), "probe", Command{})
 	if code != ExitClientFailure || KindOf(err) != ClientFailure {
 		t.Fatalf("RunControl() = (%d, %v), want (%d, ClientFailure)", code, err, ExitClientFailure)
 	}
@@ -494,7 +494,7 @@ func TestRunKeepsEnvironmentValuesOutOfLogsAndDiagnostics(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(prev) })
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 
-	rc := RemoteCommand{
+	rc := Command{
 		Dir:  "/remote/ws",
 		Env:  map[string]string{"SECRET": secret, "TOKEN": secret},
 		Argv: []string{"make", "test"},
@@ -552,7 +552,7 @@ func TestRunErrorUnchangedWithoutEnvironment(t *testing.T) {
 
 	cause := &exec.StartError{Argv: []string{"ssh", "worker", "cd '/ws' && make"}, Err: errors.New("not found")}
 	f := &fakeRunner{responses: []response{{code: exec.ExitStartFailure, err: cause}}}
-	_, err := testClient(f).Run(context.Background(), RemoteCommand{Dir: "/ws", Argv: []string{"make"}})
+	_, err := testClient(f).Run(context.Background(), Command{Dir: "/ws", Argv: []string{"make"}})
 	var re *Error
 	if !errors.As(err, &re) || re.Err.Error() != cause.Error() {
 		t.Fatalf("err = %v, want the exec error verbatim", err)
@@ -568,7 +568,7 @@ func TestRedactedCommandRejectsUnbuildableRequest(t *testing.T) {
 
 	// An invalid environment name cannot round-trip through BuildCommand; the
 	// helper must still not return anything derived from the values.
-	got := redactedCommand(RemoteCommand{Argv: []string{"make"}, Env: map[string]string{"not a name": "s3cr3t"}})
+	got := redactedCommand(Command{Argv: []string{"make"}, Env: map[string]string{"not a name": "s3cr3t"}})
 	if got != redactedValue {
 		t.Fatalf("redactedCommand() = %q, want %q", got, redactedValue)
 	}
@@ -578,7 +578,7 @@ func TestRunStreamsAndForwardsStdin(t *testing.T) {
 	f := &fakeRunner{responses: []response{{stdout: "out", stderr: "err"}}}
 	var stdout, stderr strings.Builder
 	stdin := strings.NewReader("input")
-	if _, err := testClient(f).Run(context.Background(), RemoteCommand{
+	if _, err := testClient(f).Run(context.Background(), Command{
 		Dir:    "/remote/ws",
 		Argv:   []string{"cat"},
 		Stdin:  stdin,
@@ -598,7 +598,7 @@ func TestRunStreamsAndForwardsStdin(t *testing.T) {
 
 func TestRunRejectsEmptyArgv(t *testing.T) {
 	f := &fakeRunner{}
-	code, err := testClient(f).Run(context.Background(), RemoteCommand{Dir: "/x"})
+	code, err := testClient(f).Run(context.Background(), Command{Dir: "/x"})
 	if KindOf(err) != ClientFailure || !errors.Is(err, ErrInvalidCommand) {
 		t.Fatalf("err = %v, want ClientFailure wrapping ErrInvalidCommand", err)
 	}
@@ -914,7 +914,7 @@ func TestRunTransportFailureStillClaimsUnknownCompletion(t *testing.T) {
 	}
 	for _, resp := range responses {
 		f := &fakeRunner{responses: []response{resp}}
-		code, err := testClient(f).Run(context.Background(), RemoteCommand{Dir: "/ws", Argv: []string{"make"}})
+		code, err := testClient(f).Run(context.Background(), Command{Dir: "/ws", Argv: []string{"make"}})
 		if code != ExitTransportAfterStart || !IsTransportFailure(err) {
 			t.Fatalf("Run() = (%d, %v), want (%d, TransportAfterStart)", code, err, ExitTransportAfterStart)
 		}

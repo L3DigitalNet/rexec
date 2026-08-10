@@ -38,7 +38,6 @@ import (
 	"fmt"
 	"io"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/L3DigitalNet/remote-execution/internal/config"
@@ -323,7 +322,7 @@ func RequirementsFrom(cfg config.ProvisionConfig, dirs ...string) (Requirements,
 	for name := range cfg.Tools {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	if err := ValidateNames(names); err != nil {
 		return Requirements{}, err
 	}

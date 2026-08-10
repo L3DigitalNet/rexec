@@ -15,22 +15,22 @@ import (
 func TestBuildCommand(t *testing.T) {
 	tests := []struct {
 		name string
-		cmd  RemoteCommand
+		cmd  Command
 		want string
 	}{
 		{
 			name: "argv only",
-			cmd:  RemoteCommand{Argv: []string{"make", "test"}},
+			cmd:  Command{Argv: []string{"make", "test"}},
 			want: `make test`,
 		},
 		{
 			name: "directory prefix",
-			cmd:  RemoteCommand{Dir: "/srv/rexec/ws/repo", Argv: []string{"ls"}},
+			cmd:  Command{Dir: "/srv/rexec/ws/repo", Argv: []string{"ls"}},
 			want: `cd /srv/rexec/ws/repo && ls`,
 		},
 		{
 			name: "environment is sorted for stable output",
-			cmd: RemoteCommand{
+			cmd: Command{
 				Dir:  "/w",
 				Env:  map[string]string{"UV_CACHE_DIR": "/c/uv", "REXEC_JOBS": "16"},
 				Argv: []string{"uv", "run", "pytest"},
@@ -39,22 +39,22 @@ func TestBuildCommand(t *testing.T) {
 		},
 		{
 			name: "empty argument survives",
-			cmd:  RemoteCommand{Argv: []string{"echo", ""}},
+			cmd:  Command{Argv: []string{"echo", ""}},
 			want: `echo ''`,
 		},
 		{
 			name: "metacharacters in arguments are inert",
-			cmd:  RemoteCommand{Argv: []string{"echo", "a; rm -rf /", "$(id)", "`id`", "x|y", "*"}},
+			cmd:  Command{Argv: []string{"echo", "a; rm -rf /", "$(id)", "`id`", "x|y", "*"}},
 			want: `echo 'a; rm -rf /' '$(id)' '` + "`id`" + `' 'x|y' '*'`,
 		},
 		{
 			name: "embedded single quote in argument",
-			cmd:  RemoteCommand{Argv: []string{"echo", "it's"}},
+			cmd:  Command{Argv: []string{"echo", "it's"}},
 			want: `echo 'it'\''s'`,
 		},
 		{
 			name: "environment value with metacharacters is quoted",
-			cmd: RemoteCommand{
+			cmd: Command{
 				Env:  map[string]string{"X": "a b; rm -rf / '$(id)'"},
 				Argv: []string{"env"},
 			},
@@ -62,12 +62,12 @@ func TestBuildCommand(t *testing.T) {
 		},
 		{
 			name: "empty environment value",
-			cmd:  RemoteCommand{Env: map[string]string{"X": ""}, Argv: []string{"env"}},
+			cmd:  Command{Env: map[string]string{"X": ""}, Argv: []string{"env"}},
 			want: `X='' env`,
 		},
 		{
 			name: "directory with spaces and quotes",
-			cmd:  RemoteCommand{Dir: "/srv/it's here", Argv: []string{"pwd"}},
+			cmd:  Command{Dir: "/srv/it's here", Argv: []string{"pwd"}},
 			want: `cd '/srv/it'\''s here' && pwd`,
 		},
 	}
@@ -88,15 +88,15 @@ func TestBuildCommand(t *testing.T) {
 func TestBuildCommandRejects(t *testing.T) {
 	tests := []struct {
 		name string
-		cmd  RemoteCommand
+		cmd  Command
 	}{
-		{name: "empty argv", cmd: RemoteCommand{Dir: "/w"}},
-		{name: "empty env name", cmd: RemoteCommand{Env: map[string]string{"": "v"}, Argv: []string{"x"}}},
-		{name: "env name with equals", cmd: RemoteCommand{Env: map[string]string{"A=B": "v"}, Argv: []string{"x"}}},
-		{name: "env name with space", cmd: RemoteCommand{Env: map[string]string{"A B": "v"}, Argv: []string{"x"}}},
-		{name: "env name starting with digit", cmd: RemoteCommand{Env: map[string]string{"1A": "v"}, Argv: []string{"x"}}},
-		{name: "env name with metacharacter", cmd: RemoteCommand{Env: map[string]string{"A;id": "v"}, Argv: []string{"x"}}},
-		{name: "env name with dash", cmd: RemoteCommand{Env: map[string]string{"A-B": "v"}, Argv: []string{"x"}}},
+		{name: "empty argv", cmd: Command{Dir: "/w"}},
+		{name: "empty env name", cmd: Command{Env: map[string]string{"": "v"}, Argv: []string{"x"}}},
+		{name: "env name with equals", cmd: Command{Env: map[string]string{"A=B": "v"}, Argv: []string{"x"}}},
+		{name: "env name with space", cmd: Command{Env: map[string]string{"A B": "v"}, Argv: []string{"x"}}},
+		{name: "env name starting with digit", cmd: Command{Env: map[string]string{"1A": "v"}, Argv: []string{"x"}}},
+		{name: "env name with metacharacter", cmd: Command{Env: map[string]string{"A;id": "v"}, Argv: []string{"x"}}},
+		{name: "env name with dash", cmd: Command{Env: map[string]string{"A-B": "v"}, Argv: []string{"x"}}},
 	}
 
 	for _, tc := range tests {
@@ -110,7 +110,7 @@ func TestBuildCommandRejects(t *testing.T) {
 }
 
 func TestBuildCommandAcceptsUnderscoreNames(t *testing.T) {
-	got, err := BuildCommand(RemoteCommand{
+	got, err := BuildCommand(Command{
 		Env:  map[string]string{"_X9": "v"},
 		Argv: []string{"x"},
 	})
@@ -148,17 +148,17 @@ func TestRunThroughRealShell(t *testing.T) {
 
 	tests := []struct {
 		name string
-		cmd  RemoteCommand
+		cmd  Command
 		want string
 	}{
 		{
 			name: "argument boundaries and metacharacters preserved",
-			cmd:  RemoteCommand{Argv: []string{"printf", "[%s]", "a b", "$(id)", "it's", ""}},
+			cmd:  Command{Argv: []string{"printf", "[%s]", "a b", "$(id)", "it's", ""}},
 			want: `[a b][$(id)][it's][]`,
 		},
 		{
 			name: "environment reaches the command",
-			cmd: RemoteCommand{
+			cmd: Command{
 				Env:  map[string]string{"REXEC_JOBS": "16", "ODD": "a b'c"},
 				Argv: []string{"sh", "-c", `printf '%s|%s' "$REXEC_JOBS" "$ODD"`},
 			},
@@ -166,7 +166,7 @@ func TestRunThroughRealShell(t *testing.T) {
 		},
 		{
 			name: "working directory applied",
-			cmd:  RemoteCommand{Dir: "/", Argv: []string{"pwd"}},
+			cmd:  Command{Dir: "/", Argv: []string{"pwd"}},
 			want: "/\n",
 		},
 	}
@@ -196,7 +196,7 @@ func TestRunThroughRealShellPropagatesExitCode(t *testing.T) {
 		t.Skip("no POSIX shell available")
 	}
 	var out, errOut strings.Builder
-	code, err := testClient(shRunner{}).Run(context.Background(), RemoteCommand{
+	code, err := testClient(shRunner{}).Run(context.Background(), Command{
 		Argv:   []string{"sh", "-c", "exit 7"},
 		Stdout: &out,
 		Stderr: &errOut,
@@ -340,7 +340,7 @@ func TestRunReportsLocallyKilledSSHAsTransportFailure(t *testing.T) {
 		t.Skip("no POSIX shell available")
 	}
 
-	code, err := testClient(killedRunner{}).Run(context.Background(), RemoteCommand{
+	code, err := testClient(killedRunner{}).Run(context.Background(), Command{
 		Dir:  "/remote/ws",
 		Argv: []string{"make", "test"},
 	})

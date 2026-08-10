@@ -162,7 +162,7 @@ func (a *app) paths(ctx context.Context) (remotePaths, error) {
 // propagate, unlike the requested command.
 func (a *app) remoteOutput(ctx context.Context, argv []string) (string, error) {
 	var stdout, stderr strings.Builder
-	code, err := a.client.RunControl(ctx, "probe", remote.RemoteCommand{
+	code, err := a.client.RunControl(ctx, "probe", remote.Command{
 		Argv:   argv,
 		Stdout: &stdout,
 		Stderr: &stderr,
@@ -185,7 +185,7 @@ func (a *app) remoteOutput(ctx context.Context, argv []string) (string, error) {
 // `test -w`). Only a transport or client failure is an error.
 func (a *app) remoteStatus(ctx context.Context, argv []string) (int, string, error) {
 	var stdout, stderr strings.Builder
-	code, err := a.client.RunControl(ctx, "probe", remote.RemoteCommand{
+	code, err := a.client.RunControl(ctx, "probe", remote.Command{
 		Argv:   argv,
 		Stdout: &stdout,
 		Stderr: &stderr,

@@ -166,7 +166,7 @@ func runRemote(ctx context.Context, a *app, inv invocation, argv []string, rec *
 	slog.Info("executing remotely", "host", a.cfg.Host, "dir", paths.WorkDir, "argv", final, "jobs", jobs)
 
 	execStart := time.Now()
-	code, runErr := a.client.Run(ctx, remote.RemoteCommand{
+	code, runErr := a.client.Run(ctx, remote.Command{
 		Dir:    paths.WorkDir,
 		Env:    env,
 		Argv:   final,
@@ -258,7 +258,7 @@ func transform(ctx context.Context, a *app, inv invocation, argv []string, jobs 
 func probeXdist(ctx context.Context, a *app, probe []string, paths remotePaths, env map[string]string) bool {
 	// Probe output is discarded rather than streamed: the caller's streams
 	// belong exclusively to the requested command (spec §11.6).
-	code, err := a.client.Run(ctx, remote.RemoteCommand{
+	code, err := a.client.Run(ctx, remote.Command{
 		Dir:    paths.WorkDir,
 		Env:    env,
 		Argv:   probe,
