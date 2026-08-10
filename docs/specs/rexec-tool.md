@@ -27,6 +27,10 @@ related:
 | Version | Date | Author | Change |
 | --- | --- | --- | --- |
 | 0.1 | 2026-08-09 | Codex | Initial formal specification derived from the approved LXC toolchain design and the implemented v0.1 contract. |
+| 0.2 | 2026-08-10 | Codex | Resolve exit-status collisions and `.rexecignore` migration; make retained CLI, process, cancellation, redaction, rollout, and acceptance contracts explicit. |
+| 0.3 | 2026-08-10 | Codex | Pin mise v2026.8.3, align core/backend declaration grammar, and close residual CLI, pull-cancellation, migration, and acceptance ambiguity. |
+| 0.4 | 2026-08-10 | Codex | Specify cancellation statuses, SSH schema/defaults, job precedence, and management mutation boundaries; align the worker-owned mise pin. |
+| 0.5 | 2026-08-10 | Codex | Bound SSH controls, align effective transport acceptance, and make cancellation state and verification explicit. |
 
 This specification is living until approved. Post-approval changes require a revision row and owner approval when they affect scope or behavior.
 
@@ -79,7 +83,7 @@ The target release makes remote intent and repository requirements unambiguous. 
 
 ### 3.1 Current State
 
-Released `rexec` v0.1.3 is a compiled Go CLI with twelve internal packages. It supports SSH/rsync execution, local fallback, optional user and repository configuration, Fedora and Debian package setup, CPU-aware command rewriting, explicit artifact pulls, cleanup, diagnostics, and correlated history. The live target is the Debian 13 `rexec` worker. This behavior remains deployed until the hard-cut release is installed.
+Released `rexec` v0.1.3 is a compiled Go CLI with eleven internal packages. It supports SSH/rsync execution, local fallback, optional user and repository configuration, Fedora and Debian package setup, CPU-aware command rewriting, explicit artifact pulls, cleanup, diagnostics, and correlated history. The live target is the Debian 13 `rexec` worker. This behavior remains deployed until the hard-cut release is installed.
 
 ### 3.2 Target State
 
@@ -109,8 +113,8 @@ The hard-cut release, expected to be v0.2.0, removes local execution and layered
 | ID | Goal | Success Signal | Achieved By |
 | --- | --- | --- | --- |
 | G-001 | Make every explicit invocation remote and environment-deterministic. | A valid invocation either starts remotely under the declared environment or fails before command start. | FR-001, FR-005, FR-006, NFR-002 |
-| G-002 | Support common and niche exact-version tools without a rexec-owned catalog. | Backend-qualified declarations converge and activate through the pinned worker mise contract. | FR-004, IR-002, IR-003 |
-| G-003 | Preserve authoritative local work and observable remote execution. | Dirty/untracked files, deletions, cwd, streams, status, and explicit pulls behave as specified. | FR-007 through FR-013 |
+| G-002 | Support common and niche exact-version tools without a rexec-owned catalog. | Core and backend-qualified declarations converge and activate through the pinned worker mise contract. | FR-004, IR-002, IR-003 |
+| G-003 | Preserve authoritative local work and observable remote execution. | Dirty/untracked files, deletions, cwd, streams, status, explicit pulls, and caller-authoritative CPU use behave as specified. | FR-007 through FR-013, FR-018 |
 | G-004 | Make readiness and limitations truthful. | Checks distinguish tools, project dependencies, and absent Git context. | FR-014 through FR-017 |
 
 > §5 is omitted at the Standard profile because the single-user tool has no additional stakeholder roles.
@@ -120,7 +124,8 @@ The hard-cut release, expected to be v0.2.0, removes local execution and layered
 | Term | Definition | Notes / Not to be confused with |
 | --- | --- | --- |
 | Command start | The point at which the user's requested process may have begun on the worker. | Baseline checks, convergence, and synchronization are pre-command phases. |
-| Exact tool declaration | A backend-qualified tool identity plus one immutable version and required verification metadata. | Floating channels and ranges are invalid. |
+| Command outcome reason | The correlated record classification that states whether a returned status came from the requested command or from a rexec failure. | Required to disambiguate numeric status collisions; the POSIX status alone is not globally unique. |
+| Exact tool declaration | An unqualified pinned-mise core tool name or an explicitly backend-qualified non-core identity, plus one immutable version and required verification metadata. | Floating channels, ranges, and registry shorthand for non-core tools are invalid. |
 | Project requirement | A workspace-relative path whose presence indicates project dependencies are ready. | Its remedy is display-only text, never executable configuration. |
 | Root configuration | The regular `.rexec.toml` found at the discovered Git root. | No parent, user, or implicit configuration participates. |
 | Workspace | The worker-side mirror and mutable project state derived from stable local repository identity. | It excludes Git metadata and shared immutable tool installations. |
@@ -133,51 +138,51 @@ The hard-cut release, expected to be v0.2.0, removes local execution and layered
 | --- | --- | --- | --- | --- |
 | FR-001 | The system shall reject invocation outside a Git worktree, with no requested command started. | Repository identity and root configuration are mandatory. | An invocation from a non-worktree returns a classified client error without SSH command execution. | Must |
 | FR-002 | The system shall require `.rexec.toml` to be a regular file at the discovered Git root. | Repository intent must be explicit and local to the authority boundary. | Missing, parent-only, user-only, or symlinked configuration is rejected; dirty or untracked regular configuration is accepted. | Must |
-| FR-003 | The system shall validate the declared schema and reject unsupported versions, unknown unsafe structure, floating tool versions, incomplete tool metadata, escaping project paths, and invalid sync or pull paths before remote mutation. | Invalid intent must fail closed. | Table-driven tests cover each rejected class and prove that no setup or command phase starts. | Must |
-| FR-004 | The system shall resolve each backend-qualified `[tools]` declaration to one exact environment request, including required ecosystem runtime dependencies. | Niche tools need deterministic, conflict-free selection. | Core, Aqua, GitHub, Cargo, npm, pipx, Go, gem, and HTTP examples either resolve deterministically or return a declaration-specific validation error. | Must |
+| FR-003 | The system shall validate the declared schema and reject unsupported versions, unknown unsafe structure, floating tool versions, incomplete tool metadata, escaping project paths, invalid sync or pull paths, legacy configuration, and any root `.rexecignore` before remote mutation. A legacy or `.rexecignore` rejection shall name the offending file/key and the schema-1 migration target; doctor shall report an existing user configuration as present but inactive. | Invalid or obsolete intent must fail closed without silently changing exclusions or authority. | Every rejected class returns an actionable validation error before SSH, rsync, setup, or command execution; a `.rexecignore` fixture names `[sync].exclude`, and an inactive user-config fixture is reported without contributing values. | Must |
+| FR-004 | The system shall resolve each `[tools]` declaration to one exact environment request, including required ecosystem runtime dependencies. Pinned-mise core tools use their documented unqualified names; Aqua, GitHub, Cargo, npm, pipx, Go-module, gem, and HTTP tools use explicit backend-qualified identities. | Common runtimes must follow the pinned core grammar while niche tools need deterministic backend selection. | Every documented core name resolves only to its v2026.8.3 core backend; each supported qualified backend resolves deterministically; registry shorthand, floating versions, missing runtime dependencies, and unsupported identities return a declaration-specific validation error. | Must |
 | FR-005 | The system shall validate the worker baseline and compatible pinned mise contract, then converge the complete declared tool set before synchronization and command start. | Every command needs one validated environment. | A cold invocation installs and validates all missing tools; a warm invocation performs no shared-store mutation. | Must |
-| FR-006 | The system shall never execute the requested command locally or automatically retry it after a remote failure. | Execution location and side effects must be unambiguous. | Offline, convergence, sync, command, transport, and pull tests show zero local command starts. | Must |
-| FR-007 | The system shall derive a stable remote workspace identity from the repository and local source-host identity without exposing an unsafe path. | Mirrors must be reusable and collision-resistant. | Equivalent invocations map to the same contained path; distinct authorities do not collide in tested cases. | Must |
-| FR-008 | The system shall synchronize saved tracked, modified, and untracked source content as a stable delta while excluding `.git` and mandatory local/platform-specific state. | The remote command must see the current saved worktree without treating Git as transport. | Dirty-file, untracked-file, deletion, exclusion, and unstable-tree tests match the final remote mirror. | Must |
+| FR-006 | The system shall never execute the requested command locally or automatically retry it after a remote failure. | Execution location and side effects must be unambiguous. | Offline, convergence, sync, command, transport, and pull failures produce zero local starts and end in the specified classified phase/outcome. | Must |
+| FR-007 | The system shall derive a stable remote workspace identity from the canonical repository root and the unsanitized local source-host identity without exposing an unsafe path. | Mirrors must be reusable and collision-resistant. | Repeated invocations for the same canonical root/host map to one contained path; a different canonical root or unsanitized host maps to a different tested identity. | Must |
+| FR-008 | The system shall synchronize saved tracked, modified, and untracked source content as a stable delta while excluding `.git/`, the repository-local rexec record directory, compiled platform-specific defaults, and schema-1 `[sync].exclude` entries. `.rexecignore` is not a target input and blocks migration under FR-003. | The remote command must see the current saved worktree without treating Git as transport or silently weakening prior exclusions. | The final remote mirror contains saved dirty/untracked content and deletions, omits every mandatory/configured exclusion, and no unstable source snapshot reaches command start. | Must |
 | FR-009 | The system shall preserve the caller's repository-relative working directory on the worker. | Subdirectory commands must retain their context. | A nested invocation observes the equivalent remote directory. | Must |
-| FR-010 | The system shall stream remote standard output and error, forward supported cancellation signals, and return the requested command's exit status when representable and unreserved. | Interactive callers need transparent process behavior. | Integration tests cover interleaved output, non-zero status, and cancellation. | Must |
+| FR-010 | The system shall forward standard input in argv and `--shell` modes, stream remote standard output/error, honor supported cancellation in every phase, and return the requested command's representable exit status unchanged except for the pull-only outcome governed by FR-013. Setup shall request a TTY only when stdin is a terminal; unattended setup shall use no TTY and fail fast rather than prompt indefinitely. | Interactive and piped callers need transparent, interruptible process behavior. | Piped bytes arrive unchanged; interleaved output is preserved; caller cancellation terminates validation, cold-lock wait, convergence, sync, command, or pull promptly with the recorded phase; non-zero command status passes through unchanged; setup TTY allocation follows stdin mode. | Must |
 | FR-011 | The system shall classify transport loss after possible command start as completion unknown and shall not pull artifacts or rerun the command. | Duplicate side effects and misleading artifacts must be prevented. | A killed SSH transport yields the reserved completion-unknown outcome and one correlated diagnostic. | Must |
 | FR-012 | The system shall pull only explicitly requested workspace-relative artifacts after a completed remote command. | Remote state is cache unless deliberately retrieved. | Valid files/directories are copied; traversal, reserved roots, and symlink escapes are rejected. | Must |
-| FR-013 | The system shall preserve the remote command's failure status when artifact retrieval also fails and shall use a distinct client status when only retrieval fails. | The primary failure must not be hidden. | Combined and pull-only failure tests assert status and diagnostics. | Must |
+| FR-013 | The system shall preserve the remote command's failure status when artifact retrieval fails or is cancelled and shall use client status `24` when retrieval alone fails or is cancelled after command success. Pull cancellation records `pull_cancelled`; already created or overwritten local artifact bytes remain for explicit caller inspection and are never deleted automatically. | The primary failure must not be hidden and local source must not be destructively rolled back. | Command failure plus pull failure/cancellation returns the command status and both reasons; pull-only failure/cancellation returns `24` and its pull reason; pre-existing unrelated local files remain unchanged and any partial requested artifact is reported rather than silently removed. | Must |
 | FR-014 | The system shall report missing `[project.requirements]` paths in `doctor` and `setup --check`, displaying the configured remedy without parsing or executing it. | Tool readiness must not imply project dependency readiness. | Missing and present paths produce truthful read-only results; remedy bytes never reach a shell. | Must |
-| FR-015 | The system shall state in help and doctor that remote Git metadata is absent and shall warn on a direct Git command without blocking context-free Git invocations. | Known Git limitations must be visible. | Help/doctor assertions and direct `git --version` execution demonstrate the boundary. | Must |
-| FR-016 | The system shall provide `config init`, `config show`, `setup`, `setup --check`, `setup --upgrade`, `doctor`, `sync`, `path`, and workspace-scoped `clean` operations under the target contract. | Users need explicit lifecycle and diagnostic controls. | CLI contract tests cover help, arguments, mutation boundaries, and effective output. | Must |
+| FR-015 | The system shall state in help and doctor that remote Git metadata is absent and shall warn on a direct Git command without blocking context-free Git invocations. | Known Git limitations must be visible. | Help and doctor name the absent metadata boundary; a direct `git --version` emits the contextual warning, executes remotely, and returns Git's status; no warning claims shell/indirect Git detection. | Must |
+| FR-016 | The system shall provide `config init`, `config show`, `setup`, `setup --check`, `setup --upgrade`, `doctor`, `sync`, `path`, and workspace-scoped `clean` operations under the target contract. `config init` writes only root `.rexec.toml` and replaces an existing file only with `--force`; `config show` and `path` are read-only and perform no local or remote mutation. | Users need explicit lifecycle and diagnostic controls. | Each operation accepts only IR-001 arguments, performs only its stated mutation class, and emits effective output consistent with schema-1 defaults; help and dispatch expose the same operation set. | Must |
 | FR-017 | The system shall report which declared project dependency roots cleanup will require the user to recreate. | Cleanup consequences must be known before mutation. | Dry diagnostic output identifies affected roots and remedies; cleanup never executes remedies. | Must |
-| FR-018 | The system shall expose the detected worker logical CPU count as `REXEC_JOBS` and narrowly add supported concurrency flags only when the caller supplied no equivalent setting. | Remote compute should be usable without overriding caller intent. | Make, CMake, pytest, Go, Cargo, explicit-flag, and unknown-command tests cover the policy. | Must |
+| FR-018 | The system shall derive the effective job count using `--jobs` over `[execution].jobs` over detected worker logical CPUs, export a positive result as `REXEC_JOBS`, and narrowly add supported concurrency flags only when the caller supplied no equivalent setting. `--no-auto-parallel` suppresses argv rewriting but not a known positive `REXEC_JOBS`; failed CPU detection with no explicit/configured count leaves the variable unset and disables rewriting, and failed xdist detection disables only pytest rewriting. | Remote compute should be usable without overriding caller intent or turning optional probes into command failures. | `make`/`gmake`/`ninja` receive `-j N`; `cmake --build` receives `--parallel N`; supported pytest forms receive `-n N` only when xdist is confirmed. Explicit equivalent settings remain byte-for-byte caller-authoritative. Go, Cargo, unknown commands, disabled rewriting, and pytest without confirmed xdist receive no argv rewrite; the precedence and probe-failure matrix produces the stated environment. | Must |
 
 ### 7.2 Non-Functional Requirements
 
 | ID | Category | Requirement | Measurement / Acceptance Criteria | Priority |
 | --- | --- | --- | --- | --- |
-| NFR-001 | Integrity | The system shall use argument-safe process invocation and validated contained paths at every SSH, rsync, pull, cleanup, and tool declaration boundary. | Unit and integration tests cover hostile arguments, newlines, traversal, symlink escape, and shell metacharacters. | Must |
-| NFR-002 | Reliability | The system shall maintain a strict pre-command/possible-start/completed phase boundary for every outcome. | Every fault-injection case maps to one phase and never duplicates command execution. | Must |
-| NFR-003 | Concurrency | The system shall prevent overlapping synchronization or command operations from corrupting one workspace while allowing independent workspaces and warm tool activations to proceed concurrently. | Race-enabled tests and concurrent integration cases pass without mirror or record corruption. | Must |
-| NFR-004 | Observability | The system shall create correlated phase history and append-only diagnostics without recording secret values or environment contents. | Success, configuration, sync, transport, command, and pull cases produce bounded correlated records; redaction tests pass. | Must |
-| NFR-005 | Portability | The client shall run on supported Linux and macOS architectures while targeting a POSIX/Linux worker. | Release builds and smoke tests cover the supported artifact matrix. | Should |
-| NFR-006 | Performance | A warm invocation shall perform delta synchronization and shall not reinstall already validated exact tools. | Repeated integration runs show no tool-store mutation and only changed source transfers. | Must |
+| NFR-001 | Integrity | The system shall use argument-safe process invocation and validated contained paths at every SSH, rsync, pull, cleanup, and tool declaration boundary. | Hostile arguments/newlines/metacharacters remain one intended argv/data value; traversal and symlink escapes fail before out-of-root read, write, delete, or activation. | Must |
+| NFR-002 | Reliability | The system shall maintain a strict pre-command/possible-start/completed phase boundary for every outcome and honor caller cancellation in all phases. Cold-lock waiting is visible and continues until the lock is acquired or the caller cancels; a failed convergence is not automatically retried within the invocation. | Every injected fault/cancellation maps to one phase, releases owned locks safely, exposes no invalid tool identity, and never duplicates command execution. | Must |
+| NFR-003 | Concurrency | The system shall prevent overlapping synchronization or command operations from corrupting one workspace while allowing independent workspaces and warm tool activations to proceed concurrently. | Deterministically overlapped same-workspace operations serialize without mirror/record corruption, while independent workspaces and a warm activation make progress. | Must |
+| NFR-004 | Observability | The system shall create correlated phase history and append-only diagnostics without recording secret values, environment contents, caller argument values, `--shell` source, `--env` values, command output, or opaque errors that may embed them. Persisted command identity is limited to executable identity plus a redaction marker. | Every phase produces one correlated safe classification; distinctive secret markers in argv, shell source, environment values, output, and wrapped errors appear in neither persistent record. | Must |
+| NFR-005 | Portability | The client shall run on supported Linux and macOS architectures while targeting a POSIX/Linux worker. | Every declared release artifact builds and starts on its named OS/architecture and completes the documented smoke contract against a compatible worker. | Should |
+| NFR-006 | Performance | A warm invocation shall perform delta synchronization and shall not reinstall already validated exact tools. | A repeated unchanged invocation leaves the shared tool store byte/state-identical and transfers no unchanged source content; a changed invocation transfers only its delta. | Must |
 
 ### 7.3 Interface Requirements
 
 | ID | Interface | Requirement | Contract / Format | Acceptance Criteria |
 | --- | --- | --- | --- | --- |
-| IR-001 | CLI execution | The system shall accept `rexec -- command [args...]` and `rexec --shell expression`; `--local`, `--remote-only`, and automatic fallback controls shall not exist. | POSIX argv for direct mode; one explicit shell expression for shell mode. | Generated help, parser tests, and command integration agree. |
-| IR-002 | Root configuration | The system shall accept one schema-versioned TOML file containing `[remote]`, `[tools]`, `[provision.debian]`, `[project.requirements]`, environment, sync, logging, and execution declarations. | `.rexec.toml`, schema `1`; unspecified operational values use schema-compatible compiled defaults shown by `config show`. | Valid fixtures round-trip to effective configuration; unsupported or duplicate authority is rejected. |
-| IR-003 | Tool declarations | The system shall accept backend-qualified mise identifiers with exact versions and backend-specific source/integrity fields. | Validated subset of the pinned mise contract; HTTP artifacts require checksum metadata. | Contract fixtures cover each supported backend and invalid floating/incomplete cases. |
-| IR-004 | Transport | The system shall call system OpenSSH using the configured alias and rsync over SSH without interpreting SSH endpoint details itself. | SSH alias is the only rexec-owned destination field. | Fake-process tests assert argv; live smoke proves alias resolution. |
-| IR-005 | Process result | The system shall stream bytes and reserve documented client exit statuses that do not collide with pass-through command outcomes. | CLI exit-code table and diagnostic reason taxonomy are authoritative release documentation. | Tests cover every reserved class and representative pass-through statuses. |
+| IR-001 | CLI execution | The system shall accept `rexec -- command [args...]` and `rexec --shell expression`. Run mode retains `--jobs`, `--no-auto-parallel`, repeatable `--env`, repeatable `--pull`, `--no-wait`, and `--version`. `-v`, `-vv`, and `-h`/`--help` are global and valid in run mode and on every subcommand. Subcommands retain `setup --check/--upgrade`, `sync --no-wait`, `clean --cache/--all/--no-wait`, `config init --force`, `config show`, `doctor`, `path`, and `help [topic]`. `--local`, `--remote-only`, fallback controls, user-level config init, and `config init --repo` shall not exist. | POSIX argv for direct mode; one explicit shell expression for shell mode; only the listed global and mode-specific options are accepted in their named scopes. | Generated help and parser inventory contain every retained option exactly once, reject every removed option, accept global options in all documented scopes, and reject mode-specific options outside their named mode/subcommand. |
+| IR-002 | Root configuration | The system shall accept one schema-versioned TOML file containing `[remote]`, `[ssh]`, `[tools]`, `[provision.debian]`, `[project.requirements]`, environment, sync, logging, and execution declarations. Schema 1 requires `ssh.batch_mode = true`, `ssh.connect_timeout_seconds` in `1..600`, `ssh.server_alive_interval_seconds` in `1..3600`, and `ssh.server_alive_count_max` in `1..255`; zero, negative, false batch mode, and above-range values are rejected before transport. | `.rexec.toml`, schema `1`; unspecified operational values use schema-compatible compiled defaults shown by `config show`. | Valid and boundary fixtures round-trip to effective configuration; every invalid bound, unsupported field/version, or duplicate authority is rejected before SSH. |
+| IR-003 | Tool declarations | The system shall accept v2026.8.3-documented unqualified core names and explicit backend-qualified Aqua, GitHub, Cargo, npm, pipx, Go-module, gem, and HTTP identities with exact versions and backend-specific source/integrity fields. | Validated subset of mise v2026.8.3; registry shorthand is prohibited for non-core tools; HTTP artifacts require checksum metadata. | Valid core and qualified declarations round-trip to the expected canonical identity; floating/incomplete/unsupported declarations and non-core shorthand fail with declaration-specific errors before worker mutation. |
+| IR-004 | Transport | The system shall call system OpenSSH using the configured alias and rsync over SSH without interpreting SSH endpoint details itself. | SSH alias is the only rexec-owned destination field. | Every transport process receives the configured alias as one destination argv element and the effective validated schema-1 SSH options; a live alias resolves to the intended worker and no endpoint parsing occurs in rexec. |
+| IR-005 | Process result | The system shall stream bytes and return a completed requested command's representable status unchanged, including values also used for rexec failures. Rexec failures use `2` usage, `3` check drift, `20` worker unavailable, `21` client/configuration or cancellation before command start, `22` synchronization, `23` completion unknown after possible command start or command-phase cancellation, `24` pull-only failure/cancellation, and `25` setup/environment unsatisfied. The correlated command outcome reason, not the numeric status alone, disambiguates a collision. | POSIX status plus versioned diagnostic reason taxonomy; `command_exit`, `pre_command_cancelled`, `completion_unknown_cancelled`, and `pull_cancelled` identify the cancellation/pass-through outcomes. | A requested command exiting with each listed value returns that same value with reason `command_exit`; pre-command cancellation returns `21`/`pre_command_cancelled`; cancellation after possible command start returns `23`/`completion_unknown_cancelled` without pull or retry; each other rexec failure returns its listed value with its non-command reason. |
 
 ### 7.4 Data Requirements
 
 | ID | Data Entity | Requirement | Validation Rules | Ownership |
 | --- | --- | --- | --- | --- |
-| DR-001 | Effective configuration | The system shall derive it solely from root `.rexec.toml` and compiled schema defaults. | No home-directory file, environment override, or parent file may contribute persistent configuration. | Rexec client. |
+| DR-001 | Effective configuration | The system shall derive it solely from root `.rexec.toml` and compiled schema defaults. | No home-directory file, environment override, parent file, or `.rexecignore` may contribute persistent configuration; a present `.rexecignore` fails closed under FR-003 until migrated to `[sync].exclude`. | Rexec client. |
 | DR-002 | Workspace mirror | The system shall treat it as disposable execution state and delete only within its validated remote workspace root. | Stable identity, mandatory excludes, containment, and lock ownership apply. | Worker workspace; local checkout remains authoritative. |
-| DR-003 | Execution records | The system shall retain bounded `history.jsonl` and append-only correlated `diagnostics.log` under the repository-local rexec state directory. | Records have schema/version, execution identity, phase, outcome, timing, and redaction rules. | Rexec client. |
+| DR-003 | Execution records | The system shall retain bounded `history.jsonl` and append-only correlated `diagnostics.log` under the repository-local rexec state directory. Diagnostics have no automatic size bound in this release and may be manually removed while no invocation is writing them. | Records have schema/version, execution identity, phase, outcome, timing, and the NFR-004 redaction contract; they never persist caller argument values, shell source, environment values, command output, or opaque secret-bearing errors. | Rexec client. |
 | DR-004 | Tool receipt | The client shall request and validate the worker receipt for each exact tool identity before activation. | Identity covers backend, name, exact version, platform, source options, and verification metadata. | Worker contract in SPEC-8T82. |
 
 ## 8. Architecture and Design
@@ -223,9 +228,9 @@ flowchart LR
 
 ## 9. Data Model
 
-The configuration model is schema-versioned TOML. Schema `1` contains a required integer `schema`, required `[remote].host`, optional bounded operational sections, a `[tools]` map keyed by backend-qualified identity, a Debian package list, and a map of workspace-relative project requirement paths to display-only remedy records. Unknown fields are rejected where accepting them could conceal misspelled intent.
+The configuration model is schema-versioned TOML. Schema `1` contains a required integer `schema`, required `[remote].host`, bounded `[ssh]` connection/keepalive controls, optional bounded operational sections, a `[tools]` map keyed by v2026.8.3-documented unqualified core name or explicit qualified non-core identity, a Debian package list, and a map of workspace-relative project requirement paths to display-only remedy records. Unknown fields are rejected where accepting them could conceal misspelled intent.
 
-Execution history uses versioned JSON Lines records keyed by an execution correlation identifier. Diagnostics are append-only text records carrying the same identifier. The exact serialized fields remain governed by the CLI documentation and tests, but both records must preserve phase, outcome/reason, and timings without environment or secret contents.
+Execution history uses versioned JSON Lines records keyed by an execution correlation identifier. Diagnostics are append-only text records carrying the same identifier. Both preserve phase, outcome/reason, and timings. Their command summary contains executable identity plus a redaction marker only; caller argument values, `--shell` source, `--env` values, command output, and opaque error text that may embed them are never persisted.
 
 The worker tool receipt is read through the SPEC-8T82 interface and is not duplicated as client-owned storage.
 
@@ -258,6 +263,8 @@ sequenceDiagram
 | AW-002 | `rexec setup --check` or `doctor` | Perform applicable checks without installing, upgrading, cleaning, or executing remedies. | Drift and limitations are reported truthfully. |
 | AW-003 | `rexec sync` | Validate and converge prerequisites, then synchronize without a requested command. | Workspace mirror reaches a stable snapshot. |
 | AW-004 | `rexec clean` variants | Remove only selected workspace-owned state after reporting recreation impact. | Shared tool installations remain intact. |
+| AW-005 | `rexec config init` | Write only root `.rexec.toml`; refuse to replace an existing file unless `--force` is explicit. | No worker or other local path is mutated. |
+| AW-006 | `rexec config show` or `rexec path` | Resolve and print effective configuration or the contained remote workspace path without mutation. | No local file, SSH process, or remote path is mutated. |
 
 ### 10.3 Edge Cases
 
@@ -265,7 +272,7 @@ sequenceDiagram
 | --- | --- | --- |
 | EC-001 | Source changes during synchronization. | Retry bounded convergence; if no stable snapshot is reached, fail before command start. |
 | EC-002 | The same exact tool is declared by concurrent workspaces. | One cold install may occur; waiters validate and reuse the completed receipt. |
-| EC-003 | The remote command exits with a reserved client status. | Map or report it according to the documented non-colliding status contract. |
+| EC-003 | The remote command exits with a numeric status also used by a rexec failure. | Return the command status unchanged and persist `command_exit`; callers that need disambiguation consult the correlated reason rather than the status alone. |
 | EC-004 | Transport disappears after possible command start. | Report completion unknown, do not pull, and do not retry locally or remotely. |
 | EC-005 | A direct Git invocation is context-free. | Emit the contextual warning but permit the command. |
 
@@ -275,14 +282,14 @@ sequenceDiagram
 stateDiagram-v2
     [*] --> Validating
     Validating --> Converging : config valid
+    Validating --> Failed : invalid or cancelled
     Converging --> Syncing : baseline and tools valid
+    Converging --> Failed : error or cancelled
     Syncing --> Running : stable snapshot
+    Syncing --> Failed : error or cancelled
     Running --> Pulling : command completed
-    Running --> Unknown : transport lost
+    Running --> Unknown : transport lost or caller cancelled
     Pulling --> Completed : pulls completed or classified
-    Validating --> Failed : validation error
-    Converging --> Failed : convergence error
-    Syncing --> Failed : sync error
     Unknown --> [*]
     Failed --> [*]
     Completed --> [*]
@@ -304,11 +311,13 @@ Not applicable: `rexec` exposes a CLI and repository file interface, fully speci
 | ERR-004 | Synchronization cannot converge | Fail before command start. | Attempts and final sync class recorded. | Quiesce source changes or fix transport and retry. |
 | ERR-005 | Remote command returns non-zero | Stream output and return its representable status. | Completed command phase recorded. | Caller owns command remediation. |
 | ERR-006 | Transport loss after possible start | Return completion unknown; do not pull or rerun. | Correlated transport-loss diagnostic. | Inspect worker state before manual retry. |
-| ERR-007 | Artifact pull fails after command success | Return the reserved pull-failure status. | Pull path and safe failure class recorded. | Correct destination/source and retry the appropriate operation. |
+| ERR-007 | Artifact pull fails or is cancelled after command completion | Preserve a failing command status; otherwise return `24`. Leave any created/overwritten requested artifact bytes in place and report `pull_failure` or `pull_cancelled`. | Pull path, phase, elapsed time, and safe reason recorded. | Inspect/remove any reported partial artifact, correct the cause, and retry the appropriate operation explicitly. |
+| ERR-008 | Caller cancels before command start | Terminate the current validation, lock-wait, convergence, or synchronization operation promptly without starting the command; return `21`/`pre_command_cancelled`. | Correlated pre-command cancellation reason, distinct from worker unavailability. | Reinvoke explicitly after inspecting any reported inactive residue. |
+| ERR-009 | Caller cancels after possible command start and before command completion is observed | Terminate transport promptly, return `23`/`completion_unknown_cancelled`, and do not pull or rerun because command completion is unknown; pull-phase cancellation after observed completion is governed by ERR-007. | Correlated possible-start cancellation records the completion-unknown boundary. | Inspect worker state before an explicit manual retry. |
 
 ### 12.2 Retry and Idempotency
 
-Repository snapshot convergence and interrupted pre-command tool convergence may retry within documented bounds. Configuration errors, command failures, and completion-unknown outcomes are never automatically retried. Workspace identity and immutable tool receipts make repeated pre-command operations idempotent; the user command has no assumed idempotency.
+Repository snapshot convergence retries up to the schema-compatible `max_sync_passes` default shown by `config show`. The cold-install lock waits visibly without a time limit but all waits and pre-command phases honor caller cancellation. A failed tool convergence is not automatically retried within the same invocation; a later invocation may retry idempotently. Configuration errors, command failures, and completion-unknown outcomes are never automatically retried. The user command has no assumed idempotency.
 
 ### 12.3 Rollback / Recovery
 
@@ -329,14 +338,14 @@ Authentication is delegated to system OpenSSH configuration and its existing key
 
 ### 13.3 Secrets
 
-No secret values are part of `.rexec.toml`. SSH credentials remain owned by OpenSSH. Repository files marked by mandatory or configured exclusions must not be synchronized, and logs must not capture environment contents or command output by default.
+No secret values are part of `.rexec.toml`. SSH credentials remain owned by OpenSSH. Repository files marked by mandatory or `[sync].exclude` exclusions must not be synchronized. Persistent records must not capture caller argument values, `--shell` source, `--env` values, environment contents, command output, or opaque errors that may embed them.
 
 ### 13.4 Sensitive Data
 
 | Data | Classification | Storage | Transmission | Retention |
 | --- | --- | --- | --- | --- |
 | Repository source | Internal | Local checkout and disposable worker mirror | SSH/rsync | Worker workspace until explicit cleanup. |
-| Execution metadata | Internal | Repository-local rexec records | Not transmitted except through normal repository handling | Bounded history; append-only diagnostics per configured policy. |
+| Execution metadata | Internal | Repository-local rexec records | Not transmitted except through normal repository handling | Bounded history; append-only diagnostics without an automatic bound in this release. |
 
 ### 13.5 Threats and Mitigations
 
@@ -374,19 +383,48 @@ No secret values are part of `.rexec.toml`. SSH credentials remain owned by Open
 | Adapter | SSH, rsync, mise command construction, package provider | Exact argv, output classification, cancellation, and malformed responses | Yes |
 | Contract | CLI help, TOML fixtures, history records, worker receipts | Schema and compatibility snapshots reviewed intentionally | Yes |
 | End-to-end | Dirty-tree remote execution on the reference worker | Warm/cold success plus offline, convergence, transport-loss, and pull failures | Yes |
-| Security | Quoting, containment, redaction, remedy non-execution | Critical misuse cases | Yes |
-| Regression | Legacy criteria 01 through 35 dispositions below | Every retained or replaced criterion has explicit evidence | Yes |
+| Security | Quoting, containment, secret-carrier redaction, remedy non-execution, and exclusion migration | Critical misuse cases, including argv, shell source, environment values, and `.rexecignore` fail-closed behavior | Yes |
+| Regression | Legacy criteria owned below plus SPEC-8T82 §17.3 | Criteria 01 through 35 are covered exactly once across the two specifications | Yes |
 
 ### 17.3 Requirement-to-Test Traceability
 
 | Requirement ID | Test / Verification Method | Status |
 | --- | --- | --- |
-| FR-001 through FR-006 | Config/parser and lifecycle integration suites | Not Started |
-| FR-007 through FR-013 | Existing workspace, sync, remote, pull, and live E2E suites revised for target semantics | Not Started |
-| FR-014 through FR-018 | Doctor/setup/help/cleanup/parallel contract suites | Not Started |
-| NFR-001 through NFR-006 | Race-enabled Go gate, fault injection, release builds, and live warm-run evidence | Not Started |
-| IR-001 through IR-005 | CLI/config/transport contract fixtures and generated documentation comparison | Not Started |
-| DR-001 through DR-004 | Config, logging, workspace, and worker receipt schema tests | Not Started |
+| FR-001 | Non-worktree, no-SSH contract case | Not Started |
+| FR-002 | Root regular-file and dirty/untracked config cases | Not Started |
+| FR-003 | Invalid/legacy config, `.rexecignore`, and inactive user-config cases | Not Started |
+| FR-004 | Exact backend/runtime resolution fixtures | Not Started |
+| FR-005 | Cold/warm compatibility and convergence integration | Not Started |
+| FR-006 | Local-start canary across every fault class | Not Started |
+| FR-007 | Canonical root/source-host identity and containment properties | Not Started |
+| FR-008 | Dirty/untracked/deletion/exclusion/unstable-tree synchronization | Not Started |
+| FR-009 | Nested working-directory integration | Not Started |
+| FR-010 | stdin/output/status/TTY and phase-cancellation integration | Not Started |
+| FR-011 | Killed-transport completion-unknown integration | Not Started |
+| FR-012 | Pull file/directory/traversal/symlink contract | Not Started |
+| FR-013 | Command-plus-pull and pull-only status/reason contract | Not Started |
+| FR-014 | Project requirement/remedy non-execution contract | Not Started |
+| FR-015 | Help/doctor/direct-Git warning contract | Not Started |
+| FR-016 | Complete management CLI inventory and mutation boundaries | Not Started |
+| FR-017 | Cleanup impact/remedy reporting | Not Started |
+| FR-018 | CPU environment and caller-authoritative rewrite matrix | Not Started |
+| NFR-001 | Hostile argv/path containment properties and integration | Not Started |
+| NFR-002 | Phase fault/cancellation matrix and duplicate-start canary | Not Started |
+| NFR-003 | Deterministic workspace/warm-activation concurrency and race gate | Not Started |
+| NFR-004 | Correlation and persistent secret-marker redaction matrix | Not Started |
+| NFR-005 | Supported release build and smoke matrix | Not Started |
+| NFR-006 | Warm store and rsync-delta external inspection | Not Started |
+| IR-001 | Generated help/parser exact inventory comparison | Not Started |
+| IR-002 | Schema-1 round-trip/default contract fixtures | Not Started |
+| IR-003 | Supported backend and invalid declaration fixtures | Not Started |
+| IR-004 | Fake-process argv plus live alias smoke | Not Started |
+| IR-005 | Every rexec status/reason and colliding command-status fixture | Not Started |
+| ERR-008 | Pre-command phase-cancellation matrix asserts `21`/`pre_command_cancelled` and zero command starts | Not Started |
+| ERR-009 | Possible-start cancellation asserts `23`/`completion_unknown_cancelled`, no pull, and no retry | Not Started |
+| DR-001 | Configuration authority and `.rexecignore` rejection fixture | Not Started |
+| DR-002 | Workspace schema/containment/cleanup inspection | Not Started |
+| DR-003 | Record schema, history rotation, diagnostic retention, and redaction | Not Started |
+| DR-004 | Worker receipt identity/schema validation | Not Started |
 
 Legacy acceptance criteria are retained as traceable historical identifiers. “Replaced” means the approved target deliberately changes the old expectation.
 
@@ -394,7 +432,7 @@ Legacy acceptance criteria are retained as traceable historical identifiers. “
 | --- | --- |
 | 01–04 | Dirty/untracked input, deletion propagation, Git exclusion, and working-directory preservation are retained by FR-008 and FR-009. |
 | 05–06 | Exit status and output streaming are retained by FR-010 and FR-013. |
-| 07–10 | Cache persistence, incremental synchronization, bounded cleanup, and workspace serialization are retained across FR-007, FR-008, NFR-003, and SPEC-8T82. |
+| 08–10 | Incremental synchronization, bounded cleanup, and workspace serialization are retained across FR-007, FR-008, and NFR-003. |
 | 11 | Local fallback is replaced: worker unavailability now fails before command start. |
 | 12 | The optional remote-only policy is replaced: remote-only is the sole rexec policy. |
 | 13–18 | Completion uncertainty, artifact pull, exclusions, stable snapshots, unstable-tree failure, and no retry after command failure are retained by FR-008 and FR-011 through FR-013. |
@@ -403,6 +441,8 @@ Legacy acceptance criteria are retained as traceable historical identifiers. “
 | 30 | Self-sufficient help is retained by FR-015 and FR-016. |
 | 31 | Scaffolding is replaced by mandatory root-only `config init` and effective `config show`. |
 | 34 | Correlated best-effort execution records are retained by NFR-004 and DR-003. |
+
+SPEC-8T82 §17.3 owns legacy criterion 07 plus criteria 24–29, 32, 33, and 35; the union of both tables covers criteria 01–35 exactly once.
 
 ## 18. Deployment and Operations
 
@@ -425,24 +465,30 @@ No resident rexec client or worker service is introduced.
 | --- | --- | --- | --- |
 | `schema` | Yes | None | Root configuration schema version; target initial value is `1`. |
 | `remote.host` | Yes | None | OpenSSH alias. |
+| `ssh.batch_mode` | No | `true` | Pass `BatchMode=yes` so unattended authentication never prompts. |
+| `ssh.connect_timeout_seconds` | No | `5` | Bound SSH connection establishment; valid range `1..600`. |
+| `ssh.server_alive_interval_seconds` | No | `15` | Send transport keepalives; valid range `1..3600`. |
+| `ssh.server_alive_count_max` | No | `3` | Declare transport loss after missed keepalives; valid range `1..255`. |
 | `tools` | No | Empty | Complete exact tool environment requested for every invocation. |
 | `provision.debian.packages` | No | Empty | Explicit system packages managed only by setup operations. |
 | `project.requirements` | No | Empty | Workspace-relative readiness paths with display-only remedies. |
-| Operational sections | No | Schema defaults | Environment, synchronization, logging, and execution controls exposed by `config show`. |
+| `execution.jobs` | No | `0` (detect) | Positive configured job count below explicit `--jobs` precedence. |
+| `execution.auto_parallel` | No | `true` | Enable conservative argv rewriting; `--no-auto-parallel` disables it per invocation. |
+| Other operational sections | No | Schema defaults | Environment, synchronization, and logging controls exposed by `config show`. |
 
 ### 18.3 Deployment Flow
 
 1. Implement and validate both specifications against a candidate worker baseline.
 2. Provision the pinned mise baseline and validate worker health.
-3. Convert every adopting repository to schema `1` and preserve prior config bytes for rollback.
-4. Build and verify the candidate binary with repository Go gates and release artifacts.
-5. Run cold, warm, failure, cleanup, and rollback tests on the reference worker.
-6. Install the candidate binary only after all controlled repositories validate.
-7. Roll back binary and repository configurations together if acceptance fails.
+3. Produce migrated schema-1 bytes for every adopting repository in staging, preserve or deliberately set its `[ssh]` connection policy, transcribe every existing `.rexecignore` pattern into `[sync].exclude` in the same order, preserve each prior config byte sequence for rollback, and verify that the staged mirror withholds every previously excluded path; do not replace active files yet.
+4. Build and verify the candidate binary, then validate every staged configuration against that candidate out of tree.
+5. Run cold, warm, failure, cleanup, and rollback tests on the reference worker using the candidate and staged configurations.
+6. In one maintenance transaction, install the candidate binary and replace every adopting configuration with its validated schema-1 bytes; do not support either mixed generation.
+7. If any transaction or post-install acceptance step fails, restore the prior binary and every prior configuration byte sequence together, then verify the restored combination.
 
 ### 18.5 Observability
 
-Each invocation records a correlation identifier, mode/subcommand, repository identity, remote alias, phase durations, command-start boundary, outcome, and classified reason. Diagnostics report lock waits, convergence work, missing project requirements, storage state, and Git limitations without recording secrets or full environment contents. Operational SLOs are established from measured p50/p95 sync, convergence, and compute phases rather than invented thresholds.
+Each invocation records a correlation identifier, mode/subcommand, repository identity, remote alias, phase durations, command-start boundary, outcome, and classified reason. Diagnostics report lock waits, convergence work, missing project requirements, storage state, and Git limitations without recording caller argument values, shell source, environment values, command output, opaque secret-bearing errors, or full environment contents. Operational SLOs are established from measured p50/p95 sync, convergence, and compute phases rather than invented thresholds.
 
 ### 18.6 Backup and Disaster Recovery
 
@@ -508,8 +554,8 @@ Not applicable: release readiness is completed by MS-4; no additional service, b
 
 | ID | Question | Current Assumption | Blocking? | Owner | Needed By | Status |
 | --- | --- | --- | --- | --- | --- | --- |
-| OQ-001 | Which exact mise release is the initial worker compatibility pin? | Select and record one immutable release during MS-0 verification. | No | Owner | MS-0 | Open |
-| OQ-002 | Which existing reserved client exit codes map to new configuration and convergence failures? | Reuse existing non-colliding client classes without changing the command-start boundary. | No | Implementer | MS-0 | Open |
+| OQ-001 | Which exact mise release is the initial worker compatibility pin? | Pin immutable mise v2026.8.3 and its bundled registry/core grammar. | No | Owner | MS-0 | Answered |
+| OQ-002 | Which existing reserved client exit codes map to new configuration and convergence failures? | Configuration uses `21`; compatibility/convergence/setup unsatisfied uses `25`; colliding completed command statuses pass through and are disambiguated by `command_exit`. | No | Owner | MS-0 | Answered |
 
 ## Deviations Log
 

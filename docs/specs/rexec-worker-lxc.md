@@ -5,7 +5,7 @@ status: review
 owner: Chris Purcell
 implementer: Coding agent
 created: 2026-08-09
-last_reviewed: 2026-08-09
+last_reviewed: 2026-08-10
 supersedes: null
 superseded_by: null
 related:
@@ -24,6 +24,8 @@ related:
 | Version | Date | Author | Change |
 | --- | --- | --- | --- |
 | 0.1 | 2026-08-09 | Codex | Initial formal worker specification derived from the approved LXC toolchain design and live worker inventory. |
+| 0.2 | 2026-08-10 | Codex | Pin mise v2026.8.3, align the client/worker tool declaration grammar, and close the worker-owned compatibility decision. |
+| 0.3 | 2026-08-10 | Codex | Define the client-driven transaction executor, integrity tiers, lock liveness, baseline ownership, schema migration, capacity, and rollout compatibility. |
 
 This specification is living until approved. Together with [SPEC-IUFN](rexec-tool.md), it fully supersedes the former single-file remote execution specification.
 
@@ -91,7 +93,7 @@ The worker remains a long-lived, warm, agentless worker. Its maintained baseline
 | ID | Assumption | Impact if False |
 | --- | --- | --- |
 | A-001 | Every repository and user permitted to use the worker is fully trusted. | Isolation, authorization, and potentially VM architecture must be redesigned. |
-| A-002 | Exact versions plus backend-native integrity or declared checksums prevent the observed version conflicts. | Stronger artifact mirroring or lock metadata would be required. |
+| A-002 | Exact versions plus the FR-005 verification tier are proportionate for this trusted worker; core/ecosystem registry and authenticated-transport reliance retains supply-chain risk. | Stronger declared checksums, artifact mirroring, or lock metadata would become required. |
 | A-003 | Storage can be expanded before retained exact tools create operational pressure. | An explicit capacity and garbage-collection policy becomes release-blocking. |
 | A-004 | One worker-wide cold-install lock has acceptable contention. | The lock design must evolve behind the same convergence contract. |
 
@@ -105,6 +107,7 @@ The worker remains a long-lived, warm, agentless worker. Its maintained baseline
 | C-004 | System packages use maintained Debian package operations and are never installed by an ordinary command invocation. | Approved privilege boundary. |
 | C-005 | Shared installations are immutable by exact identity; mutable project state is workspace-owned. | Approved cache/isolation decision. |
 | C-006 | The local repository remains authoritative and worker state must be reconstructable. | SPEC-IUFN and retained v0.1 architecture. |
+| C-007 | The Go client owns the fixed convergence protocol and drives standard worker primitives over SSH; no worker helper, uploaded executable, or daemon is introduced. | Proportionate agentless execution model. |
 
 ## 4. Goals
 
@@ -113,7 +116,7 @@ The worker remains a long-lived, warm, agentless worker. Its maintained baseline
 | G-001 | Provide conflict-free repository-selected tools with warm reuse. | Two repositories activate conflicting exact versions without reinstalling or contaminating each other. | FR-004 through FR-009 |
 | G-002 | Keep worker mutation correct under concurrency and interruption. | Cold installs serialize, incomplete state never activates, and retries converge idempotently. | FR-006, FR-007, NFR-002 |
 | G-003 | Preserve explicit privilege and state ownership boundaries. | Ordinary runs never install Debian packages or mutate another workspace/shared identity. | FR-003, FR-010, NFR-001 |
-| G-004 | Make the worker reproducible and diagnosable. | Setup/check, compatibility, storage, and recovery evidence reconstruct the baseline. | FR-001, FR-011 through FR-014 |
+| G-004 | Make the worker reproducible and diagnosable. | Setup/check, compatibility, storage, schema, and recovery evidence reconstruct the baseline. | FR-001, FR-011 through FR-016 |
 
 > §5 is omitted at the Standard profile because the worker is operated by the same single owner and authorized agents represented at the trust boundary.
 
@@ -135,19 +138,21 @@ The worker remains a long-lived, warm, agentless worker. Its maintained baseline
 | ID | Requirement | Rationale | Acceptance Criteria | Priority |
 | --- | --- | --- | --- | --- |
 | FR-001 | The worker shall expose non-interactive POSIX shell execution, SSH transport, rsync, Git, filesystem utilities, and CPU discovery on the configured account PATH. | The agentless client depends on ordinary commands. | A non-interactive baseline probe verifies every required command and writable owned directory. | Must |
-| FR-002 | The worker shall expose one maintained pinned mise release and a machine-readable compatibility result to the client. | Client/backend semantics must not drift silently. | Matching clients pass; absent, changed, or incompatible mise fails before shared mutation or command start. | Must |
+| FR-002 | The worker shall expose maintained mise v2026.8.3 and a machine-readable compatibility result to the client, and compatibility shall require the exact release plus exact baseline/store/protocol schema values. Pin changes require a worker-spec revision, coupled client/baseline acceptance, and owner deployment approval; an upstream security advisory triggers immediate pin review. | Client/backend semantics must not drift silently under mise's frequent release cadence. | A client requiring the exact release and schemas passes; any mismatch fails before shared mutation or command start with expected/observed facts. | Must |
 | FR-003 | The worker shall permit Debian package mutation only through explicit `setup` or `setup --upgrade`; check and ordinary execution paths shall remain non-privileged and non-mutating for system packages. | Privileged changes require explicit intent. | Audit/fake-provider tests prove which subcommands invoke apt/sudo and that ordinary commands do not. | Must |
-| FR-004 | The worker shall support the backend-qualified exact tool types accepted by SPEC-IUFN without executing arbitrary installer scripts. | Common and niche tools need typed acquisition. | Each supported backend completes a controlled fixture install or returns a backend-specific unsupported result. | Must |
-| FR-005 | The worker shall verify Aqua and GitHub acquisitions through backend-native integrity behavior and direct HTTP artifacts through declared checksum metadata before activation. | Exact labels alone do not establish artifact integrity. | Tampered or mismatched fixtures never produce a valid receipt or active environment. | Must |
-| FR-006 | The worker shall guard all shared exact-tool installation mutation with one worker-wide advisory lock and report visible wait state to the client. | Concurrent cold installs must not corrupt the common store. | Concurrent cold requests serialize shared mutation; warm activation remains concurrent. | Must |
-| FR-007 | The worker shall install into temporary/inactive state, perform post-install validation, publish the immutable identity and receipt atomically, and release the advisory lock on normal exit or interruption. | Partial installs must not become selectable. | Fault injection at each stage leaves no active invalid identity; a later retry succeeds idempotently. | Must |
+| FR-004 | The worker shall support controlled fixture installation for every v2026.8.3 core name and every explicit Aqua, GitHub, Cargo, npm, pipx, Go-module, gem, and HTTP backend identity accepted by SPEC-IUFN; `core:` qualification, non-core registry shorthand, arbitrary installers, and any backend not reported by compatibility are rejected before mutation. | Common and niche tools need a mandatory, discoverable typed-acquisition set. | Every named core/backend class completes a controlled fixture install and appears in compatibility capabilities; each prohibited form fails before convergence. | Must |
+| FR-005 | The worker shall record the verification mechanism that actually ran for every acquisition. Aqua/GitHub declarations that expect native verification fail closed if it is unavailable unless an explicit checksum is declared; HTTP requires a declared checksum; core and Cargo/npm/pipx/Go-module/gem rely on their pinned mise/backend/package-registry integrity and authenticated transport, which is an explicitly accepted residual supply-chain risk. | Integrity guarantees must be accurate and testable per backend. | Tampered HTTP or applicable native-verification fixtures never activate; receipts name `native`, `declared_checksum`, or the accepted `backend_registry` mechanism, and no stronger mechanism is claimed than observed. | Must |
+| FR-006 | The worker shall guard shared exact-tool and explicit Debian-package mutation with one worker-wide advisory lock and report visible wait state. The kernel lock is authoritative; diagnostic metadata records PID, process start identity, request ID, and acquisition time. Each cold transaction is bounded to 30 minutes from lock acquisition, with TERM then forced termination after 30 seconds; loss of the requesting channel may allow work to continue only within that deadline. | Concurrent or hung mutation must not corrupt or indefinitely block the common worker. | Concurrent mutations serialize; warm activation remains concurrent; a hung holder terminates within the bound, releases the kernel lock, leaves only inactive residue, and a waiter later converges. | Must |
+| FR-007 | The client-driven fixed protocol shall install into temporary/inactive state under the same remote lock-holding process, perform post-install validation, publish the immutable identity and receipt atomically with worker filesystem primitives, and release the lock on normal exit, interruption, or timeout. Repository bytes never supply transaction commands. | Partial installs must not become selectable without a resident worker component. | Fault injection, SSH loss, and timeout at each stage leave no active invalid identity; a later request rechecks and succeeds idempotently. | Must |
 | FR-008 | The worker shall reuse a valid exact tool identity across repositories and shall reject a receipt whose platform, source options, or verification metadata conflicts with the request. | Sharing must not collapse distinct artifacts. | Matching requests reuse bytes; each identity-field mismatch forces distinct convergence or failure. | Must |
 | FR-009 | The worker shall activate the complete repository-declared tool set for the requested command without mutating shared installations during a warm path. | Command environments must be complete and fast after first use. | Conflicting repository versions run concurrently with correct executable paths and unchanged shared store. | Must |
 | FR-010 | The worker shall isolate mutable project dependency state and build output by SPEC-IUFN workspace identity while allowing safe native content-addressed caches to be shared. | Project environments can conflict even when tools do not. | Python, Node, Go, Rust, and build fixtures show workspace isolation and approved cache reuse. | Must |
-| FR-011 | The worker shall expose setup/check operations that idempotently converge or report the baseline, declared Debian packages, exact tools, project requirement paths, and storage state. | Provisioning and diagnostics need one truthful contract. | First setup mutates only declared state; second setup is a no-op; check reports equivalent drift without mutation. | Must |
+| FR-011 | The worker shall expose setup/check operations that report baseline drift and idempotently converge only declared Debian packages and exact tools. `setup --upgrade` upgrades declared Debian packages while retaining exact tool declarations. Installing/upgrading mise, baseline commands, owned roots, or LXC configuration is exclusively an operator-owned operations procedure. | Provisioning and baseline ownership must be unambiguous. | First setup mutates only declared package/tool state; second setup is a no-op; check reports equivalent baseline/package/tool/project/storage drift without mutation; no rexec setup mode changes mise or LXC baseline inputs. | Must |
 | FR-012 | The worker shall keep shared exact tools outside workspace cleanup scope and shall not automatically prune tools or caches during ordinary commands. | Warm assets are intentionally retained while capacity is ample. | Every clean variant preserves the shared store; ordinary runs perform no deletion there. | Must |
-| FR-013 | The worker shall report total/free storage and sizes for workspaces, exact tools, and material caches. | Capacity decisions and future cleanup triggers require evidence. | Doctor/setup-check output reports each category and handles unavailable metrics explicitly. | Must |
+| FR-013 | The worker shall report total/free storage and sizes for workspaces, exact tools, material caches, and inactive residue. Shared-store mutation requires at least 5 GiB free before acquisition begins; falling below that threshold aborts before receipt publication and leaves reclaimable inactive state. | Capacity decisions and future cleanup triggers require a deterministic rule. | Doctor/setup-check reports each category/threshold; below-threshold and mid-install exhaustion publish no receipt and report operator action. | Must |
 | FR-014 | The worker baseline shall be reconstructable from maintained owning documentation and pinned inputs without relying on undocumented manual version choices. | Rebuilds must not drift. | A recovery rehearsal on a clean compatible LXC reaches the baseline and passes the same health checks. | Must |
+| FR-015 | Explicit setup shall reclaim inactive install residue only after the kernel mutation lock is acquired and metadata plus process-start checks prove no live owner; doctor/check report residue without removing it. | Failed installs must not grow without ownership while automatic tool/cache GC remains deferred. | Orphan residue is removed during setup, live-owner state is preserved, and ordinary execution/check/doctor never deletes residue. | Must |
+| FR-016 | Store/receipt schema changes shall use a new schema-versioned root. Prior-schema receipts are never interpreted as current: an incompatible client rejects them and a target client reinstalls into the new root. Candidate writes never mutate the prior root; rollback restores the prior baseline and ignores the candidate root, which remains until separately approved cleanup. | Schema evolution and rollback must not corrupt reusable state. | Golden old/new fixtures reject cross-schema reuse; candidate apply/rollback leaves prior receipts byte-identical and functional. | Must |
 
 ### 7.2 Non-Functional Requirements
 
@@ -157,7 +162,7 @@ The worker remains a long-lived, warm, agentless worker. Its maintained baseline
 | NFR-002 | Reliability | Shared tool convergence shall be idempotent across process interruption and shall never expose an invalid receipt as active. | Fault-injection matrix passes at every mutation boundary. | Must |
 | NFR-003 | Availability | A warm activation shall not wait on the cold-install lock when it requires no shared mutation. | Concurrent warm/cold test shows warm command preparation proceeds independently. | Must |
 | NFR-004 | Capacity | The worker shall report root-volume free space before setup mutation and shall fail safely if an installation cannot complete for lack of space. | Normal and simulated low-space setup cases report capacity; neither performs automatic deletion. | Must |
-| NFR-005 | Performance | The worker shall expose all CPUs assigned to the LXC and avoid a hard rexec-specific CPU limit unless the owning infrastructure policy changes. | CPU discovery matches the LXC-visible allocation during acceptance. | Should |
+| NFR-005 | Performance | The worker shall report the effective concurrency limit as the least of online CPUs, process affinity/cpuset allowance, and cgroup CPU quota, flooring fractional quota to at least one, and shall report each source used. | CPU discovery matches independently inspected affinity, cpuset, and quota evidence during acceptance; no rexec-specific lower cap is applied. | Should |
 | NFR-006 | Observability | Every setup, convergence, compatibility, lock-wait, and recovery failure shall return a stable safe class plus sufficient declaration/path context for remediation. | Failure fixtures and live checks produce classified, redacted diagnostics. | Must |
 
 ### 7.3 Interface Requirements
@@ -165,9 +170,9 @@ The worker remains a long-lived, warm, agentless worker. Its maintained baseline
 | ID | Interface | Requirement | Contract / Format | Acceptance Criteria |
 | --- | --- | --- | --- | --- |
 | IR-001 | SSH account | The worker shall accept configured key-authenticated non-interactive SSH and provide a stable POSIX environment without a rexec daemon. | OpenSSH alias and account are owned outside `.rexec.toml`; stdout/stderr remain command channels. | Live probe passes from each supported client platform. |
-| IR-002 | Worker compatibility | The worker shall return baseline schema, platform, mise version, store schema, and capability results in a machine-parseable form. | Versioned rexec worker compatibility record. | Golden contract tests reject missing/unknown required fields and incompatible major/schema values. |
-| IR-003 | Convergence request | The worker shall accept the validated exact identities and runtime relationships produced by SPEC-IUFN and return per-declaration status and receipt identity. | Argument-safe data channel selected during implementation; no interpolated shell JSON. | Round-trip fixtures preserve special characters and reject malformed input. |
-| IR-004 | Filesystem layout | The worker shall expose stable owned roots for workspaces, shared exact tools, shared safe caches, temporary installs, receipts, and the advisory lock. | Paths are baseline-owned and reported through compatibility/config, not inferred by repositories. | Containment and permissions checks pass after setup and rebuild. |
+| IR-002 | Worker compatibility | Client-owned fixed probes shall return baseline schema, platform, exact mise release, store/receipt schema, client-driven protocol schema, supported backend capabilities, owned roots, and CPU-source results in a machine-parseable record. | Versioned rexec worker compatibility record; exact release/schema equality is required. | Golden contract tests reject missing/unknown required fields, any exact mismatch, and unsupported requested backends before mutation. |
+| IR-003 | Convergence request | The Go client shall drive validated exact identities and runtime relationships through fixed client-owned argv/stdin operations over SSH and return per-declaration status and receipt identity. No repository-authored command, worker helper, uploaded executable, or interpolated shell JSON participates. | Versioned client protocol schema; standard worker `flock`, filesystem, checksum, timeout, and pinned-mise primitives. | Round-trip fixtures preserve special characters, malformed input fails before mutation, and process inspection confirms only fixed client protocol operations execute. |
+| IR-004 | Filesystem layout | The worker shall expose stable owned roots for workspaces, shared exact tools, shared safe caches, temporary installs, receipts, and the advisory lock. Schema 1 rejects legacy `remote_state_root`, `remote_cache_root`, or any repository worker-path override; compatibility reports roots and the client appends only its validated contained workspace identity. | Paths are baseline-owned and reported through compatibility, not inferred or selected by repositories. | Legacy path keys fail with migration guidance; containment, placeholder expansion, and permissions checks pass after setup and rebuild. |
 | IR-005 | Debian packages | The worker shall use non-interactive apt operations with typed package arrays and explicit check/install/upgrade modes. | No arbitrary root command string; package names remain separate argv values. | Provider tests cover missing, installed, upgrade, failure, and idempotency cases. |
 
 ### 7.4 Data Requirements
@@ -175,16 +180,16 @@ The worker remains a long-lived, warm, agentless worker. Its maintained baseline
 | ID | Data Entity | Requirement | Validation Rules | Ownership |
 | --- | --- | --- | --- | --- |
 | DR-001 | Exact tool identity | The worker shall key shared installations by backend, canonical tool name, exact version, platform, source options, and verification metadata. | Required fields are normalized; identity changes cannot alias existing bytes. | Worker shared store. |
-| DR-002 | Receipt | The worker shall persist versioned validated installation metadata only after successful post-install validation. | Atomic publish, immutable after creation, and exact identity match required for reuse. | Worker shared store. |
+| DR-002 | Receipt | The worker shall persist versioned validated installation metadata only after successful post-install validation, including the actual verification mechanism and protocol/store schema. | Atomic publish, immutable after creation, and exact identity/schema match required for reuse. | Worker shared store. |
 | DR-003 | Temporary install | The worker shall treat incomplete backend output as inactive and reclaimable after the owning process ends. | It cannot appear in activation resolution; age/owner diagnostics distinguish active work from residue. | Worker temporary area. |
 | DR-004 | Workspace | The worker shall key mutable repository state by the contained identity supplied by SPEC-IUFN. | One workspace cannot escape its root or delete shared storage. | Worker workspace root. |
-| DR-005 | Baseline manifest | Owning documentation shall record pinned inputs, expected commands/paths, compatible schema values, and recovery steps without secret values. | Changes are reviewed with implementation and recovery evidence. | Operations/worker documentation. |
+| DR-005 | Baseline manifest | Operations is authoritative for pinned inputs, commands/paths, compatible schema values, and recovery steps without secrets. This repository shall retain a minimal release record containing the pin, exact schemas, owned roots, operations document path/revision, and verified external commit; disagreement blocks release and operations wins operationally until reconciled. | Changes are reviewed with implementation and recovery evidence. | Operations documentation plus remote-execution release evidence. |
 
 ## 8. Architecture and Design
 
 ### 8.1 Architecture Summary
 
-The worker is one persistent unprivileged LXC with no rexec service. OpenSSH starts ordinary processes requested by the client. A maintained baseline supplies system tools, pinned mise, and owned filesystem roots. Mise backends install exact user-space tools into a shared store through a single advisory-lock transaction. Successful validation atomically publishes an immutable receipt; activation resolves only validated receipts. Repository mirrors and mutable dependencies live in separate workspace roots, while approved content-addressed package caches may be shared.
+The worker is one persistent unprivileged LXC with no rexec service or helper. The Go client owns a fixed versioned transaction protocol and uses ordinary OpenSSH processes plus standard baseline primitives to probe compatibility, hold `flock`, invoke pinned mise, validate inactive state, and publish by atomic filesystem operations. A maintained operator-owned baseline supplies those primitives, pinned mise, and owned filesystem roots. Successful validation atomically publishes an immutable receipt; activation resolves only exact-schema validated receipts. Repository mirrors and mutable dependencies live in separate workspace roots, while approved content-addressed package caches may be shared.
 
 Proxmox owns the LXC lifecycle and resource allocation. Debian owns system packages. The rexec client owns request validation and command sequencing. The worker contract owns safe realization and reporting of the environment.
 
@@ -213,6 +218,7 @@ flowchart TB
 | D-004 | Serialize shared-store mutation with one advisory lock. | Correctness is more important than unmeasured cold-install concurrency. | Per-tool locking adds ordering and cache complexity. | None |
 | D-005 | Keep mutable project state in workspaces and remedies diagnostic-only. | Dependency managers remain authoritative without version collision or hidden bootstrap. | Global project dependencies and arbitrary bootstrap were rejected. | None |
 | D-006 | Retain assets until measured pressure. | Capacity is ample and warm reuse is valuable. | Timer-based GC can delete active or useful state. | None |
+| D-007 | Keep convergence client-driven through a fixed protocol over SSH. | One Go release and baseline primitives are sufficient; a helper or daemon adds deployment/version skew without improving the single-worker trust model. | Installed helper and per-invocation uploaded helper. | None |
 
 ### 8.5 Design Constraints
 
@@ -258,9 +264,9 @@ sequenceDiagram
 
 | ID | Trigger | Behavior | Expected Result |
 | --- | --- | --- | --- |
-| AW-001 | Explicit setup | Converge baseline, declared Debian packages, and all exact tools. | Idempotent ready worker without project command execution. |
+| AW-001 | Explicit setup | Report baseline drift, serialize declared Debian-package/tool convergence, and safely reclaim proven-orphan install residue. | Idempotent declared state without project command execution or baseline/mise mutation. |
 | AW-002 | Setup check or doctor | Inspect compatibility, packages, receipts, paths, caches, and capacity without mutation. | Truthful drift report and safe remediation context. |
-| AW-003 | Baseline upgrade | Apply pinned baseline changes in a maintenance window, then run compatibility and cold/warm acceptance. | New baseline is accepted or rolled back before fleet cutover. |
+| AW-003 | Operator baseline upgrade | Operations automation applies pinned baseline/mise changes in a maintenance window, then runs compatibility and cold/warm acceptance. | New baseline is accepted or operator rollback restores the prior inputs before fleet cutover. |
 | AW-004 | LXC recovery | Recreate a compatible unprivileged LXC, apply maintained baseline inputs, and rebuild cache/workspace state on demand. | Health checks pass; no source restoration from worker is required. |
 
 ### 10.3 Edge Cases
@@ -273,6 +279,9 @@ sequenceDiagram
 | EC-004 | Disk falls below the capacity threshold during install. | Installation fails safely before receipt publication and reports required operator action. |
 | EC-005 | An upstream exact artifact disappears. | Existing validated installation remains usable; a new cold install fails without substitution. |
 | EC-006 | Cleanup runs during a warm command. | Workspace locking/ownership prevents deletion of active state; shared tools are outside cleanup scope. |
+| EC-007 | Cold backend hangs or the client transport disappears. | The fixed 30-minute transaction deadline terminates the holder, kernel lock releases, no receipt publishes, and inactive residue remains diagnosable. |
+| EC-008 | Two explicit setup operations overlap. | The shared mutation lock serializes Debian/tool mutation; the waiter reports its wait and rechecks state. |
+| EC-009 | A candidate store schema is rolled back. | Prior-schema roots remain byte-identical and selectable by the restored baseline; candidate roots are ignored, not reinterpreted. |
 
 ### 10.4 State Transitions
 
@@ -294,20 +303,21 @@ Not applicable: the worker exposes versioned machine-readable command results ov
 
 | ID | Failure Mode | User/System Behavior | Logging / Observability | Recovery |
 | --- | --- | --- | --- | --- |
-| ERR-001 | Baseline or mise incompatible | Reject request before mutation. | Report expected and observed safe version/schema facts. | Apply or roll back maintained baseline. |
-| ERR-002 | Lock wait or acquisition failure | Wait visibly or fail before mutation according to classified cause. | Report duration and lock class, not other process arguments. | Let owner finish, repair permissions, or retry. |
+| ERR-001 | Baseline, exact mise release, protocol, or store schema incompatible | Reject request before mutation. | Report expected and observed safe version/schema facts. | Apply/roll back the operator-owned baseline or use the matching client. |
+| ERR-002 | Lock wait, acquisition, orphan, or transaction-timeout failure | Wait visibly while the kernel lock is live; fail safely on permission error or holder timeout with no active publication. | Report duration, request ID, safe PID/start evidence, and lock class, not process arguments. | Let a live owner finish, run explicit setup to reclaim proven residue, repair permissions, or retry. |
 | ERR-003 | Backend download/integrity failure | Keep state inactive and return declaration-specific failure. | Backend class and safe artifact identity recorded. | Restore upstream access or correct declaration; retry. |
 | ERR-004 | Post-install validation failure | Do not publish a receipt or activate bytes. | Probe/result class recorded without secret output. | Correct baseline/declaration and retry. |
-| ERR-005 | Debian package failure | Stop explicit setup with provider status; ordinary execution remains unaffected if its baseline is valid. | Package and apt failure class recorded. | Repair repository/network/package declaration and rerun setup. |
-| ERR-006 | Capacity exhaustion | Abort mutation before active publication where possible. | Filesystem and ownership category reported. | Expand disk or perform owner-approved measured cleanup. |
+| ERR-005 | Debian package failure or mutation-lock contention | Stop explicit setup with provider/lock status; ordinary execution remains unaffected if its baseline is valid. | Package, apt, wait, and lock failure classes remain distinct. | Let mutation finish or repair repository/network/package declaration and rerun setup. |
+| ERR-006 | Capacity exhaustion | Publish no receipt; terminate acquisition and leave only inactive reclaimable bytes. | Free space, 5 GiB threshold, and ownership category reported. | Expand disk or perform owner-approved measured cleanup. |
+| ERR-007 | Store/receipt schema incompatible | Reject reuse and install only into the target schema root after compatibility succeeds. | Expected/observed schema and root class reported without interpreting prior receipt bytes. | Use matching client/baseline, reinstall target identities, or roll back to prior inputs. |
 
 ### 12.2 Retry and Idempotency
 
-Cold convergence may be retried after interruption, transient download failure, or lock-owner completion. It rechecks for a valid receipt after acquiring the lock. Integrity, declaration, compatibility, and capacity failures do not retry blindly. Debian setup is idempotent and explicit; upgrades occur only through the upgrade mode.
+Cold convergence may be retried after interruption, transient download failure, transaction timeout, or lock-owner completion. It rechecks for a valid receipt after acquiring the lock. Integrity, declaration, compatibility, and capacity failures do not retry blindly. Debian setup is idempotent, explicit, and serialized by the same mutation lock; upgrades affect only declared Debian packages. Baseline/mise changes are operator procedures, never rexec retry behavior.
 
 ### 12.3 Rollback / Recovery
 
-Baseline upgrades preserve the prior pin, manifest, and restorable LXC configuration before mutation. A failed upgrade restores those inputs and verifies the prior compatibility result. Individual failed tool installs require no rollback because inactive state is never published. Total worker loss is recovered by recreating the LXC baseline; source and Git data are restored from local repositories, while tools, caches, and workspaces rebuild on demand.
+Baseline upgrades preserve the prior pin, manifest, restorable LXC configuration, and schema-versioned store roots before mutation. A failed upgrade restores those inputs, ignores candidate roots, and verifies the prior compatibility result and receipts. Individual failed tool installs require no rollback because inactive state is never published. Total worker loss is recovered by recreating the LXC baseline; source and Git data are restored from local repositories, while tools, caches, and workspaces rebuild on demand.
 
 ## 13. Security and Privacy
 
@@ -340,7 +350,7 @@ SSH credential material remains in OpenSSH-owned locations and is never stored i
 | Threat | Impact | Mitigation |
 | --- | --- | --- |
 | Concurrent shared-store corruption | Wrong or broken executable activation | Advisory lock, inactive installs, validation, and atomic receipts. |
-| Artifact substitution | Untrusted executable | Exact versions and backend-native integrity or declared checksums. |
+| Artifact substitution | Untrusted executable | HTTP checksums; fail-closed applicable Aqua/GitHub verification; recorded backend/package-registry integrity for core/ecosystem backends. Exact-version registry/TLS reliance is an accepted residual risk for the latter. |
 | Cross-workspace mutation | Repository contamination | Contained workspace ownership and separate shared immutable roots. |
 | Privilege expansion through config | Root command execution | Typed Debian packages, explicit setup, and no arbitrary shell installers. |
 | LXC compromise affecting co-tenants | Shared-kernel impact | Fully trusted input assumption and unprivileged LXC boundary; revisit VM if trust changes. |
@@ -379,15 +389,38 @@ SSH credential material remains in OpenSSH-owned locations and is never stored i
 
 | Requirement ID | Test / Verification Method | Status |
 | --- | --- | --- |
-| FR-001, FR-002 | Non-interactive baseline and compatibility contract tests | Not Started |
-| FR-003, FR-011 | Apt fake-provider tests plus live Debian setup/check/upgrade | Not Started |
-| FR-004, FR-005 | Supported-backend and tamper/integrity fixtures | Not Started |
-| FR-006 through FR-009 | Concurrent cold/warm installation and receipt fault-injection suite | Not Started |
-| FR-010, FR-012, FR-013 | Multi-workspace/cache/cleanup/capacity E2E suite | Not Started |
+| FR-001 | Non-interactive baseline command/directory probe | Not Started |
+| FR-002 | Exact mise/schema compatibility and pin-update contract | Not Started |
+| FR-003 | Apt privilege-boundary fake-provider and live cases | Not Started |
+| FR-004 | Mandatory supported-backend fixture matrix and prohibited forms | Not Started |
+| FR-005 | Per-backend verification-mechanism and tamper fixtures | Not Started |
+| FR-006 | Tool/package lock, metadata, timeout, and warm-bypass concurrency | Not Started |
+| FR-007 | Client-driven inactive/validate/atomic-publish fault matrix | Not Started |
+| FR-008 | Receipt identity mismatch and warm reuse contract | Not Started |
+| FR-009 | Complete environment activation and warm no-mutation case | Not Started |
+| FR-010 | Multi-workspace mutable-state/cache isolation suite | Not Started |
+| FR-011 | Setup/check/upgrade mutation ownership and no-op tests | Not Started |
+| FR-012 | Shared-store cleanup/ordinary-run preservation cases | Not Started |
+| FR-013 | Capacity threshold/category and exhaustion cases | Not Started |
 | FR-014 | Clean compatible LXC recovery rehearsal | Not Started |
-| NFR-001 through NFR-006 | Containment, interruption, concurrency, capacity, CPU, and diagnostics gates | Not Started |
-| IR-001 through IR-005 | Live SSH, compatibility, convergence, layout, and apt contract tests | Not Started |
-| DR-001 through DR-005 | Identity/receipt/temp/workspace/manifest schema tests | Not Started |
+| FR-015 | Live-owner versus orphan residue reporting/reclamation | Not Started |
+| FR-016 | Old/new store schema isolation and rollback | Not Started |
+| NFR-001 | Cross-owner containment, traversal, and symlink cases | Not Started |
+| NFR-002 | Interruption/timeout idempotency matrix | Not Started |
+| NFR-003 | Warm activation bypasses held mutation lock | Not Started |
+| NFR-004 | Pre-mutation and mid-install capacity failure | Not Started |
+| NFR-005 | Online/affinity/cpuset/quota effective CPU calculation | Not Started |
+| NFR-006 | Classified redacted failure fixtures and live checks | Not Started |
+| IR-001 | Live key-authenticated non-interactive SSH probe | Not Started |
+| IR-002 | Golden exact compatibility/capability contract | Not Started |
+| IR-003 | Fixed client protocol special-character/process inspection | Not Started |
+| IR-004 | Worker-owned roots, legacy-key rejection, and containment | Not Started |
+| IR-005 | Typed apt check/install/upgrade provider cases | Not Started |
+| DR-001 | Exact identity normalization/collision properties | Not Started |
+| DR-002 | Receipt schema, mechanism, immutability, and publish tests | Not Started |
+| DR-003 | Temporary state owner/age/residue tests | Not Started |
+| DR-004 | Workspace identity/root containment tests | Not Started |
+| DR-005 | Operations authority and in-repo release-record reconciliation | Not Started |
 
 Legacy acceptance criteria are retained as historical traceability or explicitly adapted by this worker contract.
 
@@ -423,20 +456,22 @@ The exact live allocation is operational configuration, not a repository schema 
 | Setting | Required? | Default | Description |
 | --- | --- | --- | --- |
 | Baseline schema | Yes | None | Machine-readable worker compatibility version. |
-| Mise release pin | Yes | None | Exact compatible release selected in MS-0. |
+| Mise release pin | Yes | v2026.8.3 | Exact compatible release reported to the client; changes use spec revision and coupled acceptance. |
 | Store schema/roots | Yes | None | Versioned owned layout reported to the client. |
 | Cold-install lock | Yes | Wait visibly | One worker-wide advisory mutation lock. |
+| Cold transaction deadline | Yes | 30 minutes | Bound from lock acquisition; TERM then forced termination after 30 seconds. |
+| Minimum free space | Yes | 5 GiB | Required before shared-store mutation; no automatic cleanup. |
 | Debian packages | Per repository | Empty declaration | Typed packages converged only by explicit setup. |
 
 ### 18.3 Deployment Flow
 
-1. Capture current LXC configuration, baseline manifest, and rollback inputs.
-2. Select and pin the compatible mise release and store/compatibility schemas.
-3. Apply baseline directories, permissions, package prerequisites, and compatibility checks.
-4. Exercise cold and warm installs for each supported backend under concurrency and interruption.
-5. Validate workspace isolation, explicit Debian setup, capacity reporting, and cleanup boundaries.
-6. Run SPEC-IUFN candidate acceptance before coordinated fleet cutover.
-7. On failure, restore prior baseline inputs and verify the prior binary/config combination.
+1. Capture current LXC configuration, baseline manifest, prior schema roots, and rollback inputs.
+2. Stage additive owned roots, standard protocol primitives, and mise v2026.8.3 while preserving the complete v0.1.3 baseline and paths; this staging window remains compatible with the deployed client.
+3. Validate exact compatibility/store/protocol schemas, client-driven transaction operations, directories, permissions, package prerequisites, and the in-repo external-baseline record.
+4. Exercise every mandatory backend plus cold/warm, integrity, timeout, residue, package serialization, schema rollback, and interruption cases.
+5. Validate workspace isolation, legacy worker-path-key rejection/migration, explicit Debian setup, effective CPU discovery, capacity reporting, and cleanup boundaries.
+6. Run the SPEC-IUFN candidate and coordinated fleet acceptance, then switch binary/configs as one maintenance transaction; only after success may a later authorized change remove the preserved legacy baseline.
+7. On failure, restore prior baseline inputs and binary/config bytes, ignore candidate schema roots, and verify the prior combination and receipts.
 
 ### 18.5 Observability
 
@@ -450,6 +485,7 @@ The worker owns no authoritative source or Git data, so tool stores, caches, and
 
 - [ ] Update the owning operations LXC document with baseline pin, layout, compatibility, recovery, upgrade, and rollback procedures.
 - [ ] Update rexec usage/config documentation with supported backends and diagnostics.
+- [ ] Correct the approved design brief's obsolete `core:` examples to the unqualified core grammar; `core:` remains rejected rather than normalized.
 - [ ] Record the deployed baseline and release in maintainer handoff.
 - [ ] Keep credential references only; do not copy values into either repository.
 
@@ -459,7 +495,7 @@ The worker owns no authoritative source or Git data, so tool stores, caches, and
 
 ### MS-0 — Baseline contract
 
-1. Select the exact mise release, compatibility schema, tool-store schema, and maintained filesystem layout.
+1. Record mise v2026.8.3, exact compatibility/protocol/store/receipt schemas, client-driven executor model, and maintained filesystem layout.
 2. Capture current LXC/rollback state and add correct-reason failing contract tests.
 3. Define the machine-readable baseline and convergence request/response without unsafe shell interpolation.
 
@@ -505,7 +541,7 @@ Not applicable: integrated fleet acceptance in MS-4 includes the required operat
 
 | ID | Question | Current Assumption | Blocking? | Owner | Needed By | Status |
 | --- | --- | --- | --- | --- | --- | --- |
-| OQ-001 | Which exact mise release is the initial compatibility pin? | Select one immutable supported release during MS-0. | No | Owner | MS-0 | Open |
+| OQ-001 | Which exact mise release is the initial compatibility pin? | Pin immutable mise v2026.8.3 and its bundled core/registry grammar. | No | Owner | MS-0 | Answered |
 | OQ-002 | Should the root volume grow before cutover? | Keep the current allocation unless acceptance measurements justify expansion; capacity is independently expandable. | No | Infrastructure owner | MS-3 | Open |
 | OQ-003 | What measured pressure should trigger future cleanup policy design? | No automatic GC in this release. | No | Owner | Post-release | Deferred |
 
