@@ -547,9 +547,11 @@ Not applicable: integrated fleet acceptance in MS-4 includes the required operat
 
 ## Deviations Log
 
-| ID      | Spec Reference | Deviation               | Reason             | Approved? |
-| ------- | -------------- | ----------------------- | ------------------ | --------- |
-| DEV-001 | None           | No deviations recorded. | Initial authoring. | Yes       |
+| ID | Spec Reference | Deviation | Reason | Approved? |
+| --- | --- | --- | --- | --- |
+| DEV-001 | None | No deviations recorded. | Initial authoring. | Yes |
+| DEV-002 | FR-005, DR-002 | Verification evidence is captured by the client from MISE_LOG_LEVEL=debug install stderr (pinned mise persists no on-disk verification record and normal-verbosity output labels attempts before they run); receipts are authored by the client from that captured evidence. Declared checksums are enforceable only on the github/http backends, so aqua declarations without observable native verification fail closed at validation. | Empirical OQ-004 capability preflight of pinned mise v2026.8.3 (2026-08-10); bound as verification-evidence-policy-v1. | Yes |
+| DEV-003 | FR-006, FR-007 | The converge transaction creates the install job's process group explicitly with `setsid` (probed as a required worker command) and closes the lock FD in its background subshells; `set -m` is not relied on. | Non-interactive dash ignores `set -m`, leaving deadline/cancellation group kills inert; the deadline watchdog also leaked the lock FD. Discovered in live acceptance (T10/T12), evidence in EV-001. | Yes |
 
 ## References
 

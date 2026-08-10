@@ -2,10 +2,11 @@
 
 ## Current snapshot
 
-- `rexec` v0.1.3 is released via the self-hosted workflow; linux-amd64/darwin-arm64 binaries and `SHA256SUMS` are verified.
+- `rexec` v0.2.0 is released and installed: schema-1 root config, remote-only lifecycle, exact-tool convergence with honest receipts.
+- All 28 fleet repositories migrated in the 2026-08-10 cutover; rollback assets retained.
 - The full CLI and failure matrix is live-verified on `rexec` (Debian 13, 40 CPUs), including provisioning, transport loss, logging, and cleanup.
 - Installed for use: `laptop` has `~/.local/bin/rexec` symlinked to this repo's `bin/rexec` (clone+symlink install model).
-- Eleven `internal/*` packages plus `cmd/rexec` implement the full CLI surface; see `docs/handoff/architecture.md`.
+- Thirteen `internal/*` packages plus `cmd/rexec` implement the full CLI surface (new: `internal/worker` protocol/transaction); see `docs/handoff/architecture.md`.
 - Debian/apt provisioning with OS-detected provider dispatch was added alongside the existing Fedora/dnf5 provider.
 - CLI surface: run/`--shell`, `setup [--check|--upgrade]`, `doctor`, `sync`, `path`, `clean [--cache|--all]`, self-sufficient help, `config init`.
 - Documented policy flags and exit codes remain part of the CLI contract; see `docs/usage.md`.
@@ -13,10 +14,10 @@
 - The race-enabled suite is green; package coverage ranges from 81.2% (`internal/runlog`) to 100%.
 - legacy tooling 5.17.0 is adopted with ADR, Markdown Tooling, Project Spec, CLI Documentation, and maintainer handoff.
 - The Go tooling lane uses Go 1.26.5, Make targets, golangci-lint 2.12.2, and govulncheck 1.6.0.
-- The two canonical target specs pass strict validation and converged in cross-agent review with advisories.
-- One validated format-3 draft plan coordinates both specs and passed cross-agent review with one low advisory.
-- The plan remains unpromoted and implementation has not started.
-- The legacy single-file specification is fully superseded; `docs/usage.md` still documents the built v0.1.3 CLI.
+- The format-3 plan `docs/plans/2026-08-09-rexec-v0-2.md` executed to completion (T1-T13, five live-discovered corrections).
+- Release evidence lives under `docs/evidence/rexec-v0.2/`.
+- The worker runs the v0.2 worker baseline (pinned mise 2026.8.3, store-v1); rollback is the manifest-removal switch per the operations runbook.
+- `docs/usage.md` documents the v0.2.0 CLI, migration, and coupled cutover/rollback.
 - AC-32 Debian parity is live-verified (apt install of ccache on a Debian 13 target); all acceptance criteria now pass on live hardware.
 - Released review fixes harden SSH/config boundaries, canonical path containment, execution logs, cancellation, and concurrent logging.
 - A full-codebase Go style review closed twelve findings; the stuttering `remote.RemoteCommand` is now `remote.Command`.

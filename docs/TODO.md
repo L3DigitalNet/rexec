@@ -6,7 +6,13 @@ Add maintainer requests here with a link to the related issue.
 
 ## Agent tasks
 
-- Approve the two review-ready specs and the combined draft plan before implementation begins.
+- Push the 26 adopting repos' local schema-1 migration commits at your convenience.
+- Migration commit inventory: `docs/evidence/rexec-v0.2/external-checkpoints.md` (operations and remote-execution already pushed).
+- Fix the host root umask 0027 defect breaking CLI unprivileged `pct create`/`start` (recorded in EV-001).
+- Harden operations `worker-baseline.sh` to chmod its parent directories explicitly.
+- Strike Darwin/arm64 from SPEC-IUFN NFR-005's platform matrix at the next spec revision (owner permanently waived macOS; deviation recorded in EV-002).
+- Pin `GOEXPERIMENT` (and consider `-buildvcs`) in `go-release-build` for cross-machine artifact reproducibility.
+- Unify the binless-activation PATH rule into `worker.Converger.Activate` (rule currently lives in `cmd/rexec`, documented as a cross-file contract).
 - Add a test that the pytest-form tables in `internal/parallel` and `cmd/rexec/policy.go` recognize the same invocations.
 
 ## Post-review hardening (code review 2026-08-09)
