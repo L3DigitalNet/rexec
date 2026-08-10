@@ -6,8 +6,10 @@ Add maintainer requests here with a link to the related issue.
 
 ## Agent tasks
 
-- Push the 26 adopting repos' local schema-1 migration commits at your convenience.
-- Migration commit inventory: `docs/evidence/rexec-v0.2/external-checkpoints.md` (operations and remote-execution already pushed).
+- Migration commit inventory: `docs/evidence/rexec-v0.2/external-checkpoints.md` (all listed repositories are now published).
+- Fix `rexec help parallel` to list the `py.test` alias in "Recognized forms" (cmd/rexec/policy.go:316, internal/parallel/transform.go:117).
+  - docs/usage.md already documents the alias; only the embedded help text is missing it.
+  - Requires a help.go edit and a rebuild past the tagged v0.2.0 bytes.
 - Fix the host root umask 0027 defect breaking CLI unprivileged `pct create`/`start` (recorded in EV-001).
 - Harden operations `worker-baseline.sh` to chmod its parent directories explicitly.
 - Strike Darwin/arm64 from SPEC-IUFN NFR-005's platform matrix at the next spec revision (owner permanently waived macOS; deviation recorded in EV-002).
