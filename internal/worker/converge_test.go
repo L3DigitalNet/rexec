@@ -264,10 +264,25 @@ func TestPerIdentityTimeoutKeepsEarlierReceiptsAndRetriesIncrementally(t *testin
 		t.Fatalf("stat first receipt: %v", err)
 	}
 
+	// The fake install runs an order of magnitude longer than the deadline, so
+	// the elapsed time distinguishes an install that was *terminated* at the
+	// deadline from one that merely ran to completion and was classified as a
+	// timeout afterwards. Observed live on the dash worker on 2026-08-10: the
+	// second form took 30.04s against a 2s deadline, because `set -m` is inert
+	// in a non-interactive dash and every group-directed kill found no group.
 	w.configureMise(map[string]string{"FAKE_SLEEP": "30"})
+	started := time.Now()
 	result, err := c.Converge(t.Context(), req)
+	elapsed := time.Since(started)
 	if got := ReasonOf(err); got != ReasonTimeout {
 		t.Fatalf("reason = %q (err=%v)", got, err)
+	}
+	params := testParams()
+	// The margin covers the fixture's own process startup and the poll loops,
+	// while staying far below the 30s install it must not wait for.
+	bound := time.Duration(params.DeadlineSeconds+params.GraceSeconds)*time.Second + 5*time.Second
+	if elapsed > bound {
+		t.Fatalf("the deadline did not terminate the install: converge took %s, want at most %s", elapsed, bound)
 	}
 	var sawWarm, sawFailed bool
 	for _, e := range result.Entries {

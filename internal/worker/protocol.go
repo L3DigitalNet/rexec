@@ -181,12 +181,14 @@ func MiseConfig(id Identity) ([]byte, error) {
 // (FR-002, DR-005).
 //
 // Requirements: a POSIX shell plus coreutils (uname, sed, awk, df, base64,
-// flock from util-linux) and mise on PATH; the command probe below fails early
-// with a distinct status when any is absent, so a missing baseline command is
-// never reported as a schema mismatch (FR-001).
+// flock and setsid from util-linux) and mise on PATH; the command probe below
+// fails early with a distinct status when any is absent, so a missing baseline
+// command is never reported as a schema mismatch (FR-001). setsid is probed here
+// because the converge transaction cannot enforce its deadline without it, and a
+// worker lacking it must fail before any mutation rather than mid-transaction.
 const compatibilityScript = `set -u
 manifest="$1"
-for c in flock base64 df mkdir mv rm sed awk uname mise; do
+for c in flock setsid base64 df mkdir mv rm sed awk uname mise; do
   command -v "$c" >/dev/null 2>&1 || { printf 'rexec: worker baseline is missing required command: %s\n' "$c" >&2; exit 9; }
 done
 [ -r "$manifest" ] || { printf 'rexec: unreadable worker baseline manifest\n' >&2; exit 9; }
@@ -256,12 +258,41 @@ done`
 // directory on success: incomplete bytes must remain inactive and diagnosable
 // as reclaimable residue (DR-003, FR-015).
 //
-// The install runs as a background job under `set -m` so the shell places it in
-// its own process group. That is what makes both the deadline watchdog and the
-// HUP trap able to terminate the whole backend process tree — killing only the
-// direct child would leave a downloader or compiler running after the lock is
-// released (EC-007). Channel loss reaches this script as SIGHUP from sshd,
-// which is why HUP is trapped alongside TERM and INT.
+// The install's process group is created EXPLICITLY by setsid and is never
+// inferred from shell job control: the installed session leader records its own
+// pid in $work/install.pgid, and that recorded id is the only group the deadline
+// watchdog and the HUP trap ever signal. Terminating the whole backend tree is
+// the requirement — killing just the direct child would leave a downloader or
+// compiler running after the lock is released (EC-007).
+//
+// `set -m` was the previous mechanism and has been removed. It grants a
+// background job its own process group only where the shell implements job
+// control for a non-interactive session with no controlling terminal: bash does,
+// and dash — the Debian worker's /bin/sh — prints "can't access tty; job control
+// turned off" and leaves every job in the shell's own group. Observed live on
+// 2026-08-10: a 2-second deadline against a 30-second install returned after
+// 30.04s on the dash worker, because every `kill -- -job` addressed a process
+// group that did not exist. Reading the group id back from the child rather than
+// assuming it equals the job pid is also what makes the signal safe under any
+// /bin/sh: a pid reused as a group id could otherwise name an unrelated group,
+// including this shell's own.
+//
+// Channel loss reaches this script as SIGHUP from sshd, which is why HUP is
+// trapped alongside TERM and INT. Because setsid puts the install in its own
+// session, sshd's signal no longer reaches it as a side effect, so the trap —
+// not the ssh session teardown — is now solely responsible for stopping the
+// install, and it escalates TERM to KILL itself instead of exiting immediately.
+// The escalation polls for the group's death rather than sleeping out the whole
+// grace, so the ordinary case still releases the lock at once. The session
+// leader records its pid before it execs the installer, so the only window in
+// which cancellation falls back to killing the job pid alone is before any
+// backend process exists.
+//
+// The MISE_* values are exported by their own statement instead of prefixing the
+// `exec setsid` command: dash does not pass assignments that prefix a special
+// built-in into the exec'd program's environment (verified 2026-08-10:
+// `dash -c 'FOO=bar exec env'` prints no FOO), so the prefix form would silently
+// install with the worker's default data, cache and configuration paths.
 //
 // Both background subshells close descriptor 9 before doing anything else. The
 // flock lives on the open file description, not on the descriptor, so any
@@ -273,16 +304,13 @@ done`
 // a surviving watchdog also stalls the client waiting for end-of-output.
 //
 // Terminating the watchdog therefore has to be reliable on both worker shells.
-// `set -m` only grants a background job its own process group where the shell
-// implements job control for a non-interactive session without a controlling
-// terminal: bash does, and dash (the Debian worker's /bin/sh) prints "can't
-// access tty; job control turned off" and leaves every job in the shell's own
-// group, where a `kill -- -pid` finds no such group. So the parent kills the
-// watchdog's group and falls back to its pid, and the watchdog itself traps
-// TERM to kill whichever `sleep` it is currently waiting on — the sleep is a
-// separate process that no pid-directed kill of the subshell would ever reach.
-// Each `sleep` is re-recorded before it is waited on so the trap never signals
-// a pid the kernel may already have recycled.
+// The watchdog gets no session of its own — it must die with the transaction,
+// not outlive it — so the parent signals it by pid; there is no group to
+// address. The watchdog in turn traps TERM to kill whichever `sleep` it is
+// waiting on, because that sleep is a separate process no pid-directed kill of
+// the subshell would ever reach. Each `sleep` is recorded before it is waited on
+// and cleared afterwards, so the trap never signals a pid the kernel may already
+// have recycled.
 const convergeScript = `set -u
 lock="$1"; tools="$2"; receipts="$3"; tmp="$4"; cache="$5"; dg="$6"
 deadline="$7"; grace="$8"; minfree="$9"
@@ -322,12 +350,30 @@ rm -rf -- "$work"
 mkdir -p -- "$work/data" || fail install_failed 4
 printf '%s' "$cfg64" | base64 -d > "$work/mise.toml" || fail protocol_error 7
 
-set -m
+install_pgid() {
+  [ -s "$work/install.pgid" ] || return 0
+  IFS= read -r pg < "$work/install.pgid" || return 0
+  case "$pg" in ''|*[!0-9]*) return 0 ;; esac
+  printf '%s' "$pg"
+}
+terminate_install() {
+  pg=$(install_pgid)
+  if [ -z "$pg" ]; then kill -TERM "$job" 2>/dev/null; return 0; fi
+  kill -TERM -"$pg" 2>/dev/null
+  waited=0
+  while [ "$waited" -lt "$grace" ] && kill -0 -"$pg" 2>/dev/null; do
+    sleep 1
+    waited=$(( waited + 1 ))
+  done
+  kill -KILL -"$pg" 2>/dev/null
+  return 0
+}
 (
   exec 9>&-
   cd -- "$work" || exit 90
-  MISE_LOG_LEVEL=debug MISE_YES=1 MISE_DATA_DIR="$work/data" MISE_CACHE_DIR="$cache" \
-    MISE_CONFIG_FILE="$work/mise.toml" mise install --yes
+  MISE_LOG_LEVEL=debug MISE_YES=1 MISE_DATA_DIR="$work/data" MISE_CACHE_DIR="$cache" MISE_CONFIG_FILE="$work/mise.toml"
+  export MISE_LOG_LEVEL MISE_YES MISE_DATA_DIR MISE_CACHE_DIR MISE_CONFIG_FILE
+  exec setsid sh -c 'printf "%s\n" "$$" >"$1/install.pgid" || exit 90; exec mise install --yes' rexec-install "$work"
 ) >"$work/install.out" 2>"$work/install.err" &
 job=$!
 (
@@ -336,14 +382,13 @@ job=$!
   trap '[ -n "$napping" ] && kill "$napping" 2>/dev/null; exit 0' TERM
   sleep "$deadline" & napping=$!
   wait "$napping"
-  : >"$work/timeout"; kill -TERM -"$job" 2>/dev/null
-  sleep "$grace" & napping=$!
-  wait "$napping"
-  kill -KILL -"$job" 2>/dev/null
+  napping=
+  : >"$work/timeout"
+  terminate_install
 ) &
 watchdog=$!
-stop_watchdog() { kill -TERM -"$watchdog" 2>/dev/null || kill -TERM "$watchdog" 2>/dev/null; }
-trap 'kill -TERM -"$job" 2>/dev/null; stop_watchdog; printf "rexec-status signalled\n"; exit 75' HUP INT TERM
+stop_watchdog() { kill -TERM "$watchdog" 2>/dev/null; return 0; }
+trap 'terminate_install; stop_watchdog; printf "rexec-status signalled\n"; exit 75' HUP INT TERM
 wait "$job"; rc=$?
 stop_watchdog
 wait "$watchdog" 2>/dev/null

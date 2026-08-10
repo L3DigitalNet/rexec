@@ -1,6 +1,6 @@
 set -u
 manifest="$1"
-for c in flock base64 df mkdir mv rm sed awk uname mise; do
+for c in flock setsid base64 df mkdir mv rm sed awk uname mise; do
   command -v "$c" >/dev/null 2>&1 || { printf 'rexec: worker baseline is missing required command: %s\n' "$c" >&2; exit 9; }
 done
 [ -r "$manifest" ] || { printf 'rexec: unreadable worker baseline manifest\n' >&2; exit 9; }

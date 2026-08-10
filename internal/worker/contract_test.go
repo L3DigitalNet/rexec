@@ -1,12 +1,90 @@
 package worker
 
 import (
+	"errors"
+	"os"
+	osexec "os/exec"
 	"path"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/L3DigitalNet/remote-execution/internal/config"
 )
+
+// The converge transaction creates the install's process group with setsid, and
+// without it the per-identity deadline cannot terminate anything. A worker that
+// lacks setsid must therefore be refused by the compatibility probe with the
+// distinct baseline status, before any mutation — failing mid-transaction would
+// report an install failure and hide the real cause.
+func TestCompatibilityProbeRequiresSetsid(t *testing.T) {
+	requireWorkerPrimitives(t)
+
+	// A PATH holding every other probed command isolates the one under test:
+	// the probe can fail for no other reason.
+	binDir := t.TempDir()
+	link := func(cmd string, required bool) {
+		t.Helper()
+		resolved, err := osexec.LookPath(cmd)
+		if err != nil {
+			if required {
+				t.Skipf("worker baseline command %q is unavailable", cmd)
+			}
+			return
+		}
+		if err := os.Symlink(resolved, filepath.Join(binDir, cmd)); err != nil {
+			t.Fatalf("link %s: %v", cmd, err)
+		}
+	}
+	for _, cmd := range []string{"sh", "flock", "base64", "df", "mkdir", "mv", "rm", "sed", "awk", "uname", "tr", "head", "cat"} {
+		link(cmd, true)
+	}
+	for _, cmd := range []string{"getconf", "nproc"} {
+		link(cmd, false)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "mise"), []byte(fakeMiseScript), 0o755); err != nil { //nolint:gosec // fixture helper must be executable
+		t.Fatalf("write fake mise: %v", err)
+	}
+	// The manifest is never reached while a command is missing; it only has to
+	// exist for the run that proves the probe gets past the command loop.
+	manifest := filepath.Join(t.TempDir(), "manifest")
+	if err := os.WriteFile(manifest, []byte("record="+CompatibilityRecord+"\n"), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	probe := func() (int, string) {
+		t.Helper()
+		argv := CompatibilityArgv(manifest)
+		cmd := osexec.Command(argv[0], argv[1:]...) //nolint:gosec // fixture executes this package's own script
+		cmd.Env = []string{"PATH=" + binDir}
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		var exitErr *osexec.ExitError
+		switch {
+		case err == nil:
+			return 0, stderr.String()
+		case errors.As(err, &exitErr):
+			return exitErr.ExitCode(), stderr.String()
+		default:
+			t.Fatalf("run probe: %v", err)
+			return 0, ""
+		}
+	}
+
+	code, stderr := probe()
+	if code != statusBaseline {
+		t.Fatalf("probe without setsid exited %d, want the baseline status %d (stderr=%q)", code, statusBaseline, stderr)
+	}
+	if !strings.Contains(stderr, "setsid") {
+		t.Fatalf("the diagnostic does not name the missing command: %q", stderr)
+	}
+
+	link("setsid", true)
+	if code, stderr = probe(); code != 0 {
+		t.Fatalf("probe with setsid present exited %d (stderr=%q)", code, stderr)
+	}
+}
 
 func validLayout() Layout {
 	return Layout{

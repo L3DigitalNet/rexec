@@ -37,12 +37,30 @@ rm -rf -- "$work"
 mkdir -p -- "$work/data" || fail install_failed 4
 printf '%s' "$cfg64" | base64 -d > "$work/mise.toml" || fail protocol_error 7
 
-set -m
+install_pgid() {
+  [ -s "$work/install.pgid" ] || return 0
+  IFS= read -r pg < "$work/install.pgid" || return 0
+  case "$pg" in ''|*[!0-9]*) return 0 ;; esac
+  printf '%s' "$pg"
+}
+terminate_install() {
+  pg=$(install_pgid)
+  if [ -z "$pg" ]; then kill -TERM "$job" 2>/dev/null; return 0; fi
+  kill -TERM -"$pg" 2>/dev/null
+  waited=0
+  while [ "$waited" -lt "$grace" ] && kill -0 -"$pg" 2>/dev/null; do
+    sleep 1
+    waited=$(( waited + 1 ))
+  done
+  kill -KILL -"$pg" 2>/dev/null
+  return 0
+}
 (
   exec 9>&-
   cd -- "$work" || exit 90
-  MISE_LOG_LEVEL=debug MISE_YES=1 MISE_DATA_DIR="$work/data" MISE_CACHE_DIR="$cache" \
-    MISE_CONFIG_FILE="$work/mise.toml" mise install --yes
+  MISE_LOG_LEVEL=debug MISE_YES=1 MISE_DATA_DIR="$work/data" MISE_CACHE_DIR="$cache" MISE_CONFIG_FILE="$work/mise.toml"
+  export MISE_LOG_LEVEL MISE_YES MISE_DATA_DIR MISE_CACHE_DIR MISE_CONFIG_FILE
+  exec setsid sh -c 'printf "%s\n" "$$" >"$1/install.pgid" || exit 90; exec mise install --yes' rexec-install "$work"
 ) >"$work/install.out" 2>"$work/install.err" &
 job=$!
 (
@@ -51,14 +69,13 @@ job=$!
   trap '[ -n "$napping" ] && kill "$napping" 2>/dev/null; exit 0' TERM
   sleep "$deadline" & napping=$!
   wait "$napping"
-  : >"$work/timeout"; kill -TERM -"$job" 2>/dev/null
-  sleep "$grace" & napping=$!
-  wait "$napping"
-  kill -KILL -"$job" 2>/dev/null
+  napping=
+  : >"$work/timeout"
+  terminate_install
 ) &
 watchdog=$!
-stop_watchdog() { kill -TERM -"$watchdog" 2>/dev/null || kill -TERM "$watchdog" 2>/dev/null; }
-trap 'kill -TERM -"$job" 2>/dev/null; stop_watchdog; printf "rexec-status signalled\n"; exit 75' HUP INT TERM
+stop_watchdog() { kill -TERM "$watchdog" 2>/dev/null; return 0; }
+trap 'terminate_install; stop_watchdog; printf "rexec-status signalled\n"; exit 75' HUP INT TERM
 wait "$job"; rc=$?
 stop_watchdog
 wait "$watchdog" 2>/dev/null

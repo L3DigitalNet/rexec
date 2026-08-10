@@ -35,7 +35,7 @@ func requireWorkerPrimitives(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skipf("worker transaction fixtures require a POSIX worker baseline; GOOS=%s", runtime.GOOS)
 	}
-	for _, cmd := range []string{"sh", "flock", "base64", "df", "grep", "mv", "sed", "awk"} {
+	for _, cmd := range []string{"sh", "flock", "setsid", "base64", "df", "grep", "mv", "sed", "awk"} {
 		if _, err := osexec.LookPath(cmd); err != nil {
 			t.Skipf("worker baseline command %q is unavailable", cmd)
 		}
@@ -228,9 +228,9 @@ func (t *localTransport) Run(ctx context.Context, op Op) (int, error) {
 	cmd.Stdin = op.Stdin
 	cmd.Stdout = op.Stdout
 	cmd.Stderr = op.Stderr
-	// The transaction script relies on job control, and its own children must be
-	// reachable as a group for the termination proofs, so the shell gets its own
-	// process group here just as sshd would give it a session.
+	// The shell gets its own process group just as sshd would give it a session,
+	// so the channel-loss proofs can deliver SIGHUP to the whole transaction the
+	// way sshd does without signalling the test binary itself.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 5 * time.Second
