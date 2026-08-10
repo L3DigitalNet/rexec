@@ -17,4 +17,8 @@
 - No canonical Project Spec conversion has started; `docs/usage.md` documents the built CLI.
 - AC-32 Debian parity is live-verified (apt install of ccache on a Debian 13 target); all acceptance criteria now pass on live hardware.
 - Unreleased review fixes harden SSH/config boundaries, canonical path containment, execution logs, cancellation, and concurrent logging.
+- A full-codebase Go style review closed twelve findings; the stuttering `remote.RemoteCommand` is now `remote.Command`.
+- `golangci-lint` enables `modernize`, so the Go gate covers `min`/`max`, `maps.Copy`, and `strings.SplitSeq` idioms.
+- Runnable `Example` functions document `shell.Quote`, `parallel.Transform`, `safety.ValidateUnderRoot`, and `ValidateRelativeArtifact`.
+- `doctor` parses `/etc/os-release` instead of sourcing it, so no rexec path evaluates remote file content as shell.
 - The source fixes are verified without rebuilding `bin/rexec`; that persistent binary remains deferred while another repository is using it.
