@@ -562,8 +562,8 @@ Not applicable: release readiness is completed by MS-4; no additional service, b
 | ID | Spec Reference | Deviation | Reason | Approved? |
 | --- | --- | --- | --- | --- |
 | DEV-001 | None | No deviations recorded. | Initial authoring. | Yes |
-| DEV-002 | NFR-005 | The Darwin/arm64 artifact is built and hash-recorded but never executed; the smoke contract runs on Linux/amd64 only. Permanent: the owner will never operate Apple hardware, so the next spec revision removes Darwin/arm64 from the supported matrix. | Owner decision at the v0.2.0 release (2026-08-10); recorded in EV-002. | Yes |
-| DEV-003 | FR-011, ERR-005 | Post-start cancellation additionally drives a bounded best-effort remote kill of the command's recorded process group over a fresh SSH control command (group id reported in a stdout preamble consumed before streaming); classification remains completion-unknown. | sshd without a PTY does not signal the remote command on channel close; discovered in live acceptance (T13), evidence in EV-001. | Yes |
+| DEV-002 | NFR-005 | The Darwin/arm64 artifact is built and hash-recorded but never executed; the smoke contract runs on Linux/amd64 only. Permanent: the owner will never operate Apple hardware, so the next spec revision removes Darwin/arm64 from the supported matrix. | Owner decision at the v0.2.0 release (2026-08-10); recorded in `docs/evidence/rexec-v0.2/release-acceptance.md`. | Yes |
+| DEV-003 | FR-011, ERR-005 | Post-start cancellation additionally drives a bounded best-effort remote kill of the command's recorded process group over a fresh SSH control command (group id reported in a stdout preamble consumed before streaming); classification remains completion-unknown. | sshd without a PTY does not signal the remote command on channel close; discovered in live acceptance (T13), evidence in `docs/evidence/rexec-v0.2/live-acceptance.md`. | Yes |
 
 ## References
 
