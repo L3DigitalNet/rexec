@@ -262,6 +262,27 @@ done`
 // direct child would leave a downloader or compiler running after the lock is
 // released (EC-007). Channel loss reaches this script as SIGHUP from sshd,
 // which is why HUP is trapped alongside TERM and INT.
+//
+// Both background subshells close descriptor 9 before doing anything else. The
+// flock lives on the open file description, not on the descriptor, so any
+// process that merely inherits it keeps the worker-wide mutation lock held for
+// as long as it lives. Observed live on 2026-08-10: the watchdog's `sleep`
+// survived a completed transaction holding descriptor 9, and the next
+// identity's converge waited on `rexec-lock waiting` for the remainder of the
+// 1800-second deadline. The same inheritance covers the shell's stdout pipe, so
+// a surviving watchdog also stalls the client waiting for end-of-output.
+//
+// Terminating the watchdog therefore has to be reliable on both worker shells.
+// `set -m` only grants a background job its own process group where the shell
+// implements job control for a non-interactive session without a controlling
+// terminal: bash does, and dash (the Debian worker's /bin/sh) prints "can't
+// access tty; job control turned off" and leaves every job in the shell's own
+// group, where a `kill -- -pid` finds no such group. So the parent kills the
+// watchdog's group and falls back to its pid, and the watchdog itself traps
+// TERM to kill whichever `sleep` it is currently waiting on — the sleep is a
+// separate process that no pid-directed kill of the subshell would ever reach.
+// Each `sleep` is re-recorded before it is waited on so the trap never signals
+// a pid the kernel may already have recycled.
 const convergeScript = `set -u
 lock="$1"; tools="$2"; receipts="$3"; tmp="$4"; cache="$5"; dg="$6"
 deadline="$7"; grace="$8"; minfree="$9"
@@ -303,16 +324,28 @@ printf '%s' "$cfg64" | base64 -d > "$work/mise.toml" || fail protocol_error 7
 
 set -m
 (
+  exec 9>&-
   cd -- "$work" || exit 90
   MISE_LOG_LEVEL=debug MISE_YES=1 MISE_DATA_DIR="$work/data" MISE_CACHE_DIR="$cache" \
     MISE_CONFIG_FILE="$work/mise.toml" mise install --yes
 ) >"$work/install.out" 2>"$work/install.err" &
 job=$!
-( sleep "$deadline"; : >"$work/timeout"; kill -TERM -"$job" 2>/dev/null; sleep "$grace"; kill -KILL -"$job" 2>/dev/null ) &
+(
+  exec 9>&-
+  napping=
+  trap '[ -n "$napping" ] && kill "$napping" 2>/dev/null; exit 0' TERM
+  sleep "$deadline" & napping=$!
+  wait "$napping"
+  : >"$work/timeout"; kill -TERM -"$job" 2>/dev/null
+  sleep "$grace" & napping=$!
+  wait "$napping"
+  kill -KILL -"$job" 2>/dev/null
+) &
 watchdog=$!
-trap 'kill -TERM -"$job" 2>/dev/null; printf "rexec-status signalled\n"; exit 75' HUP INT TERM
+stop_watchdog() { kill -TERM -"$watchdog" 2>/dev/null || kill -TERM "$watchdog" 2>/dev/null; }
+trap 'kill -TERM -"$job" 2>/dev/null; stop_watchdog; printf "rexec-status signalled\n"; exit 75' HUP INT TERM
 wait "$job"; rc=$?
-kill "$watchdog" 2>/dev/null
+stop_watchdog
 wait "$watchdog" 2>/dev/null
 trap - HUP INT TERM
 

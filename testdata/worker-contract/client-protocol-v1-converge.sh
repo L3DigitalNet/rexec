@@ -39,16 +39,28 @@ printf '%s' "$cfg64" | base64 -d > "$work/mise.toml" || fail protocol_error 7
 
 set -m
 (
+  exec 9>&-
   cd -- "$work" || exit 90
   MISE_LOG_LEVEL=debug MISE_YES=1 MISE_DATA_DIR="$work/data" MISE_CACHE_DIR="$cache" \
     MISE_CONFIG_FILE="$work/mise.toml" mise install --yes
 ) >"$work/install.out" 2>"$work/install.err" &
 job=$!
-( sleep "$deadline"; : >"$work/timeout"; kill -TERM -"$job" 2>/dev/null; sleep "$grace"; kill -KILL -"$job" 2>/dev/null ) &
+(
+  exec 9>&-
+  napping=
+  trap '[ -n "$napping" ] && kill "$napping" 2>/dev/null; exit 0' TERM
+  sleep "$deadline" & napping=$!
+  wait "$napping"
+  : >"$work/timeout"; kill -TERM -"$job" 2>/dev/null
+  sleep "$grace" & napping=$!
+  wait "$napping"
+  kill -KILL -"$job" 2>/dev/null
+) &
 watchdog=$!
-trap 'kill -TERM -"$job" 2>/dev/null; printf "rexec-status signalled\n"; exit 75' HUP INT TERM
+stop_watchdog() { kill -TERM -"$watchdog" 2>/dev/null || kill -TERM "$watchdog" 2>/dev/null; }
+trap 'kill -TERM -"$job" 2>/dev/null; stop_watchdog; printf "rexec-status signalled\n"; exit 75' HUP INT TERM
 wait "$job"; rc=$?
-kill "$watchdog" 2>/dev/null
+stop_watchdog
 wait "$watchdog" 2>/dev/null
 trap - HUP INT TERM
 

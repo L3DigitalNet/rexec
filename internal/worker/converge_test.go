@@ -381,6 +381,155 @@ func TestChannelLossTerminatesRemoteProcessGroup(t *testing.T) {
 	}
 }
 
+// lockHolders names every live process that still has the cold-install lock
+// file open, with its command line. The lock is released only when the last
+// descriptor on that open file description is closed, so a background process
+// that merely inherited the transaction's descriptor keeps the whole worker
+// serialized even after the transaction exits. Naming the holder is what lets
+// the assertion below distinguish a real leak from a fixture that never ran.
+func lockHolders(t *testing.T, lockPath string) []string {
+	t.Helper()
+	target, err := filepath.EvalSymlinks(lockPath)
+	if err != nil {
+		target = lockPath
+	}
+	matches, err := filepath.Glob("/proc/[0-9]*/fd/*")
+	if err != nil {
+		t.Fatalf("scan open descriptors: %v", err)
+	}
+	var holders []string
+	for _, fd := range matches {
+		if resolved, err := os.Readlink(fd); err != nil || resolved != target {
+			continue
+		}
+		pid := filepath.Base(filepath.Dir(filepath.Dir(fd)))
+		raw, err := os.ReadFile(filepath.Join("/proc", pid, "cmdline")) //nolint:gosec // /proc path built from a scanned pid
+		if err != nil {
+			continue
+		}
+		cmdline := strings.TrimSpace(strings.ReplaceAll(string(raw), "\x00", " "))
+		if len(cmdline) > 120 {
+			cmdline = cmdline[:120] + "..."
+		}
+		holders = append(holders, "pid "+pid+" ("+strings.TrimPrefix(fd, "/proc/"+pid+"/fd/")+"): "+cmdline)
+	}
+	return holders
+}
+
+// coldLockIsFree answers the question the next identity's transaction asks: can
+// the lock be taken right now? A non-blocking flock is the direct observation,
+// and it is checked alongside the holder scan because either one alone can miss
+// a leak — an inherited descriptor with no flock call of its own still pins the
+// lock, and a holder can appear between the two probes.
+func coldLockIsFree(t *testing.T, lockPath string) bool {
+	t.Helper()
+	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // the fixture's own lock path
+	if err != nil {
+		t.Fatalf("open lock: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return false
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return true
+}
+
+func assertColdLockReleased(t *testing.T, w *fakeWorker, within time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	var holders []string
+	for {
+		holders = lockHolders(t, w.layout.LockPath)
+		if len(holders) == 0 && coldLockIsFree(t, w.layout.LockPath) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the cold-install lock was still held %s after the transaction ended; holders: %v", within, holders)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A finished transaction must leave the cold-install lock takeable at once.
+// Observed live on 2026-08-10: the deadline watchdog's `sleep` inherited the
+// lock descriptor and outlived the transaction, so consecutive cold installs
+// queued behind an already-published identity for the rest of its deadline.
+// The deadline here is far longer than the fake install, so a surviving
+// watchdog is unambiguous rather than a timing artifact.
+func TestCompletedConvergeReleasesColdInstallLock(t *testing.T) {
+	w := newFakeWorker(t)
+	c := &Converger{Transport: w.transport(), Layout: w.layout,
+		Params: ConvergeParams{DeadlineSeconds: 60, GraceSeconds: 5, MinFreeKiB: 1}}
+	req := newRequest(t, w, coreTool("node", "22.11.0"))
+
+	result, err := c.Converge(t.Context(), req)
+	if err != nil {
+		// A watchdog that outlives the transaction inherits the shell's stdout
+		// pipe as well as the lock descriptor, so the transport can lose the
+		// channel before this assertion is ever reached. Reporting the holders
+		// here keeps that failure attributable to the leak rather than to the
+		// transport.
+		t.Fatalf("converge: %v; lock holders: %v", err, lockHolders(t, w.layout.LockPath))
+	}
+	if result.Entries[0].Status != StatusInstalled {
+		t.Fatalf("fixture did not install: %+v", result.Entries)
+	}
+	assertColdLockReleased(t, w, 2*time.Second)
+
+	// The next identity must acquire without waiting, which is the observable
+	// the live regression broke.
+	second := newRequest(t, w, coreTool("go", "1.26.5"))
+	done := make(chan error, 1)
+	go func() {
+		_, convErr := c.Converge(context.Background(), second)
+		done <- convErr
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("consecutive cold converge: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the next identity queued behind the completed transaction's lock")
+	}
+}
+
+// Channel loss must release the lock within the termination grace, not hold it
+// for the remainder of the deadline: the client is gone, and the next request
+// arrives on a new connection that would otherwise block.
+func TestChannelLossReleasesColdInstallLock(t *testing.T) {
+	w := newFakeWorker(t)
+	w.configureMise(map[string]string{"FAKE_SLEEP": "30"})
+	transport := w.transport()
+	c := &Converger{Transport: transport, Layout: w.layout,
+		Params: ConvergeParams{DeadlineSeconds: 120, GraceSeconds: 1, MinFreeKiB: 1}}
+	req := newRequest(t, w, coreTool("node", "22.11.0"))
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.Converge(context.Background(), req)
+		done <- err
+	}()
+	waitFor(t, 5*time.Second, func() bool {
+		matches, _ := filepath.Glob(filepath.Join(w.layout.Temp, "*", "grandchild.pid"))
+		return len(matches) > 0
+	})
+	pgid := transport.lastPGID()
+	if pgid == 0 {
+		t.Fatal("no transaction process group observed")
+	}
+	if err := syscall.Kill(-pgid, syscall.SIGHUP); err != nil {
+		t.Fatalf("deliver SIGHUP: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("convergence did not return after channel loss")
+	}
+	assertColdLockReleased(t, w, 5*time.Second)
+}
+
 func waitFor(t *testing.T, limit time.Duration, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(limit)
