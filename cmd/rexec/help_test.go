@@ -88,6 +88,24 @@ func TestExitCodeTableCoversEveryStatus(t *testing.T) {
 	}
 }
 
+// Token-presence checks cannot prove that help preserves the safety semantics
+// attached to a flag or shared exit code. Pin the distinctions where a
+// plausible shorter description would mislead a user about destructive writes
+// or whether their requested remote command may have started.
+func TestHelpDocumentsSafetySemantics(t *testing.T) {
+	t.Parallel()
+
+	if !strings.Contains(helpConfig, "Symbolic-link targets are always") {
+		t.Error("config help does not preserve the unconditional symbolic-link refusal")
+	}
+	if !strings.Contains(exitCodeTable(), "pre-command control failure") {
+		t.Error("exit-code help does not include control failures in exit 21")
+	}
+	if !strings.Contains(exitCodeTable(), "may have started; completion unknown") {
+		t.Error("exit-code help does not preserve uncertainty after transport failure")
+	}
+}
+
 func itoa(n int) string {
 	if n == 0 {
 		return "0"

@@ -19,7 +19,7 @@ ln -sf "$PWD/bin/rexec" ~/.local/bin/rexec
 Make sure `~/.local/bin` is on `PATH`. To update, run `git pull && make build`; the symlink keeps pointing at the freshly built binary. On a machine without a clone or a Go toolchain, download a versioned binary (linux-amd64, darwin-arm64) with a checksum from the [GitHub Releases](https://github.com/L3DigitalNet/remote-execution/releases) page instead, and install it under the plain `rexec` name:
 
 ```bash
-install -m 0755 rexec-v0.1.0-linux-amd64 ~/.local/bin/rexec
+install -m 0755 rexec-v0.1.2-linux-amd64 ~/.local/bin/rexec
 ```
 
 `go install ./cmd/rexec` also remains available as a from-source path.
@@ -51,12 +51,12 @@ rexec -- uv run pytest
 - **Full remote CPU use**: `rexec` detects the remote CPU count and rewrites recognized test/build invocations to use it, unless `--no-auto-parallel` is given.
 - **Artifact pull**: `--pull PATH` copies files or directories back from the remote workspace after the command completes.
 - **`.rexecignore`**: an optional per-repository file listing extra `rsync` exclude patterns for files that should stay local.
-- **Repository-local execution log**: `<repo>/.rexec/history.jsonl` records one JSON line per invocation (mode, exit code, durations, remote CPU count) and `last-run.log` keeps the last run's debug diagnostics. The directory ignores itself and is never synchronized.
+- **Repository-local execution log**: `<repo>/.rexec/history.jsonl` records one redacted JSON line per invocation (mode, exit code, durations, remote CPU count) and `last-run.log` keeps the most recent available run's redacted debug diagnostics. A concurrent writer skips that best-effort file. The directory ignores itself and is never synchronized.
 - **`rexec doctor` / `rexec setup`**: an environment checklist and a converge step for the remote host's declared package/tool baseline, useful for unattended agent or VS Code execution.
 
-`rexec --help` prints the complete manual, and `rexec help <topic>` covers `config`, `ignore`, `parallel`, `caches`, and `exit-codes`; the binary carries its own documentation.
+`rexec --help` prints the complete manual, and `rexec help <topic>` covers `config`, `ignore`, `parallel`, `caches`, `logging`, and `exit-codes`; the binary carries its own documentation.
 
-See `docs/usage.md` for the full CLI reference (flags, subcommands, configuration layers, exit codes) and `docs/remote-execution.md` for the specification this implementation follows.
+See `docs/usage.md` for the full CLI reference (flags, subcommands, configuration layers, exit codes) and `docs/specs/remote-execution.md` for the specification this implementation follows.
 
 ## Development
 

@@ -16,7 +16,7 @@ The unprivileged presence check (`rpm -q`) keeps `--`, since `rpm` accepts it.
 
 ## Verification
 
-Re-verified live on `worker` 2026-08-09: dnf5 accepted the argv and installed `ccache-4.12.3-1.fc44`. Covered by `internal/provision/fedora_test.go`. See spec `docs/remote-execution.md` AC-33 and its §"System package installation" guidance (around line 2344).
+Re-verified live on `worker` 2026-08-09: dnf5 accepted the argv and installed `ccache-4.12.3-1.fc44`. Covered by `internal/provision/fedora_test.go`. See spec `docs/specs/remote-execution.md` AC-33 and its §"System package installation" guidance (around line 2344).
 
 ## Lesson
 

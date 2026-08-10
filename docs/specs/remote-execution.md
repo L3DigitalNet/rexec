@@ -880,7 +880,7 @@ Client-side conditions SHALL use a small documented set of reserved statuses tha
 | `2`  | usage: the command line could not be interpreted                             |
 | `3`  | `rexec setup --check` found drift; the host was not changed                  |
 | `20` | the remote host was unavailable before the command started (`--remote-only`) |
-| `21` | local client, configuration, or workspace-lock failure                       |
+| `21` | client, configuration, workspace-lock, or pre-command control failure        |
 | `22` | synchronization failure; the command was not started                         |
 | `23` | transport failure after the command may have started; completion unknown     |
 | `24` | the command succeeded but `--pull` artifact retrieval failed                 |
@@ -1426,6 +1426,7 @@ Requirements:
    ignore      .rexecignore syntax, and what exclusion does not remove
    parallel    REXEC_JOBS, automatic parallelism, and its precedence rules
    caches      remote workspace layout and the [env] cache placeholders
+   logging     the repository-local execution log under .rexec/
    exit-codes  every exit status rexec can produce
    ```
 
@@ -2197,6 +2198,7 @@ rexec help config
 rexec help ignore
 rexec help parallel
 rexec help caches
+rexec help logging
 rexec help exit-codes
 rexec setup --help
 ```
@@ -2212,7 +2214,7 @@ rexec config init
 rexec config init --repo
 ```
 
-write the annotated user and repository configuration files respectively, creating parent directories as needed and printing the path written. Re-running either against an existing file changes nothing and fails; with `--force` it overwrites. The written content is accepted by `rexec`'s own configuration parser and matches what `rexec help config` prints.
+write the annotated user and repository configuration files respectively, creating parent directories as needed and printing the path written. Re-running either against an existing file changes nothing and fails; with `--force` an existing regular file is overwritten. A symbolic-link target is always refused, including with `--force`. The written content is accepted by `rexec`'s own configuration parser and matches what `rexec help config` prints.
 
 **Status:** Covered by automated tests; not yet live-verified.
 

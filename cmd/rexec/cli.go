@@ -23,10 +23,12 @@ const usageText = `usage:
 subcommands:
   setup [--check|--upgrade]   converge the remote host to the declared baseline
   doctor                      run the environment checklist
-  sync                        synchronize the workspace without executing
+  sync [--no-wait]            synchronize the workspace without executing
   path                        print the remote workspace path
-  clean [--cache|--all]       remove remote workspace state
-  config init [--repo]        write an annotated starter configuration file
+  clean [--cache|--all] [--no-wait]
+                              remove remote workspace state
+  config init [--repo] [--force]
+                              write an annotated starter configuration file
   help [topic]                print the full manual, or one topic
 
 options:

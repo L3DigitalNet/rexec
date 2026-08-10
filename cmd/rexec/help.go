@@ -35,7 +35,7 @@ var exitCodeRows = []exitCodeRow{
 	{exitUsage, "usage: the command line could not be interpreted"},
 	{exitSetupDrift, "rexec setup --check found drift; the host was not changed"},
 	{remote.ExitRemoteUnavailable, "the remote host was unavailable before the command started"},
-	{remote.ExitClientFailure, "local client, configuration or workspace-lock failure"},
+	{remote.ExitClientFailure, "client, configuration, lock or pre-command control failure"},
 	{remote.ExitSyncFailure, "synchronization failed; the command was not started"},
 	{remote.ExitTransportAfterStart, "ssh failed after the command may have started; completion unknown"},
 	{remote.ExitArtifactFailure, "the command succeeded but --pull retrieval failed"},
@@ -328,8 +328,8 @@ one-line explanation, so the file doubles as the reference.
 
   --repo      Write <repository-root>/.rexec.toml instead of the user configuration file.
               Requires the current directory to be inside a git repository.
-  --force     Overwrite an existing file. Without it an existing file is left untouched
-              and the command fails.
+  --force     Overwrite an existing regular file. Symbolic-link targets are always
+              refused; without this flag any existing file is left untouched.
   -v, -vv     Diagnostics on stderr at info and debug level.
 
 Without --repo the target is ~/.config/rexec/config.toml, or the equivalent under
@@ -521,7 +521,8 @@ rexec records what it did in the repository it did it in, under <repo>/.rexec/:
 
   history.jsonl    one JSON record appended per invocation
   history.jsonl.1  the single previous generation, kept after rotation
-  last-run.log     the most recent available run's redacted debug diagnostics
+  last-run.log     the most recent available run's redacted debug diagnostics; a
+                   concurrent writer skips this best-effort file
   .gitignore       "*", written on first use, so the directory ignores itself
 
 last-run.log always holds debug-level detail whatever -v you passed, because the run you

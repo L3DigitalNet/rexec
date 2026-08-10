@@ -14,7 +14,7 @@ rexec <subcommand> [options]
 
 ## DESCRIPTION
 
-`rexec` synchronizes the current repository to `worker` over `rsync`, runs the given command there over `ssh`, streams its output back, and exits with the remote command's own exit code. When the remote host is unavailable it falls back to running the command locally unless `--remote-only` is given. See `docs/remote-execution.md` for the full specification this implementation follows.
+`rexec` synchronizes the current repository to `worker` over `rsync`, runs the given command there over `ssh`, streams its output back, and exits with the remote command's own exit code. When the remote host is unavailable it falls back to running the command locally unless `--remote-only` is given. See `docs/specs/remote-execution.md` for the full specification this implementation follows.
 
 ## INSTALLATION
 
@@ -31,7 +31,7 @@ ln -sf "$PWD/bin/rexec" ~/.local/bin/rexec
 Make sure `~/.local/bin` is on `PATH`. Update with `git pull && make build`; `rexec --version` reports the release version. Machines without a clone or a Go toolchain can instead download a versioned binary (linux-amd64, darwin-arm64) with a checksum from GitHub Releases and install it under the plain `rexec` name:
 
 ```bash
-install -m 0755 rexec-v0.1.0-linux-amd64 ~/.local/bin/rexec
+install -m 0755 rexec-v0.1.2-linux-amd64 ~/.local/bin/rexec
 ```
 
 `go install ./cmd/rexec` also remains available as a from-source path.
@@ -199,9 +199,9 @@ Each `--pull` path is validated lexically and then resolved on the remote host. 
 | `2` | Usage error. |
 | `3` | `rexec setup --check` found drift between declared and actual state. |
 | `20` | Remote unavailable (and `--remote-only` prevented fallback). |
-| `21` | Client-side failure unrelated to the remote command. |
+| `21` | Client, configuration, workspace-lock, or pre-command remote control failure. |
 | `22` | Sync (rsync) failure. |
-| `23` | Transport failure after the remote command had already started. |
+| `23` | Transport failure after the remote command may have started; completion is unknown. |
 | `24` | Artifact pull failure. |
 | `25` | Package convergence succeeded but declared tools remain unresolved. |
 
@@ -280,4 +280,4 @@ Logging is best-effort: if the log cannot be written — an unwritable repositor
 
 ## SEE ALSO
 
-`rexec --help` and `rexec help <topic>` (the manual embedded in the binary), `docs/remote-execution.md` (full specification), `docs/handoff/architecture.md` (package structure).
+`rexec --help` and `rexec help <topic>` (the manual embedded in the binary), `docs/specs/remote-execution.md` (full specification), `docs/handoff/architecture.md` (package structure).

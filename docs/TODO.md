@@ -6,7 +6,7 @@ Add maintainer requests here with a link to the related issue.
 
 ## Agent tasks
 
-- Convert `docs/remote-execution.md` to a canonical Project Spec only after a reviewed mapping preserves its existing requirements and intent.
+- Convert `docs/specs/remote-execution.md` to a canonical Project Spec only after a reviewed mapping preserves its existing requirements and intent.
 - Add a test that the pytest-form tables in `internal/parallel` and `cmd/rexec/policy.go` recognize the same invocations.
 
 ## Post-review hardening (code review 2026-08-09)
