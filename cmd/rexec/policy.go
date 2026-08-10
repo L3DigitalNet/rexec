@@ -25,11 +25,6 @@ const (
 	// scripts can tell "you invoked rexec wrong" from "the run failed".
 	exitUsage = 2
 
-	// exitSetupDrift reports that `rexec setup --check` found declared
-	// requirements the host does not satisfy. It is a report, not an error, so
-	// it is kept distinct from every failure code.
-	exitSetupDrift = 3
-
 	// exitSetupUnsatisfied reports that package convergence succeeded but
 	// declared tools remain absent (provision.UnsatisfiedToolsError). Typed
 	// configuration declares only how to probe a tool, never how to install it,

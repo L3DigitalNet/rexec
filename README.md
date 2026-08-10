@@ -1,6 +1,8 @@
 # remote-execution
 
-`rexec` runs a repository's own commands on a spare LAN workstation or server instead of your laptop: it syncs the working tree over `rsync`, runs the command over `ssh` with the remote host's full CPU count, streams output back live, and exits with the command's own status. When the remote host is unreachable, it falls back to running the command locally, so a single invocation works the same whether the host is up or not.
+`rexec` runs a repository's own commands on a spare LAN workstation or server instead of your laptop: it validates the worker, converges the exact tool environment the repository declares, syncs the working tree over `rsync`, runs the command over `ssh` with the worker's full CPU count, streams output back live, and exits with the command's own status.
+
+Execution is remote-only. There is no local fallback: if anything fails before the command starts, the invocation fails with a classified status and the command provably never ran anywhere. To run something locally, run it directly — `rexec` is not in that path.
 
 The result is a heavier dev loop, such as a full test suite or a parallel build, off your local machine without a bespoke remote-execution setup: `rexec` drops into VS Code tasks and coding-agent tool calls as an ordinary shell command.
 
@@ -19,27 +21,27 @@ ln -sf "$PWD/bin/rexec" ~/.local/bin/rexec
 Make sure `~/.local/bin` is on `PATH`. To update, run `git pull && make build`; the symlink keeps pointing at the freshly built binary. On a machine without a clone or a Go toolchain, download a versioned binary (linux-amd64, darwin-arm64) with a checksum from the [GitHub Releases](https://github.com/L3DigitalNet/remote-execution/releases) page instead, and install it under the plain `rexec` name:
 
 ```bash
-install -m 0755 rexec-v0.1.3-linux-amd64 ~/.local/bin/rexec
+install -m 0755 rexec-v0.2.0-linux-amd64 ~/.local/bin/rexec
 ```
 
 `go install ./cmd/rexec` also remains available as a from-source path.
 
-Write a starter configuration:
+Write the repository's configuration, from inside the repository:
 
 ```bash
 rexec config init
 ```
 
-That creates `~/.config/rexec/config.toml` with every key, its default, and a one-line explanation, and only `host` active. Set `host` to an alias already configured in `~/.ssh/config`; `rexec` does not duplicate hostname, user, or key configuration that belongs there. Run `rexec config init --repo` to add a `.rexec.toml` for a repository, and `rexec help config` to read the same reference without writing a file.
+That creates `<repository-root>/.rexec.toml` with every key, its compiled default, and a one-line explanation, and only `schema` and `host` active. Set `host` to an alias already configured in `~/.ssh/config`; `rexec` does not duplicate hostname, user, or key configuration that belongs there. This one file plus the compiled defaults are the whole of effective configuration: there is no user-level file. Run `rexec config show` to see the effective values with each value's source, and `rexec help config` to read the same reference without writing a file.
 
-Confirm the host is ready, then converge it to any declared package baseline:
+Confirm the worker is ready, then converge it to the declared package and tool baseline:
 
 ```bash
 rexec doctor
 rexec setup
 ```
 
-Run a command remotely, falling back locally if the host is unreachable:
+Run a command on the worker:
 
 ```bash
 rexec -- uv run pytest
@@ -47,16 +49,16 @@ rexec -- uv run pytest
 
 ## Features
 
-- **Transparent fallback**: the same command runs remotely or locally depending on host availability, without changing how you invoke it.
-- **Full remote CPU use**: `rexec` detects the remote CPU count and rewrites recognized test/build invocations to use it, unless `--no-auto-parallel` is given.
-- **Artifact pull**: `--pull PATH` copies files or directories back from the remote workspace after the command completes.
-- **`.rexecignore`**: an optional per-repository file listing extra `rsync` exclude patterns for files that should stay local.
+- **Exact tool environments**: `[tools]` declares each tool at one exact version, resolved through a pinned mise release. Every identity is installed once into the worker's shared immutable store, validated, and published with a receipt; later invocations reuse those bytes.
+- **Full worker CPU use**: `rexec` reads the worker's effective CPU count and rewrites recognized test/build invocations to use it, unless `--no-auto-parallel` is given.
+- **Artifact pull**: `--pull PATH` copies files or directories back from the worker workspace after the command completes.
+- **Ordered exclusions**: `[sync] exclude` adds repository patterns after the mandatory `.git/` and `.rexec/` rules and the built-in defaults, in the order written.
 - **Repository-local execution log**: `<repo>/.rexec/history.jsonl` records one redacted JSON line per invocation, including correlation, phase, reason, outcomes, and timings. `diagnostics.log` appends correlated redacted debug diagnostics instead of overwriting prior evidence. The directory ignores itself and is never synchronized.
-- **`rexec doctor` / `rexec setup`**: an environment checklist and a converge step for the remote host's declared package/tool baseline, useful for unattended agent or VS Code execution.
+- **`rexec doctor` / `rexec setup`**: an environment checklist and a converge step for the worker's declared package and tool baseline, useful for unattended agent or VS Code execution.
 
-`rexec --help` prints the complete manual, and `rexec help <topic>` covers `config`, `ignore`, `parallel`, `caches`, `logging`, and `exit-codes`; the binary carries its own documentation.
+`rexec --help` prints the complete manual, and `rexec help <topic>` covers `config`, `tools`, `migrate`, `exclusions`, `parallel`, `caches`, `logging`, and `exit-codes`; the binary carries its own documentation.
 
-See `docs/usage.md` for the released v0.1.3 CLI reference. The target hard-cut contract is split between `docs/specs/rexec-tool.md` and `docs/specs/rexec-worker-lxc.md`.
+See `docs/usage.md` for the full CLI reference, including the migration from v0.1 and the coupled cutover and rollback procedure. The normative contract is split between `docs/specs/rexec-tool.md` and `docs/specs/rexec-worker-lxc.md`.
 
 ## Development
 

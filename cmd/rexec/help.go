@@ -5,7 +5,8 @@ import (
 	"io"
 	"strings"
 
-	"github.com/L3DigitalNet/remote-execution/internal/remote"
+	"github.com/L3DigitalNet/remote-execution/internal/config"
+	"github.com/L3DigitalNet/remote-execution/internal/sync"
 )
 
 // The help text is the product's only documentation once the binary has been
@@ -14,9 +15,15 @@ import (
 // and `rexec help <topic>` alone. Anything added to the CLI belongs here in the
 // same change; TestHelpMentionsEveryFlag enforces that for flags.
 //
-// The exit-code table and the configuration reference are generated from the
-// constants and template strings the program itself uses, so help cannot drift
-// into describing behaviour the binary does not have.
+// The exit-code table, the core tool inventory, the SSH bounds and the
+// exclusion list are generated from the constants the program itself applies,
+// so help cannot drift into describing behaviour the binary does not have.
+//
+// This surface describes the v0.2 hard cut only. There is no local execution
+// path, no fallback, no user-level configuration and no `.rexecignore`, so no
+// page here may show one: help that still advertised a removed surface would
+// send a reader to a command line the parser now rejects (SPEC-IUFN §17.1,
+// §18.7).
 //
 // Help output carries no markup: it is read in a terminal, so command names are
 // written plainly rather than quoted or backticked. Lines stay within 100
@@ -29,24 +36,24 @@ type exitCodeRow struct {
 }
 
 // exitCodeRows documents every status rexec produces on its own behalf. The
-// numbers come from the constants classify() applies, never from literals typed
-// into prose.
+// numbers come from the target status constants statusForReason maps reasons
+// onto, never from literals typed into prose.
 var exitCodeRows = []exitCodeRow{
-	{exitUsage, "usage: the command line could not be interpreted"},
-	{exitSetupDrift, "rexec setup --check found drift; the host was not changed"},
-	{remote.ExitRemoteUnavailable, "the remote host was unavailable before the command started"},
-	{remote.ExitClientFailure, "client, configuration, lock or pre-command control failure"},
-	{remote.ExitSyncFailure, "synchronization failed; the command was not started"},
-	{remote.ExitTransportAfterStart, "ssh failed after the command may have started; completion unknown"},
-	{remote.ExitArtifactFailure, "the command succeeded but --pull retrieval failed"},
-	{exitSetupUnsatisfied, "packages converged but declared tools are still missing"},
+	{statusUsage, "usage: the command line could not be interpreted"},
+	{statusCheckDrift, "rexec setup --check found drift; the worker was not changed"},
+	{statusWorkerUnavailable, "the worker was unreachable or incompatible before the command started"},
+	{statusClientOrCancelled, "client, configuration, lock or pre-command control failure, or cancellation"},
+	{statusSyncFailure, "synchronization failed; the command was not started"},
+	{statusCompletionUnknown, "the transport failed after the command may have started; completion unknown"},
+	{statusPullOnly, "the command succeeded but --pull retrieval failed"},
+	{statusSetupUnsatisfied, "packages converged but declared tools are still missing"},
 }
 
 // exitCodeTable renders the table shared by the overview and the exit-codes
 // topic.
 func exitCodeTable() string {
 	var b strings.Builder
-	b.WriteString("  0        the command succeeded (remotely, or locally after fallback)\n")
+	b.WriteString("  0        the command succeeded on the worker\n")
 	b.WriteString("  N        any status not listed below is your command's own, unchanged\n")
 	for _, row := range exitCodeRows {
 		fmt.Fprintf(&b, "  %-8d %s\n", row.code, row.desc)
@@ -63,12 +70,15 @@ type helpTopic struct {
 
 // helpTopics is the ordered topic index. Order is presentation order, not
 // alphabetical: configuration comes first because it is what a fresh install
-// needs first.
+// needs first, and migrate sits beside it because a v0.1 repository cannot run
+// at all until it is migrated.
 var helpTopics = []helpTopic{
-	{"config", "complete annotated reference for both configuration files", topicConfig()},
-	{"ignore", ".rexecignore syntax, and what exclusion does not remove", topicIgnore},
+	{"config", "complete annotated reference for the one configuration file", topicConfig()},
+	{"tools", "the exact [tools] grammar, core names and qualified backends", topicTools()},
+	{"migrate", "moving a v0.1 repository onto schema 1, and rolling back", topicMigrate},
+	{"exclusions", "which paths are withheld from the worker, in the order applied", topicExclusions()},
 	{"parallel", "REXEC_JOBS, automatic parallelism and its precedence rules", topicParallel},
-	{"caches", "remote workspace layout and the [env] cache placeholders", topicCaches},
+	{"caches", "worker-reported layout and the [env] placeholders", topicCaches},
 	{"logging", "the repository-local execution log under .rexec/", topicLogging},
 	{"exit-codes", "every exit status rexec can produce", topicExitCodes()},
 }
@@ -125,8 +135,8 @@ func printSubcommandHelp(w io.Writer, sub string) {
 // overviewHelp renders `rexec --help`.
 func overviewHelp() string {
 	return fmt.Sprintf(`NAME
-  rexec - run a repository's own commands on a remote worker host, with transparent local
-  fallback.
+  rexec - run a repository's own commands on a remote worker host, in an exact declared
+  tool environment.
 
 SYNOPSIS
   rexec [options] -- <command> [args...]
@@ -135,55 +145,62 @@ SYNOPSIS
   rexec help [topic]
 
 DESCRIPTION
-  rexec finds the git repository containing the current directory, mirrors it to the
-  configured remote host with rsync, and runs the given command there over ssh, from the
-  remote directory matching the one you are in. Output streams back live and rexec exits
+  rexec finds the git repository containing the current directory, validates the one
+  configuration file at its git root, validates that the worker is the baseline this
+  release was built against, converges the complete tool environment that file declares,
+  mirrors the working tree with rsync, and runs the given command there over ssh from the
+  worker directory matching the one you are in. Output streams back live and rexec exits
   with the command's own status.
+
+  Every command runs on the worker. There is no local execution path and no fallback: if
+  anything before the command start fails, the invocation fails with a classified status
+  and your command provably never ran anywhere. Once the command may have started, rexec
+  never retries it, because the worker may already have had side effects. To run something
+  locally, run it directly; rexec is not in that path at all.
 
   The local checkout stays authoritative. Synchronization is one-way, .git is never
   transferred, local deletions are mirrored, and nothing is copied back except the paths
-  you name with --pull.
-
-  If the host cannot be reached before the command starts, rexec prints one diagnostic
-  line to stderr and runs the command locally instead, unmodified. Once the remote command
-  has started, rexec never retries it locally: the remote side may already have had side
-  effects.
+  you name with --pull. Because the mirror carries no git metadata, a command that reads
+  history, branches or the index fails on the worker; run git locally instead.
 
   Only one rexec invocation may use a workspace at a time; a second one waits, or fails
   immediately with --no-wait.
 
 SUBCOMMANDS
   setup [--check|--upgrade]
-        Converge the remote host to the declared package and tool baseline. --check
-        reports drift and changes nothing; --upgrade also upgrades declared packages.
-        This is the only command that may install anything. It supports Fedora (dnf)
-        and Debian/Ubuntu (apt), detected automatically, and refuses other
-        distributions; running commands works on any POSIX host.
+        Converge the worker to the declared Debian packages and the declared exact tools.
+        --check reports drift and changes nothing; --upgrade also upgrades the declared
+        packages. This is the only command permitted to install a system package, and apt
+        on Debian is the only package manager it drives; running commands works on any
+        POSIX worker that satisfies the baseline.
   doctor
-        Run the environment checklist, printing [ok]/[fail] lines and ending in "ready".
+        Run the environment checklist, printing [ok]/[fail]/[skip] lines and ending in
+        "ready". It reports a surviving user-level v0.1 file as present but inactive.
   sync [--no-wait]
-        Synchronize the workspace to the remote host without running a command.
+        Converge the declared tools and synchronize the workspace without running a
+        command.
   path
-        Print the remote worktree path for this repository. Contacts nothing.
+        Print this workspace's mirror path on the worker. The path is reported by the
+        worker, so this contacts it.
   clean [--cache|--all] [--no-wait]
-        Remove the remote worktree. --cache removes this workspace's remote cache
-        directory instead; --all removes both. Each path is printed before removal.
-  config init [--repo] [--force]
-        Write an annotated starter configuration file: the user config by default, or
-        <repository-root>/.rexec.toml with --repo. Refuses symbolic-link targets always,
-        and refuses other existing files without --force.
+        Remove the synchronized mirror. --cache removes the workspace's other state
+        beside the mirror, such as a project environment; --all removes the whole
+        workspace. Shared tools, receipts and the shared cache are never removed. Every
+        path is printed before removal, and declared project requirements a removal
+        destroys are named with their remedy first.
+  config init [--force] | config show
+        init writes the annotated schema-1 <repository-root>/.rexec.toml; show prints the
+        effective configuration, naming each value's source.
   help [topic]
         Print this overview, or a deep dive on one topic; see TOPICS.
 
 OPTIONS
-  --remote-only       Require remote execution; fail rather than falling back locally.
-  --local             Run locally: no ssh, no synchronization, no locking.
-  --jobs N            Remote job count (N >= 1). Beats detection and [execution] jobs.
+  --jobs N            Worker job count (N >= 1). Beats detection and [execution] jobs.
   --no-auto-parallel  Export REXEC_JOBS but never rewrite the command's argv.
   --env NAME=value    Add one environment entry to the remote command. Repeatable.
-  --shell 'expr'      Run expr through the remote shell instead of an argv. Not
+  --shell 'expr'      Run expr through the worker's shell instead of an argv. Not
                       combinable with the -- form.
-  --pull path         Copy a remote path back after the command completes. Repeatable;
+  --pull path         Copy a worker path back after the command completes. Repeatable;
                       relative to the repository root; .. is rejected.
   --no-wait           Fail immediately when another rexec invocation holds this
                       workspace, instead of waiting for it. Valid for run, sync and clean.
@@ -194,41 +211,48 @@ OPTIONS
 
   Options must appear before --; everything after it belongs to your command.
 
-CONFIGURATION
-  user config        ~/.config/rexec/config.toml
-                     ($XDG_CONFIG_HOME/rexec/config.toml when that variable is set)
-  repository config  <repository-root>/.rexec.toml
-  exclude rules      <repository-root>/.rexecignore
-  execution log      <repository-root>/.rexec/ (history.jsonl, diagnostics.log)
-  precedence         built-in defaults < user config < repository config < command line
+  The v0.1 options --local, --remote-only and the fallback switches are removed. Each is
+  rejected by name with the reason, rather than reported as an unknown flag.
 
-  rexec config init writes an annotated starter file with every key and its default.
-  rexec help config prints that same complete reference without writing anything.
-  Unknown keys fail loading. The ssh host must be one argument and cannot begin with -.
+CONFIGURATION
+  repository config  <repository-root>/.rexec.toml, a regular file at the git root
+  execution log      <repository-root>/.rexec/ (history.jsonl, diagnostics.log)
+  precedence         compiled defaults < that one file < command line
+
+  That file plus the compiled defaults are the whole of effective configuration. There is
+  no user-level file, no parent-directory lookup, no environment override and no
+  .rexecignore; a surviving .rexecignore fails loading with migration guidance instead of
+  being read. Unknown keys fail loading, and a v0.1 key is rejected with the schema-1 key
+  that replaced it.
+
+  rexec config init writes an annotated file with every key and its default.
+  rexec config show prints the effective values, each labelled file or default.
+  rexec help config prints the same complete reference without writing anything.
 
 PARALLELISM
-  rexec detects the remote logical CPU count and exports it to your command as REXEC_JOBS.
-  By default it also rewrites recognized commands to use it: make, gmake and ninja (-j),
-  cmake --build (--parallel), and pytest (-n), the last only when pytest-xdist can be
-  imported in the remote environment the command would use. A concurrency option you
-  supplied yourself is always kept as written; cargo and go are never rewritten. A local
-  fallback run is never rewritten and gets no REXEC_JOBS. See rexec help parallel.
+  rexec asks the worker for its effective logical CPU count and exports it to your command
+  as REXEC_JOBS. By default it also rewrites recognized commands to use it: make, gmake
+  and ninja (-j), cmake --build (--parallel), and pytest (-n), the last only when
+  pytest-xdist can be imported in the worker environment the command would use. A
+  concurrency option you supplied yourself is always kept as written; cargo and go are
+  never rewritten. See rexec help parallel.
 
 EXIT CODES
 %s
 PREREQUISITES
-  * An ssh alias for the remote host in ~/.ssh/config. rexec never duplicates hostname,
-    user, port or key settings; it passes one validated destination operand to ssh.
+  * An ssh alias for the worker in ~/.ssh/config. rexec never duplicates hostname, user,
+    port or key settings; it passes one validated destination operand to ssh.
   * Noninteractive key-based authentication: rexec connects with BatchMode=yes and will
     not answer a password prompt.
-  * rsync and a POSIX shell on both machines, and git locally. Any POSIX host can run
-    commands; only rexec setup needs a supported family (Fedora/dnf, Debian or Ubuntu/apt).
+  * rsync and a POSIX shell on both machines, and git locally.
+  * A worker running the baseline this release was built against, with the pinned mise
+    release %s. An older or newer worker is refused before anything is changed.
   * rexec doctor checks all of the above and reports exactly what is missing.
 
 TOPICS
 %s
   Run: rexec help <topic>
-`, exitCodeTable(), topicIndex())
+`, exitCodeTable(), config.MiseVersion, topicIndex())
 }
 
 // subcommandHelp holds the per-subcommand help printed by `rexec <sub> --help`.
@@ -246,96 +270,119 @@ var subcommandHelp = map[string]string{
 func helpSetup() string {
 	return fmt.Sprintf(`usage: rexec setup [--check | --upgrade] [-v|-vv]
 
-Converge the remote host to the baseline declared under [provision] in configuration:
-system packages, shared tools, and the rexec state and cache roots. It is the only rexec
-command allowed to install anything, and it refuses to run when [provision] enabled=false.
+Converge the worker to what this repository declares: the Debian packages under
+[provision.debian] and the exact tools under [tools]. It is the only rexec command
+permitted to install a system package.
 
-  --check     Report the plan and exit without changing the host. Exits %d when the host
-              has drifted from the declaration, 0 when it is already converged.
+  --check     Report the plan and exit without changing the worker. Exits %d when the
+              worker has drifted from the declaration, 0 when it is already converged.
   --upgrade   Also upgrade the declared packages, not just install the missing ones.
   -v, -vv     Diagnostics on stderr at info and debug level.
 
-Package installation runs sudo on the remote host and may prompt for a password on your
-terminal. Declared tools are probed, never installed: a tool that no declared package
-provides is reported with exit %d, for you to install or to declare a package for. A probe
-is a command and its arguments, such as "uv --version", not a shell expression; shell
-metacharacters are rejected rather than executed.
+Packages are installed with non-interactive apt as separate argument values, never through
+a shell. Doing so runs sudo on the worker and may prompt for a password on your terminal;
+--check never mutates and therefore never prompts. Debian is the supported worker family:
+no other package manager is driven, and upgrading mise, the baseline commands or the
+container itself is an operator procedure rather than a rexec one.
 
-Declare the baseline with rexec config init and rexec help config.
-`, exitSetupDrift, exitSetupUnsatisfied)
+Declared tools are converged, not probed. Each exact identity is installed once into the
+worker's shared immutable store under a worker-wide lock, validated, and published with a
+receipt; later invocations reuse it without taking that lock. If packages converge but a
+declared tool cannot be resolved, setup exits %d and names it.
+
+Setup is also the only mode that reclaims proven-orphan install residue, and it refuses to
+mutate the shared store when the worker reports less than the required free space.
+
+Declare the baseline with rexec config init, and read it with rexec help config.
+`, statusCheckDrift, statusSetupUnsatisfied)
 }
 
 const helpDoctor = `usage: rexec doctor [-v|-vv]
 
-Run the environment checklist and print one [ok] or [fail] line per check: local git, rsync
-and ssh; connectivity and noninteractive authentication to the host; remote rsync and bash;
-the remote state and cache directories and whether they are writable; remote free space, OS,
-architecture and logical CPU count; the declared provisioning baseline; and whether
-rexec setup would change anything.
+Run the environment checklist and print one [ok], [fail] or [skip] line per check: local
+git, rsync and ssh; the root configuration; connectivity and noninteractive authentication
+to the worker; the worker's baseline, store and layout schemas, its mise release and
+platform; the worker roots it reports; storage categories and free space; declared tools;
+declared packages; declared project requirements; and the absence of git metadata in the
+mirror.
 
   -v, -vv     Diagnostics on stderr at info and debug level.
 
-The report ends in "ready" and exit 0, or "not ready" and a non-zero exit. A failed ssh
-check skips the remote checks rather than reporting each of them as a separate failure.
+The report ends in "ready" and exit 0, or "not ready" and a non-zero exit. Nothing here
+mutates anything, on either machine. A failed ssh or baseline check skips the checks that
+depend on it rather than reporting each of them as a separate failure.
+
+A v0.1 user-level configuration file that is still on disk is reported as present but
+inactive: none of its values is read. Delete it when you are satisfied nothing needs it.
 `
 
 const helpSync = `usage: rexec sync [--no-wait] [-v|-vv]
 
-Synchronize the repository to the remote worktree without running a command. Useful for
-prewarming a large repository, measuring synchronization cost, or debugging exclude rules.
-The workspace lock is held for the transfer, exactly as it is during a run.
+Converge the declared tool environment and synchronize the repository to the worker
+without running a command. Useful for prewarming a large repository or a cold tool
+install, measuring synchronization cost, or debugging exclude rules. The workspace lock is
+held for the transfer, exactly as it is during a run.
 
   --no-wait   Fail immediately when another rexec invocation holds this workspace.
   -v, -vv     Diagnostics on stderr at info and debug level.
 
-Prints the remote worktree path and the number of rsync passes it took to reach a
+Prints the mirror path on the worker and the number of rsync passes it took to reach a
 quiescent tree.
 `
 
 const helpPath = `usage: rexec path [-v|-vv]
 
-Print the remote worktree path for the repository containing the current directory.
+Print this workspace's mirror path on the worker.
 
   -v, -vv     Diagnostics on stderr at info and debug level; -v also reports the workspace
-              id, the mapped remote working directory and the cache directory.
+              id, the workspace directory and the worker's shared cache root.
 
-This command contacts nothing, so it is safe in shell prompts and editor tasks. Because it
-does not connect, a configured root beginning with ~ is printed literally: the tilde is the
-home directory of the ssh user on the remote host.
+The path is not derived locally. Worker directories are owned and reported by the worker,
+and schema 1 has no key that could declare one, so this command validates the worker and
+asks it. It creates nothing and changes nothing.
 `
 
 const helpClean = `usage: rexec clean [--cache | --all] [--no-wait] [-v|-vv]
 
-Remove this workspace's remote state. With no flag it removes the synchronized worktree,
-which the next run or rexec sync recreates from the local tree.
+Remove this workspace's state on the worker. With no flag it removes the synchronized
+mirror, which the next run or rexec sync recreates from the local tree.
 
-  --cache     Remove this workspace's remote cache directory instead of the worktree.
-  --all       Remove both the worktree and the cache directory.
+  --cache     Remove the workspace's state beside the mirror instead, such as a project
+              environment created there by your own commands.
+  --all       Remove the whole workspace directory: the mirror and that state together.
   --no-wait   Fail immediately when another rexec invocation holds this workspace.
   -v, -vv     Diagnostics on stderr at info and debug level.
 
 Every path is printed before it is removed, and each is checked to lie inside the
-configured remote state or cache root before any removal command is built.
+workspaces root the worker reported before any removal command is built. The shared tool
+store, its receipts and the shared download cache are outside that root and are never
+removed by any variant: they are shared state that other workspaces rely on.
 
-Removing the cache discards dependency and build caches, such as the remote uv environment,
-so the next run is slower but no less correct.
+Removing workspace state discards project dependencies and build state, such as a project
+environment placed there through [env], so the next run is slower but no less correct. A
+declared [project.requirements] path that a removal would destroy is named first, with the
+remedy that recreates it. The remedy is printed and never executed.
 `
 
-const helpConfig = `usage: rexec config init [--repo] [--force]
+const helpConfig = `usage: rexec config init [--force]
+       rexec config show
 
-Write an annotated starter configuration file. Every key is present with its default and a
-one-line explanation, so the file doubles as the reference.
+init writes the annotated schema-1 configuration file for this repository. Every key is
+present with its default and a one-line explanation, so the file doubles as the reference.
+show prints the effective configuration instead, one key per line, each labelled with the
+source it came from: file or default.
 
-  --repo      Write <repository-root>/.rexec.toml instead of the user configuration file.
-              Requires the current directory to be inside a git repository.
-  --force     Overwrite an existing regular file. Symbolic-link targets are always
+  --force     Replace an existing regular file. Symbolic-link targets are always
               refused; without this flag any existing file is left untouched.
   -v, -vv     Diagnostics on stderr at info and debug level.
 
-Without --repo the target is ~/.config/rexec/config.toml, or the equivalent under
-$XDG_CONFIG_HOME. Parent directories are created as needed and the path written is printed.
+The target is always <repository-root>/.rexec.toml at the discovered git root, so the
+current directory must be inside a git repository. There is no user-level file to write
+and no repository-versus-user distinction to make.
 
-rexec help config prints the same reference without writing a file.
+Neither action contacts the worker. rexec help config prints the same reference as init
+without writing a file, and rexec help migrate explains moving a v0.1 configuration onto
+schema 1.
 `
 
 func helpHelp() string {
@@ -351,85 +398,273 @@ topics:
 }
 
 func topicConfig() string {
-	return `CONFIGURATION REFERENCE
+	d := config.RootDefaults()
+	return fmt.Sprintf(`CONFIGURATION REFERENCE
 
-rexec merges three layers, each overriding the one before it:
+rexec reads exactly one configuration file:
 
-  built-in defaults < user config < repository config < command-line options
+  <repository-root>/.rexec.toml    a regular file at the git root, committed with the code
 
-  user config        ~/.config/rexec/config.toml
-                     ($XDG_CONFIG_HOME/rexec/config.toml when that variable is set)
-  repository config  <repository-root>/.rexec.toml
+Effective configuration is that file overlaid on the compiled defaults, and nothing else.
+No user-level file, parent directory, environment variable or .rexecignore contributes a
+value. The file is required: an invocation with no root configuration fails before any ssh
+process exists. Write one with:
 
-Both files are TOML and every key is optional; a missing file is normal. The user config
-answers "which host, and how do I reach it". The repository config answers "what does this
-project need remotely", and is meant to be committed. Write either one with:
+  rexec config init
 
-  rexec config init            the user config
-  rexec config init --repo     <repository-root>/.rexec.toml
+Read the effective result, with each value labelled file or default, with:
 
-The user config spells the top table [default] and the repository config spells it
-[remote]; both files accept either spelling.
+  rexec config show
 
-System packages are declared per host family, in [provision.fedora] and
-[provision.debian]. rexec detects the remote distribution (Fedora, or Debian and its
-derivatives such as Ubuntu) and installs only the matching list; packages declared for
-the other family are reported as not applicable rather than installed or silently
-dropped. Declare both lists when a repository must build on either family.
+COMPILED DEFAULTS
+
+  ssh.batch_mode                    %t     must stay true; false is rejected
+  ssh.connect_timeout_seconds       %-6d range %d-%d
+  ssh.server_alive_interval_seconds %-6d range %d-%d
+  ssh.server_alive_count_max        %-6d range %d-%d
+  sync.max_passes                   %-6d at least 1
+  sync.lock_wait                    %t
+  execution.auto_parallel           %t
+  execution.jobs                    %-6d 0 detects the worker's effective CPU count
+  logging.enabled                   %t
+  logging.history_max_bytes         %d
+
+schema and remote.host have no default: both are required declarations. Zero and negative
+values mean "disabled" to OpenSSH, which is why the ranges above start at 1 rather than
+treating 0 as "unset".
 
 ----------------------------------------------------------------------------------------
 ROOT CONFIG: <repository-root>/.rexec.toml
 ----------------------------------------------------------------------------------------
 
-` + rootConfigTemplate + `
-Related topics: rexec help caches for the placeholder values, rexec help ignore for
-.rexecignore, rexec help parallel for [execution].
-`
+%s
+Related topics: rexec help tools for the [tools] grammar, rexec help exclusions for
+[sync].exclude, rexec help caches for the [env] placeholders, rexec help parallel for
+[execution], rexec help migrate for moving a v0.1 configuration here.
+`,
+		d.SSH.BatchMode,
+		d.SSH.ConnectTimeoutSeconds, config.MinConnectTimeoutSeconds, config.MaxConnectTimeoutSeconds,
+		d.SSH.ServerAliveIntervalSeconds, config.MinServerAliveIntervalSeconds, config.MaxServerAliveIntervalSeconds,
+		d.SSH.ServerAliveCountMax, config.MinServerAliveCountMax, config.MaxServerAliveCountMax,
+		d.Sync.MaxPasses, d.Sync.LockWait,
+		d.Execution.AutoParallel, d.Execution.Jobs,
+		d.Logging.Enabled, d.Logging.HistoryMaxBytes,
+		rootConfigTemplate)
 }
 
-const topicIgnore = `.rexecignore
+// qualifiedBackendNames lists the backend prefixes a [tools] key may carry, in
+// the order the topic presents them.
+//
+// The names are the exported configuration constants rather than literals, so a
+// backend that is renamed cannot leave a stale name in help. core is absent by
+// contract: it is a canonical identity, never a key a repository may spell.
+var qualifiedBackendNames = []string{
+	config.BackendAqua,
+	config.BackendGitHub,
+	config.BackendCargo,
+	config.BackendNPM,
+	config.BackendPipx,
+	config.BackendGo,
+	config.BackendGem,
+	config.BackendHTTP,
+}
 
-An optional file at the repository root listing extra rsync exclude patterns for files that
-must stay on this machine, such as local secrets or bulky generated data.
+func topicTools() string {
+	return fmt.Sprintf(`EXACT TOOL DECLARATIONS
 
-  * One pattern per line, in rsync's pattern syntax.
-  * Blank lines are ignored; a line beginning with # is a comment.
-  * A trailing / matches a directory, for example: scratch/
-  * Patterns apply in order, after the mandatory .git/ and .rexec/ exclusions, the
-    built-in defaults (.venv/, __pycache__/, .pytest_cache/, .mypy_cache/, .ruff_cache/,
-    .tox/, .nox/, node_modules/, .DS_Store) and any [sync] exclude entries from
-    .rexec.toml. The two mandatory rules cannot be overridden: the remote side is an
-    execution mirror, not a clone, and .rexec/ is this machine's own run log.
+[tools] is the complete tool environment every invocation of this repository converges
+before your command starts. It is a validated subset of the semantics of the pinned mise
+release %s: the worker reports that exact release, and a worker reporting any other one is
+refused before anything is installed.
 
-Example:
+Every declaration names one exact version. A range, a channel such as latest or lts, a
+"3.12.x" form, a "ref:" selector and a missing version are all rejected at load time,
+because a moving selector would make two invocations of the same commit converge different
+bytes.
 
-  # local-only secrets
-  .env
-  .env.*
-  secrets/
+CORE NAMES, DECLARED UNQUALIFIED
 
-  # large local generated data
-  data/fixtures-large/
+  %s
 
-.gitignore is NOT reused as an exclude list: a file can be untracked and still needed
-remotely, and rexec will not guess. .rexecignore itself synchronizes like any other file
-unless a rule excludes it.
+  A core name is written bare and takes an exact version string:
+
+    [tools]
+    go = "1.26.5"
+    python = "3.13.1"
+
+  A key carrying the core: prefix is not one you may write. That prefix is the canonical
+  identity these names normalize to internally, and a configuration that spells it is
+  rejected rather than accepted silently. The set above is closed: a name outside it is
+  either a qualified identity or registry shorthand, and shorthand is rejected because the
+  registry it would resolve through is not pinned with the release.
+
+QUALIFIED BACKENDS
+
+  %s
+
+  Everything that is not a core name needs an explicit "<backend>:<identity>" key. Each
+  backend states the integrity it can actually prove, and a declaration may claim only
+  what the backend demonstrates:
+
+    aqua     must declare verify = "cosign" or verify = "github_attestation"; a checksum
+             is rejected, because this backend silently ignores one
+    github   must declare exactly one of that same verify option or
+             checksum = "sha256:<64 hex characters>"
+    http     must declare url and checksum; it has no native verification at all
+    cargo, npm, pipx, go, gem
+             accept neither option; their integrity is the authenticated registry they
+             are fetched from, and a receipt says exactly that and no more
+
+  A backend that runs under a core runtime requires that runtime to be declared too: npm
+  under node, pipx under python, gem under ruby, cargo under rust and go modules under go.
+  Declaration order in the file is not significant.
+
+    [tools."aqua:cli/cli"]
+    version = "2.62.0"
+    verify = "cosign"
+
+    [tools."github:BurntSushi/ripgrep"]
+    version = "14.1.1"
+    checksum = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+    [tools."http:mytool"]
+    version = "1.2.3"
+    url = "https://example.invalid/mytool-1.2.3.tar.gz"
+    checksum = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+  Sub-tables must follow the unqualified keys, because TOML ends the [tools] table at the
+  first sub-table header.
+
+WHAT CONVERGENCE DOES
+
+Each exact identity is installed once into the worker's shared immutable store, validated,
+and published with a receipt; the receipt's existence is what makes it usable. Any later
+invocation on any repository that declares the same identity reuses those bytes without
+taking the worker's mutation lock. Changing any field of a declaration is a different
+identity and therefore different bytes: nothing is ever installed over anything.
+
+rexec setup converges the same environment ahead of time, and rexec doctor reports which
+declared tools are already active.
+`, config.MiseVersion, strings.Join(config.CoreTools(), ", "), strings.Join(qualifiedBackendNames, ", "))
+}
+
+const topicMigrate = `MIGRATING FROM v0.1, AND ROLLING BACK
+
+v0.2 is a hard cut. A v0.1 configuration is not upgraded in place and not partially
+accepted: loading fails and names the schema-1 key that replaced each v0.1 declaration, so
+a migration is a deliberate edit rather than a silent reinterpretation.
+
+WHAT MOVED
+
+  [default]                     -> [remote], with host as the only key
+  ~/.config/rexec/config.toml   -> nothing; there is no user-level configuration. Every
+                                   value it contributed must be restated in the root file
+                                   of each repository that relied on it
+  .rexecignore                  -> [sync].exclude, in the same order, then delete the file
+  max_sync_passes               -> [sync].max_passes
+  lock_wait                     -> [sync].lock_wait
+  remote_state_root             -> nothing; worker directories are reported by the worker
+  remote_cache_root             -> nothing; same reason
+  fallback_to_local             -> nothing; every invocation is remote-only
+  [provision] enabled           -> nothing; setup mutates only when you run it
+  [provision.fedora]            -> nothing; the Debian worker baseline is the supported one
+  [provision.tools] probe       -> [tools], as exact versions. A probe declares no version,
+                                   so it cannot be converted mechanically: decide the exact
+                                   version each tool must have
+
+WHAT TO DO
+
+  1. Record the effective v0.1 configuration of the repository, including the values its
+     user-level file contributed. Both layers merged, so the root file alone is not it.
+  2. Write the schema-1 file with rexec config init and restate every effective value,
+     or decide deliberately that a value changes. schema = 1 and remote.host are required.
+  3. Transcribe every .rexecignore pattern into [sync].exclude in the same order, then
+     delete .rexecignore. Order is policy: rsync applies the first matching rule.
+  4. Check the result with rexec config show, which labels every value file or default,
+     and with rexec doctor.
+
+Keep the previous configuration bytes. Worker preparation is additive and stays compatible
+with the deployed v0.1 client, but the client and the configurations cut over together:
+one generation is supported at a time. To roll back, restore the previous binary and every
+previous configuration file together, and verify that combination before relying on it.
+`
+
+// topicExclusions renders the exclusion topic from the exact lists
+// internal/sync applies, in the order it applies them. It is a drift guard in
+// prose form: the two mandatory rules and the built-in defaults are printed
+// from BuildRootExcludes' own inputs rather than retyped, so a rule added there
+// cannot go undocumented.
+func topicExclusions() string {
+	var b strings.Builder
+	b.WriteString(`WHAT IS WITHHELD FROM THE WORKER
+
+Synchronization mirrors the saved working tree. The exclusion list is ordered, because
+rsync applies the first matching rule, and rexec assembles it in exactly this order:
+
+  1. the two mandatory rules, which no configuration can drop
+  2. the built-in defaults: local machine state and regenerable caches
+  3. [sync].exclude from .rexec.toml, in the order written
+
+MANDATORY
+`)
+	for _, pattern := range sync.MandatoryExcludes() {
+		fmt.Fprintf(&b, "  %s\n", pattern)
+	}
+	b.WriteString(`
+  .git/ is mandatory because the worker side is an execution mirror, not a clone: copying
+  the object store would dwarf the source transfer and let a remote tool mutate history
+  only the local repository is authoritative for. It is also why git commands that need
+  history, branches or the index fail on the worker.
+  .rexec/ is mandatory because it is this machine's own execution log, which the worker
+  never writes and the deletion pass would fight.
+
+BUILT-IN DEFAULTS
+`)
+	for _, pattern := range sync.DefaultExcludes() {
+		fmt.Fprintf(&b, "  %s\n", pattern)
+	}
+	b.WriteString(`
+  Generic build-output names such as build/ and target/ are deliberately absent: some
+  repositories track source under exactly those names, and withholding tracked source
+  would make the mirror differ from your checkout in a way nobody would think to look for.
+
+[sync].exclude
+
+  The only configured exclusion authority. Patterns are rsync's own syntax, one per array
+  entry, applied in the order written:
+
+    [sync]
+    exclude = [".env", ".env.*", "secrets/", "data/fixtures-large/"]
+
+  A trailing / matches a directory. An empty pattern, or one containing a newline, is
+  rejected rather than passed to rsync.
+
+.rexecignore IS NOT READ
+
+  A .rexecignore file at the git root fails configuration loading with guidance: move
+  every pattern into [sync].exclude in the same order and delete the file. It is a
+  failure rather than a merge so that no pattern can be silently dropped or reordered
+  during migration. .gitignore is not reused either: a file can be untracked and still
+  needed on the worker, and rexec will not guess.
 
 IMPORTANT: exclusion applies at synchronization time only. It stops a file from being
-sent; it does not remove one that is already there. A file added to .rexecignore after it
-has already been mirrored stays in the remote worktree, because the new rule also hides it
-from the deletion pass. After newly excluding a secret, run:
+sent; it does not remove one that is already there. A file excluded after it has already
+been mirrored stays in the mirror, because the new rule also hides it from the deletion
+pass. After newly excluding a secret, run:
 
   rexec clean
 
-so that the next synchronization rebuilds the worktree without it.
-`
+so that the next synchronization rebuilds the mirror without it.
+`)
+	return b.String()
+}
 
-const topicParallel = `REMOTE PARALLELISM
+const topicParallel = `WORKER PARALLELISM
 
-After the host passes preflight and before your command starts, rexec asks it how many
-logical CPUs it has (nproc, falling back to getconf _NPROCESSORS_ONLN). That count, or an
-override, is the effective job count:
+After the worker passes its compatibility check and before your command starts, rexec
+reads the worker's effective logical CPU count: online CPUs, the process affinity mask and
+any cgroup quota, whichever binds first. That count, or an override, is the effective job
+count:
 
   effective jobs = --jobs N  >  [execution] jobs in configuration  >  detected CPU count
 
@@ -441,7 +676,7 @@ Automatic rewriting, on by default, adds a concurrency option to recognized comm
   make, gmake         -j <jobs>
   ninja               -j <jobs>
   cmake --build ...   --parallel <jobs>    (configure/generate runs are left alone)
-  pytest              -n <jobs>, only when pytest-xdist can be imported in the same remote
+  pytest              -n <jobs>, only when pytest-xdist can be imported in the same worker
                       environment the command would use; otherwise pytest runs unchanged.
                       Recognized forms: pytest, python -m pytest, uv run pytest and
                       uv run python -m pytest. rexec never installs xdist itself.
@@ -457,57 +692,62 @@ a default, not an override.
   --no-auto-parallel    export REXEC_JOBS but leave every argv exactly as written
   [execution]
   auto_parallel = false same as passing --no-auto-parallel every time
-  jobs = 24             a fixed job count for this user or repository
+  jobs = 24             a fixed job count for this repository
 
-If CPU detection fails the run continues with automatic parallelism disabled, and -v
-explains why. A --shell expression is never rewritten, because rexec does not parse shell
-syntax and cannot know what the expression will run.
-
-A local fallback run is never rewritten and gets no REXEC_JOBS: falling back changes where
-your command runs, never how much of your own machine it consumes.
+If CPU detection fails the run continues with automatic parallelism disabled and no
+REXEC_JOBS, and -v explains why: the optimization degrades, the invocation does not fail.
+A --shell expression is never rewritten, because rexec does not parse shell syntax and
+cannot know what the expression will run.
 `
 
-const topicCaches = `REMOTE LAYOUT AND CACHES
+const topicCaches = `WORKER LAYOUT AND CACHES
 
-Each local checkout maps to one remote workspace, identified by a stable id derived from
-your hostname and the canonical path of the repository root, so two clones of the same
-repository never collide:
+Every directory rexec uses on the worker is owned and reported by the worker. Schema 1 has
+no key that could declare one, so a repository can neither choose nor infer these paths;
+rexec validates the reported roots and appends only its own workspace identity.
 
-  <remote_state_root>/workspaces/<source-host>/<workspace-id>/worktree
-  <remote_cache_root>/<workspace-id>/
+  <workspaces>/<workspace-id>/worktree   the rsync mirror of your repository
+  <workspaces>/<workspace-id>/           this workspace's own mutable state, beside it
+  <tools>/<identity-digest>/             shared immutable installations
+  <receipts>/<identity-digest>.json      the receipt that makes one installation usable
+  <cache>/                               the shared download cache, used by every workspace
 
-The worktree is the rsync mirror of your repository and is rebuilt from it, so treat it as
-disposable. The cache directory sits deliberately outside the worktree, so synchronization
-never deletes it and a local .venv is never transferred. Both persist between runs.
+The workspace id is derived from your hostname and the canonical path of the repository
+root, so two clones of the same repository, or the same path on two machines, never
+collide.
+
+The mirror is rebuilt from your checkout, so treat it as disposable. Everything shared
+lives outside every workspace, so no ordinary run and no clean variant can remove it.
 
 Caches are performance state only. A build that must be clean has to ask its own build
 system for that; rexec makes no claim that a retained cache is valid across toolchain
 changes.
 
-Point a tool's cache at the workspace cache directory with [env] in .rexec.toml. Two
-placeholders are expanded per invocation:
+Point a tool's cache or environment at worker-owned space with [env] in .rexec.toml. Two
+placeholders are expanded per invocation, once the worker has reported its roots:
 
-  {remote_cache}   this workspace's remote cache directory
-  {remote_state}   this workspace's remote state directory (the worktree's parent)
+  {remote_state}   this workspace's directory, the mirror's parent
+  {remote_cache}   the worker's shared download cache root
 
-Python/uv example, which keeps the interpreter environment off the synchronized tree:
+Python/uv example, which keeps the interpreter environment off the synchronized tree and
+out of the shared cache:
 
   [env]
   UV_CACHE_DIR = "{remote_cache}/uv"
-  UV_PROJECT_ENVIRONMENT = "{remote_cache}/python-env"
+  UV_PROJECT_ENVIRONMENT = "{remote_state}/python-env"
 
 Other tools follow the same shape, for example CCACHE_DIR, SCCACHE_DIR, CARGO_TARGET_DIR,
-GOMODCACHE or GOCACHE. Keep them opt-in per repository: which caches are safe to share
-between runs is a project decision.
+GOMODCACHE or GOCACHE. Which caches are safe to share between workspaces is a project
+decision, so keep them opt-in per repository.
 
 [env] values reach the remote command only. Nothing from your local environment is
 forwarded implicitly; use --env NAME=value for a one-off, and never put a secret in a
 committed .rexec.toml.
 
-  rexec path           print this workspace's remote worktree path
-  rexec clean          remove the worktree (rebuilt on the next run)
-  rexec clean --cache  remove the cache directory
-  rexec clean --all    remove both
+  rexec path           print this workspace's mirror path
+  rexec clean          remove the mirror (rebuilt on the next run)
+  rexec clean --cache  remove this workspace's state beside the mirror
+  rexec clean --all    remove the whole workspace
 `
 
 const topicLogging = `EXECUTION LOG
@@ -531,7 +771,7 @@ Each history record carries:
   version           the rexec build that wrote the record
   workspace_id      stable per-checkout identifier
   host              the ssh alias
-  mode              remote
+  mode              remote, sync, clean, setup or doctor
   command_mode      argv or shell
   argv              redacted effective command summary after parallelism rewriting
   rel_dir           your directory relative to the repository root
@@ -540,7 +780,7 @@ Each history record carries:
   converge_ms       worker compatibility and tool convergence duration
   tools_warm        declared tools reused from a published receipt
   tools_installed   declared tools acquired by this invocation
-  cpus_detected     remote logical CPUs, 0 when detection did not run or failed
+  cpus_detected     worker logical CPUs, 0 when detection did not run or failed
   jobs_effective    the value exported as REXEC_JOBS, 0 when none was
   parallel_injected whether the argv was rewritten with a concurrency option
   exec_ms           command duration
@@ -550,7 +790,7 @@ Each history record carries:
   command_exit_code requested command status; null when no result is known
   outcome           correlated reason that disambiguates exit_code
   pull_outcome      artifact-retrieval reason, separate from outcome
-  preflight_ms      remote availability-check duration
+  preflight_ms      worker availability-check duration
   lock_wait_ms      workspace-lock acquisition duration
   exit_code         the status rexec returned
   failure_kind      rexec-level failure class; empty when only your command failed
@@ -560,7 +800,7 @@ Each history record carries:
 Records and diagnostics.log retain no command argument values, shell source, environment
 values, command output, file contents or credentials.
 
-Configuration, in either TOML file:
+Configuration, in .rexec.toml:
 
   [logging]
   enabled = true              write the log at all; false creates no .rexec/ directory
@@ -571,16 +811,16 @@ If configuration itself is invalid, rexec cannot trust its logging setting and u
 built-in best-effort default while recording the configuration failure.
 
 The directory never leaves this machine: .rexec/ is a mandatory rsync exclusion beside
-.git/, so no configuration can push it to the remote worktree, and its own .gitignore
-keeps it out of git status.
+.git/, so no configuration can push it to the mirror, and its own .gitignore keeps it out
+of git status.
 
 Logging is best-effort and can never fail a command. If the log cannot be written — an
 unwritable repository, a full disk — the run proceeds exactly as it would have, and the
 reason is reported only under -v.
 
 To diagnose a failure, select its history record and use invocation_id to find every
-matching line in diagnostics.log. The reason and phase fields classify common failures
-without requiring the diagnostic file.
+matching line in diagnostics.log. The reason, phase and outcome fields classify common
+failures without requiring the diagnostic file.
 `
 
 func topicExitCodes() string {
@@ -591,16 +831,20 @@ exactly as it would locally. The statuses below are rexec's own, chosen to sit o
 ranges programs and shells normally use.
 
 %s
+A completed command's status is always returned as it is, including when it collides with
+one of these numbers. The number alone therefore never identifies a rexec failure: the
+correlated reason recorded with it does, and rexec's own diagnostic is on stderr.
+
 Notes:
 
-  * A non-zero status from your command is a result, not a rexec failure: rexec never
-    re-runs a command locally because it failed, which would hide a real remote defect.
-  * A command missing on the remote host exits 127, exactly as a shell would report it.
-    rexec adds a diagnostic and, when the command is a declared provisioning requirement,
-    suggests rexec setup.
+  * A non-zero status from your command is a result, not a rexec failure. rexec never
+    re-runs a command anywhere: there is no local execution path to retry it in.
+  * A command missing on the worker exits 127, exactly as a shell would report it.
+  * %d covers every failure before the command could start, including a cancelled
+    invocation: your command provably never ran.
   * %d means the connection failed after the command may have started. Completion is
-    unknown, so rexec neither claims success nor re-runs the command locally.
+    unknown, so rexec neither claims success nor retries, and no --pull is attempted.
   * %d is used only when the command itself succeeded. If the command failed and --pull
     also failed, the command's status is kept and both problems are reported.
-`, exitCodeTable(), remote.ExitTransportAfterStart, remote.ExitArtifactFailure)
+`, exitCodeTable(), statusClientOrCancelled, statusCompletionUnknown, statusPullOnly)
 }

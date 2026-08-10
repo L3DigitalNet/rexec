@@ -106,22 +106,27 @@ schema = 1
 host = "rexec"
 
 [tools]
-"core:go" = "1.26.5"
-"core:node" = "24.19.0"
-"github:jqlang/jq" = "1.8.1"
+go = "1.26.5"
+node = "24.19.0"
 "cargo:cargo-nextest" = "0.9.114"
+
+[tools."github:jqlang/jq"]
+version = "1.8.1"
+verify = "github_attestation"
 
 [tools."http:vendor-tool"]
 version = "1.2.3"
-url = "https://downloads.example.com/vendor-tool/{{ version }}/linux-amd64.tar.gz"
-checksum_url = "https://downloads.example.com/vendor-tool/{{ version }}/SHA256SUMS"
+url = "https://downloads.example.com/vendor-tool/1.2.3/linux-amd64.tar.gz"
+checksum = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 
 [provision.debian]
 packages = ["build-essential", "libssl-dev"]
 
-[project.requirements.".venv/bin"]
-remedy = "uv sync --all-groups"
+[project.requirements]
+".venv/bin" = "uv sync --all-groups"
 ```
+
+Core runtimes are declared by unqualified name; a key carrying the `core:` prefix is rejected rather than normalized, because that prefix is the internal canonical identity and not a spelling configuration may use. The frozen grammar also requires each backend to declare only integrity it can demonstrate, which is why the GitHub and direct-artifact entries above carry an explicit verification input.
 
 `rexec config show` exposes the complete effective configuration, including inherited compiled defaults.
 
@@ -129,11 +134,11 @@ remedy = "uv sync --all-groups"
 
 The `[tools]` surface is a validated subset of mise semantics. Mise is an explicit, pinned worker dependency rather than a hidden interchangeable implementation.
 
-- Backend-qualified identifiers support core runtimes, Aqua, GitHub releases, Cargo, npm, pipx, Go modules, gems, and direct artifacts without adding each tool to rexec code.
+- Core runtimes are declared unqualified; backend-qualified identifiers cover Aqua, GitHub releases, Cargo, npm, pipx, Go modules, gems, and direct artifacts without adding each tool to rexec code.
 - Every declaration selects an exact version. Floating channels, `latest`, and ranges are invalid.
 - Ecosystem-backed tools declare the exact runtime they bind to, such as Node for npm or Python for pipx.
 - Aqua and GitHub use backend-native integrity verification.
-- Direct artifacts carry checksum or checksum-location metadata.
+- Direct artifacts carry a declared `sha256:` checksum, which is the only integrity the HTTP backend can enforce.
 - Arbitrary shell installers are not configuration. A tool without a typed acquisition path belongs in the maintained LXC baseline until a suitable package or artifact path exists.
 
 ### Automatic installation transaction

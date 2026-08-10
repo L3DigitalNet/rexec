@@ -3,12 +3,15 @@ package main
 import (
 	"encoding/json"
 	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/L3DigitalNet/remote-execution/internal/config"
 	"github.com/L3DigitalNet/remote-execution/internal/runlog"
 	"github.com/L3DigitalNet/remote-execution/internal/sync"
 )
@@ -17,16 +20,20 @@ import (
 // documented is a defect, because the help text is the only documentation a
 // copied binary carries. The flag sets are enumerated rather than listed here so
 // that adding a flag cannot also silently update the expectation.
+//
+// The enumeration is the target flag set, not the v0.1 one: help documents the
+// surface the router dispatches on, so a guard that walked the legacy flag sets
+// would demand documentation for the very flags v0.2 removed.
 func TestHelpMentionsEveryFlag(t *testing.T) {
 	t.Parallel()
 
-	var o options
-	assertFlagsDocumented(t, "rexec", newGlobalFlagSet(&o), overviewHelp())
+	var o targetOptions
+	assertFlagsDocumented(t, "rexec", newTargetGlobalFlagSet(&o), overviewHelp())
 
-	for _, sub := range subcommands {
-		fs, ok := newSubcommandFlagSet(sub, &o)
+	for _, sub := range targetSubcommands {
+		fs, ok := newTargetSubcommandFlagSet(sub, &o)
 		if !ok {
-			t.Fatalf("newSubcommandFlagSet(%q) reported the name as unknown, but it is in subcommands", sub)
+			t.Fatalf("newTargetSubcommandFlagSet(%q) reported the name as unknown, but it is in targetSubcommands", sub)
 		}
 		text, ok := subcommandHelp[sub]
 		if !ok {
@@ -45,6 +52,58 @@ func assertFlagsDocumented(t *testing.T, label string, fs *flag.FlagSet, help st
 	})
 }
 
+// Every option the hard cut removed must be absent from every page. A removed
+// flag that survives in prose sends a reader to a command line the parser
+// rejects by name, which is worse than no documentation at all.
+func TestHelpAdvertisesNoRemovedSurface(t *testing.T) {
+	t.Parallel()
+
+	pages := helpPages()
+	for name := range removedFlags {
+		// The OPTIONS section names the removals once, deliberately, so the
+		// overview is exempt from the flag scan; every other page is not.
+		for label, text := range pages {
+			if label == "overview" {
+				continue
+			}
+			if strings.Contains(text, "--"+name) {
+				t.Errorf("%s still documents the removed option --%s", label, name)
+			}
+		}
+	}
+
+	// Prose that survives a flag rename: the removed authorities themselves.
+	for _, phrase := range []string{
+		"fallback_to_local", "remote_state_root", "remote_cache_root",
+		"~/.config/rexec", "XDG_CONFIG_HOME", "provision.fedora", "[provision.tools",
+		`"core:`,
+	} {
+		for label, text := range pages {
+			// The migrate topic is the one page that must name each removed
+			// authority, because naming it is how a migration finds it.
+			if label == "topic migrate" {
+				continue
+			}
+			if strings.Contains(text, phrase) {
+				t.Errorf("%s still presents the removed authority %q", label, phrase)
+			}
+		}
+	}
+}
+
+// helpPages returns every rendered page keyed by a label, so a scan cannot miss
+// one by forgetting to list it.
+func helpPages() map[string]string {
+	pages := map[string]string{"overview": overviewHelp(), "usage": usageText}
+	for _, topic := range helpTopics {
+		pages["topic "+topic.name] = topic.body
+	}
+	for sub, text := range subcommandHelp {
+		pages["subcommand "+sub] = text
+	}
+	return pages
+}
+
 func TestUsageReferenceCoversThePublicSurface(t *testing.T) {
 	t.Parallel()
 
@@ -59,13 +118,13 @@ func TestUsageReferenceCoversThePublicSurface(t *testing.T) {
 	}
 	usage := string(data)
 
-	var o options
-	flagSets := []*flag.FlagSet{newGlobalFlagSet(&o)}
-	for _, sub := range subcommands {
+	var o targetOptions
+	flagSets := []*flag.FlagSet{newTargetGlobalFlagSet(&o)}
+	for _, sub := range targetSubcommands {
 		if !strings.Contains(usage, "`rexec "+sub) {
 			t.Errorf("usage reference does not document subcommand %q", sub)
 		}
-		fs, ok := newSubcommandFlagSet(sub, &o)
+		fs, ok := newTargetSubcommandFlagSet(sub, &o)
 		if !ok {
 			t.Fatalf("subcommand %q has no flag set", sub)
 		}
@@ -88,11 +147,28 @@ func TestUsageReferenceCoversThePublicSurface(t *testing.T) {
 		}
 	}
 	for _, section := range []string{
-		"[ssh]", "[execution]", "[env]", "[sync]", "[logging]", "[provision]",
-		"[provision.fedora]", "[provision.debian]", "[provision.tools",
+		"[remote]", "[ssh]", "[tools]", "[execution]", "[env]", "[sync]", "[logging]",
+		"[provision.debian]", "[project.requirements]",
 	} {
 		if !strings.Contains(usage, section) {
 			t.Errorf("usage reference does not document configuration section %s", section)
+		}
+	}
+	// No removed option may be presented as usable. The removed configuration
+	// keys are exempt from this scan because the reference must name them once,
+	// in its migration table: that naming is how a v0.1 repository finds what it
+	// has to restate.
+	for _, removed := range []string{"--local", "--remote-only", "--repo", "--fallback"} {
+		if strings.Contains(usage, removed) {
+			t.Errorf("usage reference still documents the removed option %q", removed)
+		}
+	}
+	for _, legacy := range []string{
+		"fallback_to_local", "remote_state_root", "remote_cache_root",
+		"max_sync_passes", ".rexecignore", "probe",
+	} {
+		if !strings.Contains(usage, legacy) {
+			t.Errorf("usage reference does not tell a v0.1 repository what replaced %q", legacy)
 		}
 	}
 }
@@ -103,7 +179,7 @@ func TestOverviewListsEverySubcommandAndTopic(t *testing.T) {
 	t.Parallel()
 
 	help := overviewHelp()
-	for _, sub := range subcommands {
+	for _, sub := range targetSubcommands {
 		if !strings.Contains(help, sub) {
 			t.Errorf("overview does not mention subcommand %q", sub)
 		}
@@ -123,15 +199,33 @@ func TestOverviewListsEverySubcommandAndTopic(t *testing.T) {
 	}
 }
 
+// The overview must state the remote-only contract and the Git boundary, since
+// both replace behavior a v0.1 user relied on.
+func TestOverviewStatesTheRemoteOnlyAndGitBoundaries(t *testing.T) {
+	t.Parallel()
+
+	help := overviewHelp()
+	for _, want := range []string{
+		"no local execution path",
+		"never retries",
+		"no git metadata",
+		"run git locally instead",
+	} {
+		if !strings.Contains(help, want) {
+			t.Errorf("the overview does not state %q", want)
+		}
+	}
+}
+
 // Every exit status rexec can produce must appear in the table, and the table is
-// generated from the constants classify() applies, so this also proves the two
-// cannot disagree.
+// generated from the target status constants, so this also proves the two cannot
+// disagree.
 func TestExitCodeTableCoversEveryStatus(t *testing.T) {
 	t.Parallel()
 
 	table := exitCodeTable()
 	for _, row := range exitCodeRows {
-		if !strings.Contains(table, itoa(row.code)) {
+		if !strings.Contains(table, strconv.Itoa(row.code)) {
 			t.Errorf("exit code table omits %d", row.code)
 		}
 		if !strings.Contains(table, row.desc) {
@@ -140,6 +234,24 @@ func TestExitCodeTableCoversEveryStatus(t *testing.T) {
 	}
 	if !strings.Contains(overviewHelp(), table) {
 		t.Error("the overview does not embed the generated exit code table")
+	}
+
+	// Every reason with a fixed status must be representable in the table:
+	// a status the classifier can return but help never lists is undocumented
+	// behavior.
+	for _, reason := range []outcomeReason{
+		reasonUsage, reasonCheckDrift, reasonWorkerUnavailable, reasonClientConfig,
+		reasonPreCommandCancelled, reasonSyncFailure, reasonCompletionUnknown,
+		reasonCompletionUnknownCancelled, reasonPullFailure, reasonPullCancelled,
+		reasonSetupUnsatisfied,
+	} {
+		status, ok := statusForReason(reason)
+		if !ok {
+			t.Fatalf("statusForReason(%q) reported no fixed status", reason)
+		}
+		if !strings.Contains(table, strconv.Itoa(status)) {
+			t.Errorf("exit code table omits status %d, which reason %q returns", status, reason)
+		}
 	}
 }
 
@@ -159,18 +271,12 @@ func TestHelpDocumentsSafetySemantics(t *testing.T) {
 	if !strings.Contains(exitCodeTable(), "may have started; completion unknown") {
 		t.Error("exit-code help does not preserve uncertainty after transport failure")
 	}
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
+	if !strings.Contains(helpClean, "never executed") {
+		t.Error("clean help does not preserve that a declared remedy is display text")
 	}
-	var digits []byte
-	for n > 0 {
-		digits = append([]byte{byte('0' + n%10)}, digits...)
-		n /= 10
+	if !strings.Contains(helpSetup(), "--check never mutates") {
+		t.Error("setup help does not preserve that --check cannot change the worker")
 	}
-	return string(digits)
 }
 
 func TestTopicsRenderNonEmpty(t *testing.T) {
@@ -209,82 +315,62 @@ func TestConfigTopicEmbedsTheRootTemplate(t *testing.T) {
 	}
 }
 
-// Help text is read in a terminal, so nothing may rely on a wide window.
-func TestHelpTextStaysWithin100Columns(t *testing.T) {
+// Every compiled default and every SSH bound must be visible in help, derived
+// from the configuration package rather than retyped, so a changed default
+// cannot leave help asserting the old one.
+func TestConfigTopicPublishesEveryDefaultAndBound(t *testing.T) {
 	t.Parallel()
 
-	texts := map[string]string{"overview": overviewHelp(), "usage": usageText}
-	for _, topic := range helpTopics {
-		texts["topic "+topic.name] = topic.body
+	topic, ok := lookupTopic("config")
+	if !ok {
+		t.Fatal("the config topic is missing")
 	}
-	for sub, text := range subcommandHelp {
-		texts["subcommand "+sub] = text
-	}
-
-	for label, text := range texts {
-		for i, line := range strings.Split(text, "\n") {
-			if len(line) > 100 {
-				t.Errorf("%s line %d is %d columns: %q", label, i+1, len(line), line)
-			}
+	d := config.RootDefaults()
+	for _, want := range []string{
+		strconv.Itoa(d.SSH.ConnectTimeoutSeconds),
+		strconv.Itoa(d.SSH.ServerAliveIntervalSeconds),
+		strconv.Itoa(d.SSH.ServerAliveCountMax),
+		strconv.Itoa(d.Sync.MaxPasses),
+		strconv.FormatInt(d.Logging.HistoryMaxBytes, 10),
+		fmt.Sprintf("%d-%d", config.MinConnectTimeoutSeconds, config.MaxConnectTimeoutSeconds),
+		fmt.Sprintf("%d-%d", config.MinServerAliveIntervalSeconds, config.MaxServerAliveIntervalSeconds),
+		fmt.Sprintf("%d-%d", config.MinServerAliveCountMax, config.MaxServerAliveCountMax),
+	} {
+		if !strings.Contains(topic.body, want) {
+			t.Errorf("the config topic does not publish %q", want)
 		}
 	}
 }
 
-func TestParseHelpForms(t *testing.T) {
+// The tools topic is the only place a copied binary explains the declaration
+// grammar, so every accepted core name and every qualified backend must appear
+// in it, enumerated from the configuration package.
+func TestToolsTopicListsEveryCoreNameAndBackend(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name  string
-		args  []string
-		sub   string
-		topic string
-	}{
-		{name: "long form", args: []string{"--help"}},
-		{name: "short form", args: []string{"-h"}},
-		{name: "help subcommand", args: []string{"help"}, sub: "help"},
-		{name: "help topic", args: []string{"help", "config"}, sub: "help", topic: "config"},
-		{name: "help exit codes topic", args: []string{"help", "exit-codes"}, sub: "help", topic: "exit-codes"},
-		{name: "subcommand long form", args: []string{"doctor", "--help"}, sub: "doctor"},
-		{name: "subcommand short form", args: []string{"clean", "-h"}, sub: "clean"},
-		{name: "config help", args: []string{"config", "--help"}, sub: "config"},
-		{name: "help after option", args: []string{"--local", "--help"}},
+	topic, ok := lookupTopic("tools")
+	if !ok {
+		t.Fatal("the tools topic is missing")
 	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			inv, err := parse(tc.args)
-			if err != nil {
-				t.Fatalf("parse(%q): %v", tc.args, err)
-			}
-			if !inv.opts.help {
-				t.Fatalf("parse(%q) did not record a help request", tc.args)
-			}
-			if inv.sub != tc.sub {
-				t.Errorf("sub = %q, want %q", inv.sub, tc.sub)
-			}
-			if inv.topic != tc.topic {
-				t.Errorf("topic = %q, want %q", inv.topic, tc.topic)
-			}
-		})
+	core := config.CoreTools()
+	if len(core) != 12 {
+		t.Fatalf("expected the pinned release to publish 12 core names, got %d", len(core))
 	}
-}
-
-func TestParseRejectsUnknownTopic(t *testing.T) {
-	t.Parallel()
-
-	_, err := parse([]string{"help", "nonsense"})
-	if err == nil {
-		t.Fatal("parse(help nonsense) succeeded, want a usage error")
-	}
-	if classify(err) != exitUsage {
-		t.Errorf("classify = %d, want %d", classify(err), exitUsage)
-	}
-	// The message has to name the alternatives: the user has no other index.
-	for _, name := range topicNames() {
-		if !strings.Contains(err.Error(), name) {
-			t.Errorf("error %q does not list topic %q", err, name)
+	for _, name := range core {
+		if !strings.Contains(topic.body, name) {
+			t.Errorf("the tools topic does not list the core name %q", name)
 		}
+	}
+	for _, backend := range qualifiedBackendNames {
+		if backend == config.BackendCore {
+			t.Fatal("core is a canonical identity, not a declarable backend")
+		}
+		if !strings.Contains(topic.body, backend) {
+			t.Errorf("the tools topic does not list the backend %q", backend)
+		}
+	}
+	if !strings.Contains(topic.body, config.MiseVersion) {
+		t.Error("the tools topic does not name the pinned mise release the grammar is frozen against")
 	}
 }
 
@@ -300,8 +386,11 @@ func TestRunHelpWritesToStdoutAndSucceeds(t *testing.T) {
 		{"overview", []string{"--help"}, "SYNOPSIS"},
 		{"short form", []string{"-h"}, "SYNOPSIS"},
 		{"help subcommand", []string{"help"}, "SYNOPSIS"},
-		{"topic", []string{"help", "parallel"}, "REMOTE PARALLELISM"},
+		{"topic", []string{"help", "parallel"}, "WORKER PARALLELISM"},
 		{"config topic", []string{"help", "config"}, "CONFIGURATION REFERENCE"},
+		{"tools topic", []string{"help", "tools"}, "EXACT TOOL DECLARATIONS"},
+		{"migrate topic", []string{"help", "migrate"}, "MIGRATING FROM v0.1"},
+		{"exclusions topic", []string{"help", "exclusions"}, "WHAT IS WITHHELD FROM THE WORKER"},
 		{"subcommand page", []string{"setup", "--help"}, "usage: rexec setup"},
 		{"config page", []string{"config", "-h"}, "usage: rexec config init"},
 	} {
@@ -330,7 +419,7 @@ func TestRunHelpWritesToStdoutAndSucceeds(t *testing.T) {
 func TestSubcommandHelpIsSelfContained(t *testing.T) {
 	t.Parallel()
 
-	for _, sub := range subcommands {
+	for _, sub := range targetSubcommands {
 		text := subcommandHelp[sub]
 		if !strings.Contains(text, "usage: rexec "+sub) {
 			t.Errorf("%s help does not open with its own usage line: %q", sub, text)
@@ -350,20 +439,35 @@ func TestPrintSubcommandHelpFallsBackToOverview(t *testing.T) {
 	}
 }
 
-// The ignore topic tells users which rules they cannot override, so it must stay
-// in step with the list internal/sync actually applies. This is the same drift
-// guard as TestHelpMentionsEveryFlag, aimed at the other end of the contract.
-func TestIgnoreTopicListsEveryMandatoryExclude(t *testing.T) {
+// The exclusions topic tells users which rules they cannot override and in which
+// order the rest apply, so it must stay in step with the lists internal/sync
+// actually assembles. This is the same drift guard as TestHelpMentionsEveryFlag,
+// aimed at the other end of the contract.
+func TestExclusionsTopicListsEveryCompiledPattern(t *testing.T) {
 	t.Parallel()
 
-	topic, ok := lookupTopic("ignore")
+	topic, ok := lookupTopic("exclusions")
 	if !ok {
-		t.Fatal("the ignore topic is missing")
+		t.Fatal("the exclusions topic is missing")
 	}
 	for _, pattern := range sync.MandatoryExcludes() {
 		if !strings.Contains(topic.body, pattern) {
-			t.Errorf("the ignore topic does not mention the mandatory exclusion %q", pattern)
+			t.Errorf("the exclusions topic does not mention the mandatory exclusion %q", pattern)
 		}
+	}
+	for _, pattern := range sync.DefaultExcludes() {
+		if !strings.Contains(topic.body, pattern) {
+			t.Errorf("the exclusions topic does not mention the built-in exclusion %q", pattern)
+		}
+	}
+	// The migration of a surviving .rexecignore is the one exclusion rule a
+	// v0.1 repository will hit first, and losing a pattern silently is the
+	// failure the rejection exists to prevent.
+	if !strings.Contains(topic.body, config.IgnoreFileName) {
+		t.Error("the exclusions topic does not explain that .rexecignore is no longer read")
+	}
+	if !strings.Contains(topic.body, "[sync].exclude") {
+		t.Error("the exclusions topic does not name the configured exclusion authority")
 	}
 }
 
@@ -401,15 +505,91 @@ func TestLoggingTopicDocumentsEveryRecordField(t *testing.T) {
 	}
 }
 
-// setup is the one command with a host requirement beyond POSIX, so the overview
-// must say which distributions it can converge.
-func TestOverviewNamesSupportedProvisioningFamilies(t *testing.T) {
+// setup is the one command with a worker requirement beyond POSIX, so the
+// overview must say which family it can converge and which package manager it
+// drives. Fedora support was removed with the hard cut; naming it again would
+// promise a path that no longer exists.
+func TestOverviewNamesTheSupportedProvisioningFamily(t *testing.T) {
 	t.Parallel()
 
 	help := overviewHelp()
-	for _, want := range []string{"Fedora", "Debian", "Ubuntu", "POSIX"} {
+	for _, want := range []string{"Debian", "apt", "POSIX"} {
 		if !strings.Contains(help, want) {
-			t.Errorf("the overview does not mention %q as a provisioning host family", want)
+			t.Errorf("the overview does not mention %q as part of the setup contract", want)
+		}
+	}
+	if strings.Contains(help, "Fedora") || strings.Contains(help, "dnf") {
+		t.Error("the overview still advertises the removed Fedora provisioning path")
+	}
+}
+
+// Help text is read in a terminal, so nothing may rely on a wide window.
+func TestHelpTextStaysWithin100Columns(t *testing.T) {
+	t.Parallel()
+
+	for label, text := range helpPages() {
+		for i, line := range strings.Split(text, "\n") {
+			if len(line) > 100 {
+				t.Errorf("%s line %d is %d columns: %q", label, i+1, len(line), line)
+			}
+		}
+	}
+}
+
+func TestParseHelpForms(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		args  []string
+		sub   string
+		topic string
+	}{
+		{name: "long form", args: []string{"--help"}},
+		{name: "short form", args: []string{"-h"}},
+		{name: "help subcommand", args: []string{"help"}, sub: "help"},
+		{name: "help topic", args: []string{"help", "config"}, sub: "help", topic: "config"},
+		{name: "help exit codes topic", args: []string{"help", "exit-codes"}, sub: "help", topic: "exit-codes"},
+		{name: "subcommand long form", args: []string{"doctor", "--help"}, sub: "doctor"},
+		{name: "subcommand short form", args: []string{"clean", "-h"}, sub: "clean"},
+		{name: "config help", args: []string{"config", "--help"}, sub: "config"},
+		{name: "help after option", args: []string{"--no-auto-parallel", "--help"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			inv, err := parseTarget(tc.args)
+			if err != nil {
+				t.Fatalf("parseTarget(%q): %v", tc.args, err)
+			}
+			if !inv.opts.help {
+				t.Fatalf("parseTarget(%q) did not record a help request", tc.args)
+			}
+			if inv.sub != tc.sub {
+				t.Errorf("sub = %q, want %q", inv.sub, tc.sub)
+			}
+			if inv.topic != tc.topic {
+				t.Errorf("topic = %q, want %q", inv.topic, tc.topic)
+			}
+		})
+	}
+}
+
+func TestParseRejectsUnknownTopic(t *testing.T) {
+	t.Parallel()
+
+	_, err := parseTarget([]string{"help", "nonsense"})
+	if err == nil {
+		t.Fatal("parseTarget(help nonsense) succeeded, want a usage error")
+	}
+	if classify(err) != statusUsage {
+		t.Errorf("classify = %d, want %d", classify(err), statusUsage)
+	}
+	// The message has to name the alternatives: the user has no other index.
+	for _, name := range topicNames() {
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("error %q does not list topic %q", err, name)
 		}
 	}
 }

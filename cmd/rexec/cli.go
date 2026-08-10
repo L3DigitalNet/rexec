@@ -15,6 +15,10 @@ import (
 // usageText is the short reminder printed to stderr after a command-line error.
 // The full manual lives in help.go and is reached with --help, which prints to
 // stdout and exits 0; this text exists only to orient someone who mistyped.
+//
+// It lists the target surface only. This text is what a caller sees at the
+// moment their command line was rejected, so an option here that the parser
+// removed would answer a usage error with a second one.
 const usageText = `usage:
   rexec [options] -- <command> [args...]
   rexec [options] --shell '<expression>'
@@ -22,24 +26,22 @@ const usageText = `usage:
   rexec help [topic]
 
 subcommands:
-  setup [--check|--upgrade]   converge the remote host to the declared baseline
+  setup [--check|--upgrade]   converge the worker to the declared baseline
   doctor                      run the environment checklist
   sync [--no-wait]            synchronize the workspace without executing
-  path                        print the remote workspace path
+  path                        print this workspace's path on the worker
   clean [--cache|--all] [--no-wait]
-                              remove remote workspace state
-  config init [--repo] [--force]
-                              write an annotated starter configuration file
+                              remove workspace state on the worker
+  config init [--force]       write the annotated root configuration file
+  config show                 print the effective configuration and each value's source
   help [topic]                print the full manual, or one topic
 
 options:
-  --remote-only        require remote execution; never fall back locally
-  --local              execute locally; no ssh, sync or locking
-  --jobs N             remote job count (N >= 1); overrides CPU detection
+  --jobs N             worker job count (N >= 1); overrides CPU detection
   --no-auto-parallel   export REXEC_JOBS but do not rewrite argv
-  --env NAME=value     forward one environment entry remotely (repeatable)
-  --shell 'expr'       run expr through the remote shell instead of an argv
-  --pull path          copy a remote artifact back after execution (repeatable)
+  --env NAME=value     forward one environment entry to the worker (repeatable)
+  --shell 'expr'       run expr through the worker's shell instead of an argv
+  --pull path          copy a worker artifact back after execution (repeatable)
   --no-wait            fail immediately when the workspace lock is held (run/sync/clean)
   -v, -vv              info- and debug-level diagnostics on stderr
   --version            print the rexec version
