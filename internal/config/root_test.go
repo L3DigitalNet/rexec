@@ -157,6 +157,7 @@ func TestLoadRootEffectiveOutputNamesDefaultsAndDeclarations(t *testing.T) {
 		"execution.auto_parallel":           "true",
 		"sync.max_passes":                   "3",
 		"sync.lock_wait":                    "true",
+		"sync.git_context":                  "false",
 		"logging.enabled":                   "true",
 		"logging.history_max_bytes":         "5242880",
 	}
@@ -512,4 +513,41 @@ func sortedStrings(in []string) bool {
 		}
 	}
 	return true
+}
+
+// The Git-context opt-in defaults to disabled and is reported by `config show`
+// with the source that distinguishes a declared value from a compiled default,
+// which is what makes the setting reviewable at all.
+func TestLoadRootGitContextOptIn(t *testing.T) {
+	t.Parallel()
+
+	body := "schema = 1\n\n[remote]\nhost = \"rexec\"\n\n[sync]\ngit_context = true\n"
+	root := writeRoot(t, map[string]string{config.RootFileName: body})
+	cfg, err := config.LoadRoot(root)
+	if err != nil {
+		t.Fatalf("LoadRoot: %v", err)
+	}
+	if !cfg.Sync.GitContext {
+		t.Error("Sync.GitContext = false, want the declared true")
+	}
+	if s := effective(t, cfg)["sync.git_context"]; s.Value != "true" || s.Source != config.SourceFile {
+		t.Errorf("Effective[sync.git_context] = %+v, want true from the file", s)
+	}
+
+	if def := config.RootDefaults(); def.Sync.GitContext {
+		t.Error("the compiled default enables the Git context; it must be opt-in")
+	}
+}
+
+// The opt-in must be a real schema-1 key rather than a tolerated unknown one:
+// a near miss has to be rejected, so a typo cannot silently leave the context
+// disabled while the repository believes it is on.
+func TestLoadRootRejectsAMisspelledGitContextKey(t *testing.T) {
+	t.Parallel()
+
+	body := "schema = 1\n\n[remote]\nhost = \"rexec\"\n\n[sync]\ngit-context = true\n"
+	root := writeRoot(t, map[string]string{config.RootFileName: body})
+	if _, err := config.LoadRoot(root); err == nil {
+		t.Fatal("LoadRoot accepted a misspelled git_context key")
+	}
 }

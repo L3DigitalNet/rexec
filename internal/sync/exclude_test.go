@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/L3DigitalNet/remote-execution/internal/config"
 )
 
 func TestBuildExcludesOrderWithoutIgnoreFile(t *testing.T) {
@@ -181,7 +183,7 @@ func TestBuildExcludesAlwaysExcludesRunLog(t *testing.T) {
 func TestBuildRootExcludesIgnoresTheLegacyIgnoreFile(t *testing.T) {
 	t.Parallel()
 
-	got := BuildRootExcludes([]string{"custom/", "  ", "reports/"})
+	got := BuildRootExcludes(config.SyncPolicy{Exclude: []string{"custom/", "  ", "reports/"}})
 
 	want := append(MandatoryExcludes(), DefaultExcludes()...)
 	want = append(want, "custom/", "reports/")

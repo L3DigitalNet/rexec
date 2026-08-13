@@ -29,6 +29,9 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+
+	"github.com/L3DigitalNet/remote-execution/internal/config"
+	"github.com/L3DigitalNet/remote-execution/internal/workspace"
 )
 
 // version is overridden at build time with -ldflags "-X main.version=...".
@@ -81,7 +84,7 @@ func run(args []string) int {
 // `setup --check` drift) rather than a rexec failure.
 func dispatch(ctx context.Context, inv targetInvocation) (int, error) {
 	if inv.isRun() {
-		warnDirectGit(os.Stderr, inv)
+		warnDirectGit(os.Stderr, inv, gitContextEnabled)
 		return cmdRunTarget(ctx, inv)
 	}
 	switch inv.sub {
@@ -109,27 +112,62 @@ func dispatch(ctx context.Context, inv targetInvocation) (int, error) {
 
 // warnDirectGit names the Git limitation before a direct Git command runs.
 //
-// The mirror carries the saved working tree and no `.git` directory, so a Git
-// command that needs history, branches or the index fails on the worker in a way
-// that looks like a broken repository rather than an absent one (FR-015).
+// By default the mirror carries the saved working tree and no `.git` directory,
+// so a Git command that needs history, branches or the index fails on the worker
+// in a way that looks like a broken repository rather than an absent one
+// (FR-015). With `[sync].git_context` enabled that sentence is false, and
+// repeating it would send the developer to run locally a command that now works
+// remotely — so the warning states the remaining limitation instead.
 //
 // The check is deliberately shallow: only the executable name of an argv
 // invocation is inspected. A shell expression is never parsed and an indirect
 // invocation is never guessed at, because a warning that claimed to detect those
 // would be false. The command is not blocked either — a context-free
 // `git --version` is legitimate and runs (EC-005).
-func warnDirectGit(w io.Writer, inv targetInvocation) {
+//
+// gitContext reports whether the opt-in is enabled and is consulted only once
+// the argv has already been recognized as Git, so an invocation that is not a
+// Git command pays nothing for it.
+func warnDirectGit(w io.Writer, inv targetInvocation, gitContext func() bool) {
 	if inv.opts.shellSet || len(inv.argv) == 0 {
 		return
 	}
 	if commandBase(inv.argv[0]) != "git" {
 		return
 	}
+	message := "rexec: the worker mirror carries no Git metadata, so history, branch and index " +
+		"operations fail there; run Git locally instead"
+	if gitContext != nil && gitContext() {
+		message = "rexec: [sync].git_context materializes a read-only Git context on the worker, so history, " +
+			"refs and the index are readable there; anything this command writes is discarded on the next sync"
+	}
 	// A failed warning must not change what the invocation does: the command is
 	// permitted either way, and a diagnostic that could not be printed is not a
 	// reason to refuse it.
-	_, _ = fmt.Fprintln(w, "rexec: the worker mirror carries no Git metadata, so history, branch and index "+
-		"operations fail there; run Git locally instead")
+	_, _ = fmt.Fprintln(w, message)
+}
+
+// gitContextEnabled reports whether the repository containing cwd opts into the
+// Git context.
+//
+// It is a best-effort read used only to choose the wording of an advisory
+// warning, so every failure answers false: the invocation itself is about to
+// load the same configuration through newRunContext and report any real
+// rejection there, and a second diagnostic from here would only duplicate it.
+func gitContextEnabled() bool {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return false
+	}
+	ws, err := workspace.Discover(cwd)
+	if err != nil {
+		return false
+	}
+	root, err := config.LoadRoot(ws.Root)
+	if err != nil {
+		return false
+	}
+	return root.Sync.GitContext
 }
 
 // printHelpFor renders the help an invocation asked for: one topic, one

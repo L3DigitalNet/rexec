@@ -843,8 +843,18 @@ const (
 	// command never started, the second guarantees only that completion was
 	// never observed, which is why it forbids retry and pull (ERR-008,
 	// ERR-009).
-	reasonPreCommandCancelled        outcomeReason = "pre_command_cancelled"
-	reasonSyncFailure                outcomeReason = "sync_failure"
+	reasonPreCommandCancelled outcomeReason = "pre_command_cancelled"
+	reasonSyncFailure         outcomeReason = "sync_failure"
+
+	// reasonGitContextFailure means the `[sync].git_context` opt-in could not
+	// be honoured: the metadata was not materialized, or the worker's copy
+	// could not be proven to describe the synchronized revision. It shares
+	// statusSyncFailure with reasonSyncFailure — it is a synchronization step,
+	// and a rexec-owned failure must never be mistaken for the command's own
+	// status — while staying a distinct reason, because the two are fixed in
+	// different places.
+	reasonGitContextFailure outcomeReason = "git_context_failure"
+
 	reasonCompletionUnknown          outcomeReason = "completion_unknown"
 	reasonCompletionUnknownCancelled outcomeReason = "completion_unknown_cancelled"
 	reasonPullFailure                outcomeReason = "pull_failure"
@@ -865,7 +875,7 @@ func statusForReason(r outcomeReason) (int, bool) {
 		return statusWorkerUnavailable, true
 	case reasonClientConfig, reasonPreCommandCancelled:
 		return statusClientOrCancelled, true
-	case reasonSyncFailure:
+	case reasonSyncFailure, reasonGitContextFailure:
 		return statusSyncFailure, true
 	case reasonCompletionUnknown, reasonCompletionUnknownCancelled:
 		return statusCompletionUnknown, true

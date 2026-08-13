@@ -51,9 +51,10 @@ type rawRoot struct {
 	Env map[string]string `toml:"env"`
 
 	Sync *struct {
-		Exclude   []string `toml:"exclude"`
-		MaxPasses *int     `toml:"max_passes"`
-		LockWait  *bool    `toml:"lock_wait"`
+		Exclude    []string `toml:"exclude"`
+		MaxPasses  *int     `toml:"max_passes"`
+		LockWait   *bool    `toml:"lock_wait"`
+		GitContext *bool    `toml:"git_context"`
 	} `toml:"sync"`
 
 	Logging *struct {
@@ -256,6 +257,7 @@ func definedKeys(md toml.MetaData) map[string]bool {
 		"sync.max_passes",
 		"sync.lock_wait",
 		"sync.exclude",
+		"sync.git_context",
 		"logging.enabled",
 		"logging.history_max_bytes",
 		"provision.debian.packages",
@@ -362,6 +364,9 @@ func applyOperational(cfg *Root, raw rawRoot) error {
 		}
 		if raw.Sync.LockWait != nil {
 			cfg.Sync.LockWait = *raw.Sync.LockWait
+		}
+		if raw.Sync.GitContext != nil {
+			cfg.Sync.GitContext = *raw.Sync.GitContext
 		}
 		for _, pattern := range raw.Sync.Exclude {
 			if strings.TrimSpace(pattern) == "" {

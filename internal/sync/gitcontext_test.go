@@ -1,0 +1,391 @@
+package sync
+
+import (
+	"io/fs"
+	"os"
+	osexec "os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/L3DigitalNet/remote-execution/internal/config"
+)
+
+// These tests drive the real system rsync and the real system git between
+// temporary directories, with Host empty so no ssh is involved. Only the two
+// real binaries can prove the properties that matter: that the allow-list
+// actually withholds the local config and hooks, that a mirror pass does not
+// destroy the materialized context, and that `git log --follow` resolves a
+// rename through objects that arrived over rsync rather than through a clone.
+
+func requireGit(t *testing.T) {
+	t.Helper()
+	if _, err := osexec.LookPath("git"); err != nil {
+		t.Skipf("git not available: %v", err)
+	}
+}
+
+// gitEnv isolates every git invocation in these tests from the developer's own
+// Git installation. The global and system configuration are replaced rather
+// than merely overridden, because a global core.hooksPath or commit-blocking
+// hook on the machine running the suite would otherwise decide whether the
+// fixture can be built at all.
+func gitEnv(home string) []string {
+	return append(os.Environ(),
+		"HOME="+home,
+		"GIT_CONFIG_GLOBAL="+filepath.Join(home, "gitconfig"),
+		"GIT_CONFIG_SYSTEM="+os.DevNull,
+		"GIT_AUTHOR_NAME=rexec test",
+		"GIT_AUTHOR_EMAIL=test@example.invalid",
+		"GIT_COMMITTER_NAME=rexec test",
+		"GIT_COMMITTER_EMAIL=test@example.invalid",
+	)
+}
+
+func git(t *testing.T, home, dir string, args ...string) string {
+	t.Helper()
+	cmd := osexec.Command("git", args...) // #nosec G204 -- arguments are test literals.
+	cmd.Dir = dir
+	cmd.Env = gitEnv(home)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s in %s: %v\n%s", strings.Join(args, " "), dir, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// gitFixture builds a repository whose history exercises every capability the
+// opt-in promises: a rename (so `log --follow` has something to follow), a
+// staged addition (so the index carries state HEAD does not), an unstaged
+// modification (so the working tree differs from HEAD exactly as it does
+// locally), a credential-bearing config and an executable hook.
+//
+// It returns the repository root and the private HOME the fixture was built
+// with; callers reuse the same HOME so that reads of the materialized context
+// are isolated too.
+func gitFixture(t *testing.T) (root, home string) {
+	t.Helper()
+	requireGit(t)
+	requireRsync(t)
+
+	base := t.TempDir()
+	root, home = filepath.Join(base, "repo"), filepath.Join(base, "home")
+	for _, dir := range []string{root, home} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatalf("create %s: %v", dir, err)
+		}
+	}
+
+	git(t, home, root, "init", "--quiet", "--initial-branch=main", ".")
+	git(t, home, root, "config", "credential.helper", "store --file=/tmp/rexec-test-credential-secret")
+	git(t, home, root, "config", "remote.origin.url", "https://user:HOOKANDCONFIGSECRET@example.invalid/x.git")
+	writeFile(t, filepath.Join(root, ".git", "hooks", "pre-commit"), "#!/bin/sh\n# HOOKANDCONFIGSECRET\n")
+
+	writeFile(t, filepath.Join(root, "before.txt"), "one\n")
+	git(t, home, root, "add", "before.txt")
+	git(t, home, root, "commit", "--quiet", "-m", "one")
+	git(t, home, root, "mv", "before.txt", "after.txt")
+	git(t, home, root, "commit", "--quiet", "-m", "rename")
+
+	writeFile(t, filepath.Join(root, "staged.txt"), "staged\n")
+	git(t, home, root, "add", "staged.txt")
+	writeFile(t, filepath.Join(root, "after.txt"), "one\nunstaged\n")
+	return root, home
+}
+
+// materialize runs the mirror transfer and then the Git-context transfer into
+// remote, exactly as the run lifecycle does, and writes the generated config
+// the way cmd/rexec does over ssh.
+func materialize(t *testing.T, local, remote string, gc GitContext) {
+	t.Helper()
+
+	s := &Syncer{
+		LocalRoot:      local,
+		RemoteWorktree: remote,
+		Excludes:       BuildRootExcludes(config.SyncPolicy{GitContext: true}),
+		MaxPasses:      3,
+		Stderr:         os.Stderr,
+	}
+	if _, err := s.Converge(t.Context()); err != nil {
+		t.Fatalf("Converge: %v", err)
+	}
+	if err := s.PushGitContext(t.Context(), gc); err != nil {
+		t.Fatalf("PushGitContext: %v", err)
+	}
+	writeFile(t, filepath.Join(s.GitContextDest(), "config"), RemoteGitConfig(gc.ObjectFormat))
+}
+
+// AC (issue #6): with the opt-in enabled, the three Git reads a verification
+// gate depends on succeed on the mirror and agree with the local repository at
+// the synchronized revision.
+func TestIntegrationGitContextMakesHistoryReadable(t *testing.T) {
+	local, home := gitFixture(t)
+	remote := t.TempDir()
+
+	gc, err := DiscoverGitContext(t.Context(), local)
+	if err != nil {
+		t.Fatalf("DiscoverGitContext: %v", err)
+	}
+	if gc.GitDir != filepath.Join(local, ".git") || gc.CommonDir != gc.GitDir {
+		t.Errorf("ordinary checkout: gitdir %q, commondir %q, want both %q", gc.GitDir, gc.CommonDir, filepath.Join(local, ".git"))
+	}
+	materialize(t, local, remote, gc)
+
+	if got := git(t, home, remote, "rev-parse", "HEAD"); got != gc.Head {
+		t.Errorf("remote HEAD = %q, want %q", got, gc.Head)
+	}
+	// The index is what carries staged state; the working tree carries the
+	// unstaged edit. Both must be visible, which is the definition of
+	// consistency the opt-in documents.
+	wantFiles := []string{"after.txt", "staged.txt"}
+	if got := strings.Fields(git(t, home, remote, "ls-files")); !slices.Equal(got, wantFiles) {
+		t.Errorf("remote ls-files = %q, want %q", got, wantFiles)
+	}
+	log := git(t, home, remote, "log", "--follow", "--format=%s", "--", "after.txt")
+	if got := strings.Fields(log); !slices.Equal(got, []string{"rename", "one"}) {
+		t.Errorf("remote log --follow = %q, want the rename traced back to the original commit", log)
+	}
+	if got := git(t, home, remote, "rev-parse", "--show-prefix"); got != "" {
+		t.Errorf("remote --show-prefix = %q, want empty: Git must discover the materialized context, not an enclosing repository", got)
+	}
+}
+
+// Sanitization: the allow-list is what decides disclosure, so the two files
+// that carry credentials and executable code must be absent from the worker's
+// copy, and their contents must appear nowhere under it.
+func TestIntegrationGitContextWithholdsConfigAndHooks(t *testing.T) {
+	local, _ := gitFixture(t)
+	remote := t.TempDir()
+
+	gc, err := DiscoverGitContext(t.Context(), local)
+	if err != nil {
+		t.Fatalf("DiscoverGitContext: %v", err)
+	}
+	// Deliberately not calling materialize: the generated config is written
+	// separately in production, so what PushGitContext alone leaves behind is
+	// what this test must inspect.
+	s := &Syncer{LocalRoot: local, RemoteWorktree: remote, Excludes: BuildRootExcludes(config.SyncPolicy{GitContext: true}), Stderr: os.Stderr}
+	if err := s.PushGitContext(t.Context(), gc); err != nil {
+		t.Fatalf("PushGitContext: %v", err)
+	}
+
+	dest := s.GitContextDest()
+	mustNotExist(t, filepath.Join(dest, "config"))
+	mustNotExist(t, filepath.Join(dest, "hooks"))
+	mustNotExist(t, filepath.Join(dest, "logs"))
+	mustExist(t, filepath.Join(dest, "HEAD"))
+	mustExist(t, filepath.Join(dest, "index"))
+	mustExist(t, filepath.Join(dest, "objects"))
+
+	if found := grepTree(t, remote, "HOOKANDCONFIGSECRET"); len(found) > 0 {
+		t.Errorf("local Git config or hook content reached the worker copy at %v", found)
+	}
+}
+
+// grepTree returns every file under root whose bytes contain needle. It reads
+// whole files rather than shelling out so the assertion does not depend on
+// which grep the test host ships, and it walks through an os.Root so a symlink
+// planted in the tree cannot redirect the read outside it.
+func grepTree(t *testing.T, root, needle string) []string {
+	t.Helper()
+
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatalf("open %s: %v", root, err)
+	}
+	defer func() { _ = dir.Close() }()
+
+	var found []string
+	err = fs.WalkDir(dir.FS(), ".", func(name string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, readErr := fs.ReadFile(dir.FS(), name)
+		if readErr != nil {
+			return readErr
+		}
+		if strings.Contains(string(data), needle) {
+			found = append(found, name)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+	return found
+}
+
+// Issue #2: a `git worktree` checkout must gain the same context. Its HEAD and
+// index live in a per-worktree Git directory while objects and refs live in the
+// main checkout's, so taking everything from one source would materialize the
+// wrong branch and the wrong staged state.
+func TestIntegrationGitContextCoversWorktreeCheckouts(t *testing.T) {
+	main, home := gitFixture(t)
+	base := t.TempDir()
+	checkout := filepath.Join(base, "wt")
+	git(t, home, main, "worktree", "add", "--quiet", "-b", "feature", checkout)
+	writeFile(t, filepath.Join(checkout, "worktree-only.txt"), "wt\n")
+	git(t, home, checkout, "add", "worktree-only.txt")
+
+	gc, err := DiscoverGitContext(t.Context(), checkout)
+	if err != nil {
+		t.Fatalf("DiscoverGitContext: %v", err)
+	}
+	if gc.GitDir == gc.CommonDir {
+		t.Fatalf("worktree checkout resolved gitdir == commondir (%q); the fixture is not a real worktree", gc.GitDir)
+	}
+	if gc.CommonDir != filepath.Join(main, ".git") {
+		t.Errorf("commondir = %q, want the main checkout's %q", gc.CommonDir, filepath.Join(main, ".git"))
+	}
+
+	remote := t.TempDir()
+	materialize(t, checkout, remote, gc)
+
+	if got := git(t, home, remote, "rev-parse", "HEAD"); got != gc.Head {
+		t.Errorf("remote HEAD = %q, want the worktree's %q", got, gc.Head)
+	}
+	if got := git(t, home, remote, "rev-parse", "--abbrev-ref", "HEAD"); got != "feature" {
+		t.Errorf("remote branch = %q, want the worktree's own branch", got)
+	}
+	if got := git(t, home, remote, "ls-files"); !strings.Contains(got, "worktree-only.txt") {
+		t.Errorf("remote ls-files = %q, want the worktree's staged addition", got)
+	}
+	log := git(t, home, remote, "log", "--follow", "--format=%s", "--", "after.txt")
+	if got := strings.Fields(log); !slices.Equal(got, []string{"rename", "one"}) {
+		t.Errorf("remote log --follow = %q, want the shared history from the common directory", log)
+	}
+}
+
+// The mirror's own transfer must not destroy the context. This is the exact
+// interaction the slash-less [GitContextExclude] exists for: in a worktree
+// checkout the local `.git` is a pointer *file*, which `.git/` does not match,
+// so without the extra rule rsync would replace the materialized directory with
+// that file on every pass and leave a repository nothing can open.
+func TestIntegrationMirrorPassPreservesTheGitContext(t *testing.T) {
+	main, home := gitFixture(t)
+	base := t.TempDir()
+	checkout := filepath.Join(base, "wt")
+	git(t, home, main, "worktree", "add", "--quiet", "-b", "feature", checkout)
+
+	gc, err := DiscoverGitContext(t.Context(), checkout)
+	if err != nil {
+		t.Fatalf("DiscoverGitContext: %v", err)
+	}
+	remote := t.TempDir()
+	materialize(t, checkout, remote, gc)
+
+	// A second full mirror pass, after the context is in place, is the case
+	// that regresses.
+	s := &Syncer{
+		LocalRoot:      checkout,
+		RemoteWorktree: remote,
+		Excludes:       BuildRootExcludes(config.SyncPolicy{GitContext: true}),
+		MaxPasses:      3,
+		Stderr:         os.Stderr,
+	}
+	if _, err := s.Converge(t.Context()); err != nil {
+		t.Fatalf("second Converge: %v", err)
+	}
+
+	info, err := os.Stat(filepath.Join(remote, GitContextDirName))
+	if err != nil || !info.IsDir() {
+		t.Fatalf("after a second mirror pass, %s is not a directory (err %v)", GitContextDirName, err)
+	}
+	if got := git(t, home, remote, "rev-parse", "HEAD"); got != gc.Head {
+		t.Errorf("remote HEAD after a second mirror pass = %q, want %q", got, gc.Head)
+	}
+}
+
+// Disposability: whatever a worker-side Git command writes into the context is
+// gone after the next materialization, so a remote mutation can never
+// accumulate or be mistaken for local state.
+func TestIntegrationGitContextIsRebuiltEachTime(t *testing.T) {
+	local, _ := gitFixture(t)
+	remote := t.TempDir()
+
+	gc, err := DiscoverGitContext(t.Context(), local)
+	if err != nil {
+		t.Fatalf("DiscoverGitContext: %v", err)
+	}
+	materialize(t, local, remote, gc)
+
+	stray := filepath.Join(remote, GitContextDirName, "ORIG_HEAD")
+	writeFile(t, stray, "0000000000000000000000000000000000000000\n")
+	materialize(t, local, remote, gc)
+	mustNotExist(t, stray)
+}
+
+// An object store that borrows objects through alternates cannot be
+// materialized: the borrowed path does not exist on the worker, so the context
+// would resolve HEAD and then fail on the first history read. It fails closed
+// at discovery instead.
+func TestDiscoverGitContextRejectsAlternates(t *testing.T) {
+	local, _ := gitFixture(t)
+	writeFile(t, filepath.Join(local, ".git", "objects", "info", "alternates"), "/nonexistent/objects\n")
+
+	if _, err := DiscoverGitContext(t.Context(), local); err == nil {
+		t.Fatal("DiscoverGitContext accepted a repository backed by alternates")
+	}
+}
+
+func TestBuildRootExcludesGitContext(t *testing.T) {
+	t.Parallel()
+
+	off := BuildRootExcludes(config.SyncPolicy{Exclude: []string{"reports/"}})
+	if slices.Contains(off, GitContextExclude) {
+		t.Errorf("with the opt-in absent the exclusion list gained %q: %q", GitContextExclude, off)
+	}
+
+	on := BuildRootExcludes(config.SyncPolicy{Exclude: []string{"reports/"}, GitContext: true})
+	want := append(MandatoryExcludes(), GitContextExclude)
+	want = append(want, DefaultExcludes()...)
+	want = append(want, "reports/")
+	if !slices.Equal(on, want) {
+		t.Errorf("BuildRootExcludes(git_context)\n got %q\nwant %q", on, want)
+	}
+}
+
+// The generated config must declare the object format, because a SHA-256
+// repository is unreadable without the matching extension.
+func TestRemoteGitConfigDeclaresTheObjectFormat(t *testing.T) {
+	t.Parallel()
+
+	sha1 := RemoteGitConfig("sha1")
+	if strings.Contains(sha1, "sha256") || !strings.Contains(sha1, "repositoryformatversion = 0") {
+		t.Errorf("sha1 config = %q", sha1)
+	}
+	sha256 := RemoteGitConfig("sha256")
+	if !strings.Contains(sha256, "objectformat = sha256") || !strings.Contains(sha256, "repositoryformatversion = 1") {
+		t.Errorf("sha256 config = %q", sha256)
+	}
+	for _, cfg := range []string{sha1, sha256} {
+		if strings.Contains(cfg, "credential") || strings.Contains(cfg, "url") || strings.Contains(cfg, "hooksPath") {
+			t.Errorf("generated config carries local state: %q", cfg)
+		}
+	}
+}
+
+// The destination guard is a fail-closed assertion, because pass one hands
+// --delete-excluded to rsync: an unusable mirror root would aim that deletion
+// at whatever directory the transfer happened to start in.
+func TestPushGitContextRefusesAnUnusableMirrorRoot(t *testing.T) {
+	t.Parallel()
+
+	for name, root := range map[string]string{
+		"empty":    "",
+		"relative": "worktree",
+		"unclean":  "/srv/rexec/../worktree",
+		"root":     "/",
+	} {
+		t.Run(name, func(t *testing.T) {
+			// RsyncPath names a binary that does not exist, so a guard that
+			// failed to fire would surface as a start failure rather than as a
+			// silent pass.
+			s := &Syncer{RemoteWorktree: root, RsyncPath: "rexec-rsync-must-never-run"}
+			if err := s.PushGitContext(t.Context(), GitContext{CommonDir: t.TempDir(), GitDir: t.TempDir()}); err == nil {
+				t.Fatalf("PushGitContext accepted mirror root %q", root)
+			}
+		})
+	}
+}

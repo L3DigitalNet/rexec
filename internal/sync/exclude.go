@@ -7,6 +7,8 @@ import (
 	"io/fs"
 	"path/filepath"
 	"strings"
+
+	"github.com/L3DigitalNet/remote-execution/internal/config"
 )
 
 // MandatoryExclude is the one pattern rexec never lets a caller drop.
@@ -15,6 +17,11 @@ import (
 // AC-03): the remote side is an execution mirror, not a clone, and copying the
 // object store would both dwarf the source transfer and let a remote tool mutate
 // history that only the local repository is authoritative for (D1, D3).
+//
+// The `[sync].git_context` opt-in does not weaken this rule; it withholds the
+// local `.git` just as strictly and materializes a separate, sanitized,
+// disposable context instead (see gitcontext.go). Nothing under the local Git
+// directory is ever transferred by this list.
 const MandatoryExclude = ".git/"
 
 // RunLogExclude keeps rexec's own repository-local execution log out of the
@@ -73,12 +80,20 @@ func DefaultExcludes() []string {
 // `.rexec/diagnostics.log` — the two correlated record files — out of every
 // transfer, so no configuration can push a repository-local record into the
 // worker mirror.
-func BuildRootExcludes(configured []string) []string {
+//
+// policy.GitContext adds [GitContextExclude] immediately after the mandatory
+// pair, where it protects the materialized context from the mirror's deletion
+// pass. With the opt-in absent the returned list is byte-identical to the one
+// every v0.2.0 invocation used.
+func BuildRootExcludes(policy config.SyncPolicy) []string {
 	defaults := DefaultExcludes()
-	excludes := make([]string, 0, len(defaults)+len(configured)+2)
+	excludes := make([]string, 0, len(defaults)+len(policy.Exclude)+3)
 	excludes = append(excludes, MandatoryExcludes()...)
+	if policy.GitContext {
+		excludes = append(excludes, GitContextExclude)
+	}
 	excludes = append(excludes, defaults...)
-	for _, pattern := range configured {
+	for _, pattern := range policy.Exclude {
 		if trimmed := strings.TrimSpace(pattern); trimmed != "" {
 			excludes = append(excludes, trimmed)
 		}

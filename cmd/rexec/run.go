@@ -43,6 +43,7 @@ const (
 	phaseLock          = "lock"
 	phaseLayout        = "layout"
 	phaseSync          = "sync"
+	phaseGitContext    = "git_context"
 	phaseExecute       = "execute"
 	phasePull          = "pull"
 )
@@ -186,6 +187,20 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 		return rc.fail(rec, reasonSyncFailure, fmt.Errorf("synchronization failed after %d pass(es): %w", passes, err))
 	}
 	slog.Info("synchronized", "passes", passes, "worktree", paths.worktree)
+
+	// The Git context is materialized and proven here, still before command
+	// start: a gate that reads history must never run against a stale or
+	// foreign repository and report a clean result.
+	if rc.root.Sync.GitContext {
+		rec.enterPhase(phaseGitContext)
+		if err := rc.materializeGitContext(ctx, syncer, paths.worktree); err != nil {
+			if cancelled := rc.cancellation(ctx, rec, phaseGitContext); cancelled != nil {
+				return rc.fail(rec, reasonPreCommandCancelled, cancelled)
+			}
+			return rc.fail(rec, reasonGitContextFailure,
+				fmt.Errorf("the repository enables [sync].git_context, but the worker's Git context could not be established: %w", err))
+		}
+	}
 
 	return rc.execute(ctx, inv, argv, activation, paths, syncer, rec)
 }

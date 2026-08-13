@@ -371,6 +371,20 @@ func cmdSyncTarget(ctx context.Context, inv targetInvocation) (int, error) {
 			}
 			return rc.fail(rec, reasonSyncFailure, fmt.Errorf("synchronization failed after %d pass(es): %w", passes, err))
 		}
+		// `rexec sync` prepares the mirror a later `rexec --` will run against,
+		// so it must leave the Git context in the same state the run path
+		// requires; skipping it here would make the first command after a sync
+		// pay for a materialization the sync was supposed to have done.
+		if rc.root.Sync.GitContext {
+			rec.enterPhase(phaseGitContext)
+			if err := rc.materializeGitContext(ctx, syncer, view.worktree); err != nil {
+				if cancelled := rc.cancellation(ctx, rec, phaseGitContext); cancelled != nil {
+					return rc.fail(rec, reasonPreCommandCancelled, cancelled)
+				}
+				return rc.fail(rec, reasonGitContextFailure,
+					fmt.Errorf("the repository enables [sync].git_context, but the worker's Git context could not be established: %w", err))
+			}
+		}
 		fmt.Printf("synchronized %s:%s in %d pass(es)\n", rc.root.Remote.Host, view.worktree, passes)
 		return 0, nil
 	})
@@ -868,6 +882,15 @@ func doctorChecks(ctx context.Context, rc *runContext, c *checklist, rec *runRec
 
 	// FR-015: the mirror carries no Git metadata, and a report that stayed
 	// silent about it would leave a failing `git log` looking like a defect.
+	// With the opt-in enabled the opposite claim is the true one, and repeating
+	// the absence line would send an operator hunting a context that is present.
+	if rc.root.Sync.GitContext {
+		c.ok("remote git metadata is present: [sync].git_context materializes a read-only Git context "+
+			"beside the mirror on %s, so history, refs and the index are readable there; the working tree "+
+			"still carries your uncommitted changes, and worker-side Git writes are discarded on the next sync",
+			rc.root.Remote.Host)
+		return
+	}
 	c.ok("remote git metadata is absent: only the synchronized working tree is present on %s, "+
 		"so commands that read history, branches or the index fail there", rc.root.Remote.Host)
 }

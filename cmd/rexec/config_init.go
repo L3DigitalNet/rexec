@@ -128,6 +128,13 @@ host = "rexec"
 # fails immediately instead; --no-wait forces false for one invocation.
 #lock_wait = true
 
+# git_context: materialize a read-only Git context beside the mirror so remote commands
+# can read history, refs and the index — what a whole-repository verification gate needs.
+# Off by default: it costs a one-time transfer of the object store. Nothing that carries
+# credentials is sent, and anything the worker writes is discarded on the next sync.
+# See rexec help git-context.
+#git_context = true
+
 [execution]
 
 # auto_parallel: rewrite recognized commands (make, ninja, cmake --build, pytest) to use

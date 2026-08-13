@@ -107,6 +107,17 @@ type SyncPolicy struct {
 	Exclude   []string
 	MaxPasses int
 	LockWait  bool
+
+	// GitContext opts the repository into materializing a read-only Git
+	// context beside the mirror, so remote commands can read history, refs and
+	// the index (issue #6). It defaults to false and must stay that way: with
+	// it absent, rexec's behaviour is the one every v0.2.0 repository already
+	// relies on, and enabling it costs a one-time object-store transfer.
+	//
+	// Fail-closed by construction: schema 1 rejects unknown keys, so a
+	// repository that declares `[sync].git_context` is refused outright by an
+	// older rexec rather than running with the context silently absent.
+	GitContext bool
 }
 
 // LoggingPolicy controls the repository-local record directory. HistoryMaxBytes
@@ -188,6 +199,7 @@ func (r Root) Effective() []Setting {
 		r.setting("sync.max_passes", strconv.Itoa(r.Sync.MaxPasses)),
 		r.setting("sync.lock_wait", strconv.FormatBool(r.Sync.LockWait)),
 		r.setting("sync.exclude", strings.Join(r.Sync.Exclude, ",")),
+		r.setting("sync.git_context", strconv.FormatBool(r.Sync.GitContext)),
 		r.setting("logging.enabled", strconv.FormatBool(r.Logging.Enabled)),
 		r.setting("logging.history_max_bytes", strconv.FormatInt(r.Logging.HistoryMaxBytes, 10)),
 		r.setting("provision.debian.packages", strings.Join(r.Debian.Packages, ",")),

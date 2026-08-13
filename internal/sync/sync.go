@@ -17,6 +17,9 @@
 //   - Convergence keeps the remote command off a torn tree. Editors and coding
 //     agents write while rsync runs, so execution starts only after a pass that
 //     reports no changes (spec §9.7, AC-16/AC-17).
+//   - The opt-in Git context in gitcontext.go is the one transfer that does not
+//     originate in the working tree, and it is governed by an allow-list rather
+//     than by the exclusion list above. Its own file states why.
 //
 // Per spec §27.5 the system rsync binary owns delta transfer and deletion; this
 // package owns argument construction, exclude assembly, convergence control,
@@ -156,7 +159,7 @@ func NewRoot(root config.Root, localRoot, remoteWorktree string, remoteShell []s
 		Host:           root.Remote.Host,
 		LocalRoot:      localRoot,
 		RemoteWorktree: remoteWorktree,
-		Excludes:       BuildRootExcludes(root.Sync.Exclude),
+		Excludes:       BuildRootExcludes(root.Sync),
 		MaxPasses:      root.Sync.MaxPasses,
 		RemoteShell:    remoteShell,
 	}

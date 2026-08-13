@@ -53,10 +53,11 @@ rexec -- uv run pytest
 - **Full worker CPU use**: `rexec` reads the worker's effective CPU count and rewrites recognized test/build invocations to use it, unless `--no-auto-parallel` is given.
 - **Artifact pull**: `--pull PATH` copies files or directories back from the worker workspace after the command completes.
 - **Ordered exclusions**: `[sync] exclude` adds repository patterns after the mandatory `.git/` and `.rexec/` rules and the built-in defaults, in the order written.
+- **Opt-in read-only Git context**: `[sync] git_context = true` materializes a sanitized Git context on the worker, so `git rev-parse`, `git ls-files`, and `git log --follow` succeed there and whole-repository verification gates become remotable. It is off by default, `.git/config` and hooks are never transferred, and worker-side Git writes are discarded on the next sync.
 - **Repository-local execution log**: `<repo>/.rexec/history.jsonl` records one redacted JSON line per invocation, including correlation, phase, reason, outcomes, and timings. `diagnostics.log` appends correlated redacted debug diagnostics instead of overwriting prior evidence. The directory ignores itself and is never synchronized.
 - **`rexec doctor` / `rexec setup`**: an environment checklist and a converge step for the worker's declared package and tool baseline, useful for unattended agent or VS Code execution.
 
-`rexec --help` prints the complete manual, and `rexec help <topic>` covers `config`, `tools`, `migrate`, `exclusions`, `parallel`, `caches`, `logging`, and `exit-codes`; the binary carries its own documentation.
+`rexec --help` prints the complete manual, and `rexec help <topic>` covers `config`, `tools`, `migrate`, `exclusions`, `git-context`, `parallel`, `caches`, `logging`, and `exit-codes`; the binary carries its own documentation.
 
 See `docs/usage.md` for the full CLI reference, including the migration from v0.1 and the coupled cutover and rollback procedure. The normative contract is split between `docs/specs/rexec-tool.md` and `docs/specs/rexec-worker-lxc.md`.
 

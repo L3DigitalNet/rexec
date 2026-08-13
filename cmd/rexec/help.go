@@ -77,6 +77,7 @@ var helpTopics = []helpTopic{
 	{"tools", "the exact [tools] grammar, core names and qualified backends", topicTools()},
 	{"migrate", "moving a v0.1 repository onto schema 1, and rolling back", topicMigrate},
 	{"exclusions", "which paths are withheld from the worker, in the order applied", topicExclusions()},
+	{"git-context", "the opt-in read-only Git context on the worker, and what it proves", topicGitContext},
 	{"parallel", "REXEC_JOBS, automatic parallelism and its precedence rules", topicParallel},
 	{"caches", "worker-reported layout and the [env] placeholders", topicCaches},
 	{"logging", "the repository-local execution log under .rexec/", topicLogging},
@@ -426,6 +427,7 @@ COMPILED DEFAULTS
   ssh.server_alive_count_max        %-6d range %d-%d
   sync.max_passes                   %-6d at least 1
   sync.lock_wait                    %t
+  sync.git_context                  %-6t opt-in; see rexec help git-context
   execution.auto_parallel           %t
   execution.jobs                    %-6d 0 detects the worker's effective CPU count
   logging.enabled                   %t
@@ -441,14 +443,15 @@ ROOT CONFIG: <repository-root>/.rexec.toml
 
 %s
 Related topics: rexec help tools for the [tools] grammar, rexec help exclusions for
-[sync].exclude, rexec help caches for the [env] placeholders, rexec help parallel for
-[execution], rexec help migrate for moving a v0.1 configuration here.
+[sync].exclude, rexec help git-context for [sync].git_context, rexec help caches for the
+[env] placeholders, rexec help parallel for [execution], rexec help migrate for moving a
+v0.1 configuration here.
 `,
 		d.SSH.BatchMode,
 		d.SSH.ConnectTimeoutSeconds, config.MinConnectTimeoutSeconds, config.MaxConnectTimeoutSeconds,
 		d.SSH.ServerAliveIntervalSeconds, config.MinServerAliveIntervalSeconds, config.MaxServerAliveIntervalSeconds,
 		d.SSH.ServerAliveCountMax, config.MinServerAliveCountMax, config.MaxServerAliveCountMax,
-		d.Sync.MaxPasses, d.Sync.LockWait,
+		d.Sync.MaxPasses, d.Sync.LockWait, d.Sync.GitContext,
 		d.Execution.AutoParallel, d.Execution.Jobs,
 		d.Logging.Enabled, d.Logging.HistoryMaxBytes,
 		rootConfigTemplate)
@@ -616,7 +619,9 @@ MANDATORY
   .git/ is mandatory because the worker side is an execution mirror, not a clone: copying
   the object store would dwarf the source transfer and let a remote tool mutate history
   only the local repository is authoritative for. It is also why git commands that need
-  history, branches or the index fail on the worker.
+  history, branches or the index fail on the worker. Your local .git is never transferred
+  by this list; the [sync].git_context opt-in materializes a separate, sanitized,
+  read-only context instead — see rexec help git-context.
   .rexec/ is mandatory because it is this machine's own execution log, which the worker
   never writes and the deletion pass would fight.
 
@@ -674,6 +679,75 @@ EXCLUDED DEPENDENCY DIRECTORIES ARE NEVER RECONSTITUTED
 `)
 	return b.String()
 }
+
+const topicGitContext = `THE OPT-IN GIT CONTEXT
+
+By default the mirror is a working tree with no Git metadata, so anything that reads
+history, refs or the index fails on the worker. That is what makes whole-repository
+verification gates non-remotable. Turning the opt-in on materializes a read-only Git
+context beside the mirror instead:
+
+  [sync]
+  git_context = true
+
+It is off unless you write that line, and an older rexec rejects a configuration that
+declares it rather than running with the context silently absent.
+
+WHAT WORKS WITH IT ON
+
+  git rev-parse, git ls-files, git log --follow, git diff --cached, git show and every
+  other read of history, refs or the index, run from any directory of the mirror. No
+  environment variable and no change to how you invoke the command: the context is a real
+  .git directory inside the mirror, so ordinary Git discovery finds it, including from a
+  child process your build or test runner forks.
+
+  git worktree checkouts are covered. HEAD and the index come from the checkout's own Git
+  directory and the objects and refs from the one it shares, so the worker sees your
+  branch and your staged state, not the main checkout's.
+
+WHAT CONSISTENT MEANS
+
+  Before your command starts, rexec proves that history, refs, HEAD and the index on the
+  worker describe the same revision and staged state the mirror was taken from. The
+  working tree may still differ from HEAD on the worker — exactly as it does in your
+  checkout, because uncommitted modifications are synchronized like every other file.
+
+  What is proven, in order: your local HEAD did not move while the context was being
+  transferred; the worker resolves HEAD to that same commit; and it resolves it through
+  the materialized context rather than some enclosing repository on the worker. If any of
+  those cannot be proven the invocation fails with status 22 before the command starts,
+  so a gate can never pass against a stale or foreign repository.
+
+WHAT IS NEVER SENT
+
+  The transfer is an allow-list: objects, refs, packed-refs, shallow, HEAD and index, and
+  nothing else. Your .git/config never leaves the workstation, so no credential helper, no
+  signing key and no remote URL — which can carry a token — reaches the worker. Neither do
+  hooks, which are executable code, nor reflogs. rexec generates a minimal config on the
+  worker declaring only the object format and that the repository is not bare.
+
+WHAT IT COSTS, AND WHAT IT CANNOT DO
+
+  The first synchronization after enabling it transfers the object store, which for a
+  large repository dwarfs the source transfer. Later ones are incremental, because packs
+  are immutable and rsync sends only what is new.
+
+  The context is read-only in effect, not by permission. Nothing a worker-side Git command
+  writes can reach your checkout — synchronization is one way and only --pull returns
+  anything — and the whole context is rebuilt on the next synchronization, so a remote
+  commit, reset or gc is discarded rather than accumulated. There is no remote configured
+  on the worker, so nothing can be pushed or fetched there.
+
+  git status works but is slow the first time: the index carries your machine's stat data,
+  which never matches the worker's, so Git re-reads file contents to decide what changed.
+
+  A repository whose object store borrows from another through objects/info/alternates is
+  refused, because the borrowed store does not exist on the worker and history reads would
+  fail after HEAD resolved correctly.
+
+Related topics: rexec help exclusions for what else is withheld, rexec help exit-codes for
+status 22.
+`
 
 const topicParallel = `WORKER PARALLELISM
 

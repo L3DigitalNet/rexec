@@ -109,7 +109,7 @@ func TestDirectGitCommandsAreWarnedAboutButNotBlocked(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
-			warnDirectGit(&out, tc.inv)
+			warnDirectGit(&out, tc.inv, nil)
 			if warned := strings.Contains(out.String(), "no Git metadata"); warned != tc.wantWarn {
 				t.Errorf("warning = %q, want warned = %v", out.String(), tc.wantWarn)
 			}

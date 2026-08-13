@@ -118,6 +118,7 @@ packages = ["cmake", "ninja-build"]
 | `[sync] exclude` | no | empty | Ordered rsync exclude patterns, applied after the mandatory rules and built-in defaults. |
 | `[sync] max_passes` | no | `3` | Convergence passes allowed while the local tree keeps changing. At least `1`. |
 | `[sync] lock_wait` | no | `true` | Wait for the workspace lock; `--no-wait` forces `false` for one invocation. |
+| `[sync] git_context` | no | `false` | Materialize a read-only Git context on the worker so history, refs, and the index are readable. See below. |
 | `[execution] auto_parallel` | no | `true` | Permit conservative concurrency injection into recognized argv forms. |
 | `[execution] jobs` | no | `0` | Fixed job count. `0` detects the worker's effective CPU count. |
 | `[logging] enabled` | no | `true` | Write the repository-local history and diagnostics. |
@@ -178,7 +179,19 @@ Exclusions are ordered, because rsync applies the first matching rule:
 2. the built-in defaults `.venv/`, `__pycache__/`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `.tox/`, `.nox/`, `node_modules/`, `.DS_Store`;
 3. `[sync] exclude`, in the order written.
 
-`.git/` is mandatory because the worker side is an execution mirror rather than a clone. That is also why direct Git commands that need history, branches, or the index fail there: the mirror carries no Git metadata. `rexec` prints a warning before running an argv whose executable is `git`, and `rexec doctor` states the same limitation, but neither blocks the command — a context-free `git --version` is legitimate.
+`.git/` is mandatory because the worker side is an execution mirror rather than a clone. That is also why direct Git commands that need history, branches, or the index fail there by default: the mirror carries no Git metadata. `rexec` prints a warning before running an argv whose executable is `git`, and `rexec doctor` states the same limitation, but neither blocks the command — a context-free `git --version` is legitimate.
+
+### The opt-in Git context
+
+`[sync] git_context = true` makes the worker carry a read-only Git context, so `git rev-parse`, `git ls-files`, `git log --follow` and every other read of history, refs, or the index succeed there. That is what makes a whole-repository verification gate remotable. It is off unless the repository declares it, and an older `rexec` rejects a configuration that declares it rather than running with the context silently absent. With it on, the direct-Git warning and the `rexec doctor` line both report the context as present instead.
+
+The context is a real `.git` directory inside the mirror, so ordinary Git discovery finds it from any subdirectory and from any child process a build or test runner forks; no environment variable and no change to how commands are invoked is involved. A `git worktree` checkout is covered too: HEAD and the index come from the checkout's own Git directory and the objects and refs from the one it shares, so the worker sees your branch and your staged state.
+
+Consistency is proven before the command starts, and it means that history, refs, HEAD, and the index describe the same revision and staged state the mirror was taken from. The working tree may still differ from HEAD on the worker, exactly as it does in your checkout. `rexec` verifies that local HEAD did not move during the transfer, that the worker resolves HEAD to the same commit, and that it resolves it through the materialized context rather than an enclosing repository; anything unproven exits `22` before the command runs.
+
+The transfer is an allow-list — objects, refs, `packed-refs`, `shallow`, `HEAD`, and `index` — so `.git/config` never leaves the workstation and no credential helper, signing key, or token-bearing remote URL reaches the worker. Hooks and reflogs are not sent either; `rexec` generates a minimal remote config declaring only the object format and that the repository is not bare. The cost is a one-time transfer of the object store, incremental thereafter. Nothing a worker-side Git command writes can reach the local checkout, and the whole context is rebuilt on the next synchronization. A repository whose object store borrows through `objects/info/alternates` is refused, because the borrowed store does not exist on the worker.
+
+Run `rexec help git-context` for the same reference at the terminal.
 
 Exclusion applies at synchronization time only: it stops a file from being sent, and does not remove one already there. A file excluded after it has been mirrored stays in the mirror, because the new rule also hides it from the deletion pass. After newly excluding a secret, run `rexec clean` so the next synchronization rebuilds the mirror without it.
 
@@ -264,7 +277,7 @@ Converge the worker to what this repository declares: `[provision.debian] packag
 
 ### `rexec doctor`
 
-Checks local `git`/`rsync`/`ssh`, the root configuration, reachability and noninteractive authentication, the worker's baseline/store/layout schemas, mise release and platform, the reported worker roots, storage categories and free space, declared tools, declared packages, declared project requirements, and the absence of Git metadata in the mirror. It prints one `[ok]`, `[fail]`, or `[skip]` line per check and ends with `ready`/exit `0` or `not ready`/exit `21`. Nothing it does mutates either machine. A failed SSH or baseline check skips the checks that depend on it. A surviving v0.1 user-level file is reported as present but inactive, with none of its values read.
+Checks local `git`/`rsync`/`ssh`, the root configuration, reachability and noninteractive authentication, the worker's baseline/store/layout schemas, mise release and platform, the reported worker roots, storage categories and free space, declared tools, declared packages, declared project requirements, and whether the mirror carries Git metadata — absent by default, present when `[sync] git_context` is enabled. It prints one `[ok]`, `[fail]`, or `[skip]` line per check and ends with `ready`/exit `0` or `not ready`/exit `21`. Nothing it does mutates either machine. A failed SSH or baseline check skips the checks that depend on it. A surviving v0.1 user-level file is reported as present but inactive, with none of its values read.
 
 ### `rexec sync`
 
@@ -286,7 +299,7 @@ Removes the synchronized mirror. `--cache` removes this workspace's state beside
 
 ### `rexec help [topic]`
 
-Prints the built-in manual on stdout. `rexec --help` and `rexec -h` print the same overview, and `rexec <subcommand> --help` prints that subcommand's own page. Deep-dive topics are `config`, `tools`, `migrate`, `exclusions`, `parallel`, `caches`, `logging`, and `exit-codes` — for example `rexec help tools` for the declaration grammar, or `rexec help migrate` for the v0.1 migration. The manual is embedded in the binary, so it works with no repository, no network, and no documentation checkout.
+Prints the built-in manual on stdout. `rexec --help` and `rexec -h` print the same overview, and `rexec <subcommand> --help` prints that subcommand's own page. Deep-dive topics are `config`, `tools`, `migrate`, `exclusions`, `git-context`, `parallel`, `caches`, `logging`, and `exit-codes` — for example `rexec help tools` for the declaration grammar, or `rexec help migrate` for the v0.1 migration. The manual is embedded in the binary, so it works with no repository, no network, and no documentation checkout.
 
 ## ARTIFACT PULL
 
