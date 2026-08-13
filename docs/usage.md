@@ -99,11 +99,10 @@ history_max_bytes = 5242880
 packages = ["cmake", "ninja-build"]
 
 [project.requirements]
-".venv" = "rexec -- uv sync"
 "{remote_state}/python-env" = "rexec -- uv sync"
 ```
 
-`.venv` is already excluded from every transfer and excluded paths survive sync, so `UV_PROJECT_ENVIRONMENT` buys nothing there; its real benefit is keeping the environment beside the mirror in `{remote_state}`, where it survives a plain `rexec clean` (`clean --cache` and `--all` still remove it). With the key set, `uv sync` never creates `.venv` inside the mirror, so a repository whose scripts invoke `.venv/bin/<tool>` by path should leave it unset. A dependency root kept there can be declared under `[project.requirements]` with the same placeholder as its leading component, which is what makes its absence reportable by `doctor` and `setup --check` and its destruction reportable by `clean`. A placeholder anywhere else in a requirement path is rejected when the configuration loads.
+`.venv` is already excluded from every transfer and excluded paths survive sync, so `UV_PROJECT_ENVIRONMENT` buys nothing there; its real benefit is keeping the environment beside the mirror in `{remote_state}`, where it survives a plain `rexec clean` (`clean --cache` and `--all` still remove it). With the key set, `uv sync` never creates `.venv` inside the mirror, so a repository whose scripts invoke `.venv/bin/<tool>` by path should leave it unset and declare `.venv` under `[project.requirements]` instead. A dependency root kept at the `{remote_state}` mirror can be declared under `[project.requirements]` with the same placeholder as its leading component, which is what makes its absence reportable by `doctor` and `setup --check` and its destruction reportable by `clean`. A placeholder anywhere else in a requirement path is rejected when the configuration loads.
 
 ### Configuration key reference
 

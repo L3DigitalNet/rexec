@@ -50,7 +50,7 @@ type Config struct {
 
 	// SyncExclude is the union of user- and repo-level rsync exclude
 	// patterns, in first-seen order. It supplements, and never replaces,
-	// the mandatory excludes (.git/, spec §9.3 defaults, .rexecignore)
+	// the mandatory excludes (.git, spec §9.3 defaults, .rexecignore)
 	// assembled by internal/sync.
 	SyncExclude []string
 

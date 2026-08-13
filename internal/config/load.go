@@ -286,8 +286,8 @@ func unionStrings(base, add []string) []string {
 // known (spec §14.2 [env] example).
 func ExpandRemote(v, remoteCacheDir, remoteStateDir string) string {
 	r := strings.NewReplacer(
-		"{remote_cache}", remoteCacheDir,
-		"{remote_state}", remoteStateDir,
+		PlaceholderRemoteCache, remoteCacheDir,
+		PlaceholderRemoteState, remoteStateDir,
 	)
 	return r.Replace(v)
 }

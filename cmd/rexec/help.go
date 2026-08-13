@@ -930,8 +930,8 @@ If configuration itself is invalid, rexec cannot trust its logging setting and u
 built-in best-effort default while recording the configuration failure.
 
 The directory never leaves this machine: .rexec/ is a mandatory rsync exclusion beside
-.git/, so no configuration can push it to the mirror, and its own .gitignore keeps it out
-of git status.
+the unconditional .git rule, so no configuration can push it to the mirror, and its own
+.gitignore keeps it out of git status.
 
 Logging is best-effort and can never fail a command. If the log cannot be written — an
 unwritable repository, a full disk — the run proceeds exactly as it would have, and the
