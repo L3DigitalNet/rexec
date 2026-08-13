@@ -101,6 +101,8 @@ packages = ["cmake", "ninja-build"]
 ".venv" = "rexec -- uv sync"
 ```
 
+`.venv` is already excluded from every transfer and excluded paths survive sync, so `UV_PROJECT_ENVIRONMENT` buys nothing there; its real benefit is keeping the environment beside the mirror in `{remote_state}`, where it survives a plain `rexec clean` (`clean --cache` and `--all` still remove it). With the key set, `uv sync` never creates `.venv` inside the mirror, so a repository whose scripts invoke `.venv/bin/<tool>` by path should leave it unset.
+
 ### Configuration key reference
 
 | Key | Required | Compiled default | Effect |
