@@ -167,11 +167,16 @@ host = "rexec"
 
 [project.requirements]
 
-# Workspace-relative paths whose absence "rexec doctor" and "rexec setup --check"
-# report, each with a remedy. The remedy is display text: rexec prints it and never
+# Paths whose absence "rexec doctor" and "rexec setup --check" report, each with a
+# remedy. A path is relative to the mirror, or begins with {remote_state}/ or
+# {remote_cache}/ — the same placeholders [env] expands — to name a dependency root
+# beside the mirror or in the worker's shared cache, so an environment redirected
+# with UV_PROJECT_ENVIRONMENT above can be declared here too. A placeholder anywhere
+# else in the path is rejected. The remedy is display text: rexec prints it and never
 # parses, expands or executes it, and cleanup that removes one of these paths says so
-# before removing anything.
+# before removing anything ("{remote_cache}" paths are shared state no clean removes).
 #".venv" = "rexec -- uv sync"
+#"{remote_state}/python-env" = "rexec -- uv sync"
 `
 
 // cmdConfigInitTarget implements `rexec config init`.

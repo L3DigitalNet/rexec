@@ -33,6 +33,7 @@ packages = ["build-essential", "pkg-config"]
 [project.requirements]
 "node_modules" = { remedy = "npm ci" }
 ".venv" = { remedy = "uv sync" }
+"{remote_state}/python-env" = { remedy = "rexec -- uv sync" }
 
 [env]
 UV_CACHE_DIR = "{remote_cache}/uv"

@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -134,10 +135,73 @@ type DebianPackages struct {
 	Packages []string
 }
 
+// Placeholders a repository may write in place of a worker-owned root. They are
+// the single definition of that vocabulary: [env] expansion (see
+// worker.Activation.ExpandEnv) and [project.requirements] path validation both
+// name these constants, so the two surfaces cannot drift into accepting
+// different spellings.
+const (
+	PlaceholderRemoteState = "{remote_state}"
+	PlaceholderRemoteCache = "{remote_cache}"
+)
+
+// RequirementRoot names the worker directory a requirement path is relative to.
+// The zero value is the mirror, which is what a plain path has always meant.
+type RequirementRoot string
+
+const (
+	// RootWorktree is the synchronized mirror: the project itself.
+	RootWorktree RequirementRoot = ""
+	// RootRemoteState is this workspace's directory, the mirror's parent — the
+	// dependency root an [env] value such as "{remote_state}/python-env"
+	// creates, which survives a plain `rexec clean` (issue #7).
+	RootRemoteState RequirementRoot = "remote_state"
+	// RootRemoteCache is the worker's shared download cache root, which no
+	// clean variant removes.
+	RootRemoteCache RequirementRoot = "remote_cache"
+)
+
 // Requirement is one project readiness path and its display-only remedy.
+//
+// Path is retained exactly as declared, placeholder included, because the
+// configuration surface (`config show`, doctor and clean reports) must echo what
+// the file says rather than a worker path the file never mentioned. Root and Rel
+// are the resolved form: everything that has to touch the worker goes through
+// [Requirement.Resolve] instead of re-parsing Path.
 type Requirement struct {
 	Path   string
 	Remedy string
+	Root   RequirementRoot
+	Rel    string
+}
+
+// RemoteRoots are the worker-reported directories a requirement path resolves
+// against. They are worker-owned values (IR-004), which is why resolution
+// happens at probe time rather than at load time.
+type RemoteRoots struct {
+	Worktree  string
+	Workspace string
+	Cache     string
+}
+
+// Resolve returns the absolute worker path this requirement names.
+//
+// An unknown or zero Root resolves against the mirror, so a Requirement built
+// without going through LoadRoot keeps the pre-placeholder meaning instead of
+// silently probing a worker root it never declared.
+func (r Requirement) Resolve(roots RemoteRoots) string {
+	rel := r.Rel
+	if rel == "" {
+		rel = r.Path
+	}
+	switch r.Root {
+	case RootRemoteState:
+		return path.Join(roots.Workspace, rel)
+	case RootRemoteCache:
+		return path.Join(roots.Cache, rel)
+	default:
+		return path.Join(roots.Worktree, rel)
+	}
 }
 
 // RootDefaults returns the compiled schema-1 defaults published by SPEC-IUFN

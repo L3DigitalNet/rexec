@@ -126,7 +126,7 @@ The hard-cut release, expected to be v0.2.0, removes local execution and layered
 | Command start | The point at which the user's requested process may have begun on the worker. | Baseline checks, convergence, and synchronization are pre-command phases. |
 | Command outcome reason | The correlated record classification that states whether a returned status came from the requested command or from a rexec failure. | Required to disambiguate numeric status collisions; the POSIX status alone is not globally unique. |
 | Exact tool declaration | An unqualified pinned-mise core tool name or an explicitly backend-qualified non-core identity, plus one immutable version and required verification metadata. | Floating channels, ranges, and registry shorthand for non-core tools are invalid. |
-| Project requirement | A workspace-relative path whose presence indicates project dependencies are ready. | Its remedy is display-only text, never executable configuration. |
+| Project requirement | A path whose presence indicates project dependencies are ready, relative to the mirror or to a worker root named by a leading `{remote_state}`/`{remote_cache}` placeholder. | Its remedy is display-only text, never executable configuration; a placeholder outside the leading path component is rejected. |
 | Root configuration | The regular `.rexec.toml` found at the discovered Git root. | No parent, user, or implicit configuration participates. |
 | Workspace | The worker-side mirror and mutable project state derived from stable local repository identity. | It excludes Git metadata and shared immutable tool installations. |
 
@@ -228,7 +228,7 @@ flowchart LR
 
 ## 9. Data Model
 
-The configuration model is schema-versioned TOML. Schema `1` contains a required integer `schema`, required `[remote].host`, bounded `[ssh]` connection/keepalive controls, optional bounded operational sections, a `[tools]` map keyed by v2026.8.3-documented unqualified core name or explicit qualified non-core identity, a Debian package list, and a map of workspace-relative project requirement paths to display-only remedy records. Unknown fields are rejected where accepting them could conceal misspelled intent.
+The configuration model is schema-versioned TOML. Schema `1` contains a required integer `schema`, required `[remote].host`, bounded `[ssh]` connection/keepalive controls, optional bounded operational sections, a `[tools]` map keyed by v2026.8.3-documented unqualified core name or explicit qualified non-core identity, a Debian package list, and a map of project requirement paths to display-only remedy records, each path relative to the mirror or to the worker root named by a leading `{remote_state}` or `{remote_cache}` placeholder — the same placeholders `[env]` expands. Unknown fields are rejected where accepting them could conceal misspelled intent.
 
 Execution history uses versioned JSON Lines records keyed by an execution correlation identifier. Diagnostics are append-only text records carrying the same identifier. Both preserve phase, outcome/reason, and timings. Their command summary contains executable identity plus a redaction marker only; caller argument values, `--shell` source, `--env` values, command output, and opaque error text that may embed them are never persisted.
 
@@ -403,7 +403,7 @@ No secret values are part of `.rexec.toml`. SSH credentials remain owned by Open
 | FR-011 | Killed-transport completion-unknown integration | Not Started |
 | FR-012 | Pull file/directory/traversal/symlink contract | Not Started |
 | FR-013 | Command-plus-pull and pull-only status/reason contract | Not Started |
-| FR-014 | Project requirement/remedy non-execution contract (`TestDoctorDisplaysRemediesWithoutExecutingThem`, `TestSetupCheckReportsRequirementDrift`, `TestSetupAppliesWithMissingRequirementNeverExecutesRemedy` in `cmd/rexec/manage_test.go`) | Complete |
+| FR-014 | Project requirement/remedy non-execution contract (`TestDoctorDisplaysRemediesWithoutExecutingThem`, `TestSetupCheckReportsRequirementDrift`, `TestSetupAppliesWithMissingRequirementNeverExecutesRemedy` in `cmd/rexec/manage_test.go`); requirement roots outside the mirror (`TestDoctorProbesRequirementsRootedOutsideTheMirror`, `TestSetupCheckReportsDriftForARequirementOutsideTheMirror`, `TestCleanConsequencesForRequirementsOutsideTheMirror` in `cmd/rexec/manage_test.go`) | Complete |
 | FR-015 | Help/doctor/direct-Git warning contract | Not Started |
 | FR-016 | Complete management CLI inventory and mutation boundaries | Not Started |
 | FR-017 | Cleanup impact/remedy reporting | Not Started |
@@ -471,7 +471,7 @@ No resident rexec client or worker service is introduced.
 | `ssh.server_alive_count_max` | No | `3` | Declare transport loss after missed keepalives; valid range `1..255`. |
 | `tools` | No | Empty | Complete exact tool environment requested for every invocation. |
 | `provision.debian.packages` | No | Empty | Explicit system packages managed only by setup operations. |
-| `project.requirements` | No | Empty | Workspace-relative readiness paths with display-only remedies. |
+| `project.requirements` | No | Empty | Readiness paths with display-only remedies, relative to the mirror or to a leading `{remote_state}`/`{remote_cache}` worker root. |
 | `execution.jobs` | No | `0` (detect) | Positive configured job count below explicit `--jobs` precedence. |
 | `execution.auto_parallel` | No | `true` | Enable conservative argv rewriting; `--no-auto-parallel` disables it per invocation. |
 | Other operational sections | No | Schema defaults | Environment, synchronization, and logging controls exposed by `config show`. |

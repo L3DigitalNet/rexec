@@ -166,6 +166,17 @@ func (rc *runContext) openWorker(ctx context.Context) (workerView, error) {
 	}, nil
 }
 
+// requirementRoots reports the three worker roots a declared requirement path
+// may resolve against, so readiness probing and the clean consequence report
+// resolve one declaration to exactly the same path (issue #7).
+func (v workerView) requirementRoots() config.RemoteRoots {
+	return config.RemoteRoots{
+		Worktree:  v.worktree,
+		Workspace: v.workspace,
+		Cache:     v.compat.Layout.Cache,
+	}
+}
+
 // converger builds the transaction driver for this invocation.
 func (rc *runContext) converger(view workerView) *worker.Converger {
 	return &worker.Converger{Transport: view.transport, Layout: view.compat.Layout, Params: convergeParams}
@@ -427,7 +438,7 @@ func cmdCleanTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		if err != nil {
 			return rc.fail(rec, reasonWorkerUnavailable, err)
 		}
-		reportCleanConsequences(os.Stdout, rc.root.Project, view.worktree, targets)
+		reportCleanConsequences(os.Stdout, rc.root.Project, view.requirementRoots(), targets)
 
 		for _, target := range targets {
 			fmt.Printf("removing %s:%s\n", rc.root.Remote.Host, target)
@@ -510,13 +521,18 @@ func (rc *runContext) workspaceEntries(ctx context.Context, view workerView) ([]
 // The remedy is printed exactly as declared and is never executed: cleanup that
 // silently reran a project's bootstrap would be a task runner, which this
 // program deliberately is not (FR-017, NG-002).
-func reportCleanConsequences(w io.Writer, requirements []config.Requirement, worktree string, targets []string) {
+//
+// Which variant destroys which requirement is derived entirely from the target
+// set, never from the declaration's shape: a "{remote_state}"-rooted dependency
+// root is inside the workspace, so --cache and --all reach it while the default
+// mirror-only clean does not, and a "{remote_cache}"-rooted one lies outside
+// every variant's targets and is therefore never reported (issue #7).
+func reportCleanConsequences(w io.Writer, requirements []config.Requirement, roots config.RemoteRoots, targets []string) {
 	for _, req := range requirements {
-		// Requirement paths are relative to the synchronized project, which is
-		// the mirror rather than the workspace root that contains it; the same
-		// resolution is what the readiness probe checks, so a path reported as
-		// missing and a path reported as destroyed are the same path.
-		resolved := path.Join(worktree, req.Path)
+		// The readiness probe resolves the same declaration the same way, so a
+		// path reported as missing and a path reported as destroyed are the
+		// same path.
+		resolved := req.Resolve(roots)
 		if !anyContains(targets, resolved) {
 			continue
 		}
@@ -729,41 +745,53 @@ func (rc *runContext) reclaimResidue(ctx context.Context, l worker.Layout, orpha
 
 // ---- project readiness ----
 
-// readinessScript reports whether each requested workspace-relative path
-// exists. Only the path is sent: a configured remedy never leaves this process
-// (FR-014).
+// readinessScript reports whether each requested path exists. The paths arrive
+// already resolved against their worker root, so the script needs no notion of
+// where a requirement was declared. Only the path is sent: a configured remedy
+// never leaves this process (FR-014).
 const readinessScript = `set -u
-worktree="$1"
-shift
-for rel in "$@"; do
-  if [ -e "$worktree/$rel" ]; then
-    printf 'present %s\n' "$rel"
+for target in "$@"; do
+  if [ -e "$target" ]; then
+    printf 'present %s\n' "$target"
   else
-    printf 'absent %s\n' "$rel"
+    printf 'absent %s\n' "$target"
   fi
 done`
 
-// readiness reports which declared project requirements exist on the worker.
+// readiness reports which declared project requirements exist on the worker,
+// keyed by the path as declared.
+//
+// Requirements are resolved here rather than remotely because only this process
+// holds both the declaration and the worker-reported roots; the answer is mapped
+// back onto the declared path so callers keep reporting what the file says
+// rather than an expanded worker path (issue #7).
 func (rc *runContext) readiness(ctx context.Context, view workerView) (map[string]bool, error) {
 	if len(rc.root.Project) == 0 {
 		return nil, nil
 	}
+	roots := view.requirementRoots()
+	resolved := make([]string, len(rc.root.Project))
 	argv := make([]string, 0, len(rc.root.Project)+4)
-	argv = append(argv, "sh", "-c", readinessScript, "rexec-readiness", view.worktree)
-	for _, req := range rc.root.Project {
-		argv = append(argv, req.Path)
+	argv = append(argv, "sh", "-c", readinessScript, "rexec-readiness")
+	for i, req := range rc.root.Project {
+		resolved[i] = req.Resolve(roots)
+		argv = append(argv, resolved[i])
 	}
 	out, err := rc.control(ctx, "readiness", argv)
 	if err != nil {
 		return nil, err
 	}
-	present := make(map[string]bool, len(rc.root.Project))
+	states := make(map[string]bool, len(rc.root.Project))
 	for line := range strings.SplitSeq(out, "\n") {
-		state, rel, ok := strings.Cut(strings.TrimSpace(line), " ")
+		state, target, ok := strings.Cut(strings.TrimSpace(line), " ")
 		if !ok {
 			continue
 		}
-		present[rel] = state == "present"
+		states[target] = state == "present"
+	}
+	present := make(map[string]bool, len(rc.root.Project))
+	for i, req := range rc.root.Project {
+		present[req.Path] = states[resolved[i]]
 	}
 	return present, nil
 }

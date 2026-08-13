@@ -100,9 +100,10 @@ packages = ["cmake", "ninja-build"]
 
 [project.requirements]
 ".venv" = "rexec -- uv sync"
+"{remote_state}/python-env" = "rexec -- uv sync"
 ```
 
-`.venv` is already excluded from every transfer and excluded paths survive sync, so `UV_PROJECT_ENVIRONMENT` buys nothing there; its real benefit is keeping the environment beside the mirror in `{remote_state}`, where it survives a plain `rexec clean` (`clean --cache` and `--all` still remove it). With the key set, `uv sync` never creates `.venv` inside the mirror, so a repository whose scripts invoke `.venv/bin/<tool>` by path should leave it unset.
+`.venv` is already excluded from every transfer and excluded paths survive sync, so `UV_PROJECT_ENVIRONMENT` buys nothing there; its real benefit is keeping the environment beside the mirror in `{remote_state}`, where it survives a plain `rexec clean` (`clean --cache` and `--all` still remove it). With the key set, `uv sync` never creates `.venv` inside the mirror, so a repository whose scripts invoke `.venv/bin/<tool>` by path should leave it unset. A dependency root kept there can be declared under `[project.requirements]` with the same placeholder as its leading component, which is what makes its absence reportable by `doctor` and `setup --check` and its destruction reportable by `clean`. A placeholder anywhere else in a requirement path is rejected when the configuration loads.
 
 ### Configuration key reference
 
@@ -125,7 +126,7 @@ packages = ["cmake", "ninja-build"]
 | `[logging] enabled` | no | `true` | Write the repository-local history and diagnostics. |
 | `[logging] history_max_bytes` | no | `5242880` | Rotate history to one `.1` generation past this size. |
 | `[provision.debian] packages` | no | empty | Debian packages `rexec setup` may install with typed non-interactive apt. |
-| `[project.requirements] "<path>"` | no | empty | Workspace-relative readiness paths with a display-only remedy. |
+| `[project.requirements] "<path>"` | no | empty | Readiness paths with a display-only remedy. A path is relative to the mirror, or begins with `{remote_state}/` or `{remote_cache}/` to name a dependency root outside it. |
 
 Zero and negative values mean "disabled" to OpenSSH, which is why each SSH range starts at `1` instead of treating `0` as unset. Worker directories are absent from this table by design: they are owned and reported by the worker, and schema 1 has no key that could declare one.
 
@@ -290,7 +291,7 @@ Prints this workspace's mirror path on the worker. The path is worker-owned, so 
 
 ### `rexec clean [--cache|--all]`
 
-Removes the synchronized mirror. `--cache` removes this workspace's state beside the mirror, such as a project environment created there by the repository's own commands; `--all` removes the whole workspace directory. Cleanup takes the workspace lock, supports `--no-wait`, prints every exact target, and checks each one against the worker's reported workspaces root before building a removal command. The shared tool store, its receipts, and the shared cache lie outside that root and are never removed. A declared `[project.requirements]` path a removal would destroy is named first with its remedy; the remedy is display text and is never executed.
+Removes the synchronized mirror. `--cache` removes this workspace's state beside the mirror, such as a project environment created there by the repository's own commands; `--all` removes the whole workspace directory. Cleanup takes the workspace lock, supports `--no-wait`, prints every exact target, and checks each one against the worker's reported workspaces root before building a removal command. The shared tool store, its receipts, and the shared cache lie outside that root and are never removed. A declared `[project.requirements]` path a removal would destroy is named first with its remedy; the remedy is display text and is never executed. Which paths those are follows from the targets each variant removes: a `{remote_state}`-rooted requirement lives beside the mirror, so `--cache` and `--all` destroy it while the default clean does not, and a `{remote_cache}`-rooted one is shared state no variant removes.
 
 ### `rexec config init [--force]` and `rexec config show`
 

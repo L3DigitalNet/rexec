@@ -568,18 +568,23 @@ func (c *Converger) Activate(req Request, result Result) (Activation, error) {
 	return act, nil
 }
 
-// ExpandEnv resolves the "{remote_state}" and "{remote_cache}" placeholders a
-// schema-1 [env] table may carry.
+// ExpandEnv resolves the worker-root placeholders a schema-1 [env] table may
+// carry.
 //
 // Expansion belongs here rather than in configuration loading because the
 // values are worker-reported: configuration cannot know them, and letting a
 // repository supply them directly is exactly the worker-path override IR-004
 // forbids.
+//
+// The placeholder spellings come from internal/config rather than from literals
+// here, because [project.requirements] accepts the same two leading
+// placeholders and validates them against those constants (issue #7); a rename
+// on one side must not leave the other accepting an unexpanded token.
 func (a Activation) ExpandEnv(env map[string]string) map[string]string {
 	out := make(map[string]string, len(env))
 	replacer := strings.NewReplacer(
-		"{remote_state}", a.WorkspaceDir,
-		"{remote_cache}", a.CacheDir,
+		config.PlaceholderRemoteState, a.WorkspaceDir,
+		config.PlaceholderRemoteCache, a.CacheDir,
 	)
 	for name, value := range env {
 		out[name] = replacer.Replace(value)

@@ -445,14 +445,15 @@ func applyProject(cfg *Root, raw rawRoot) error {
 
 	for _, p := range paths {
 		key := "project.requirements." + p
-		if err := validateWorkspaceRelativePath(key, p); err != nil {
+		root, rel, err := parseRequirementPath(key, p)
+		if err != nil {
 			return err
 		}
 		remedy, err := requirementRemedy(key, raw.Project.Requirements[p])
 		if err != nil {
 			return err
 		}
-		cfg.Project = append(cfg.Project, Requirement{Path: p, Remedy: remedy})
+		cfg.Project = append(cfg.Project, Requirement{Path: p, Remedy: remedy, Root: root, Rel: rel})
 	}
 	return nil
 }
@@ -482,21 +483,76 @@ func requirementRemedy(key string, value any) (string, error) {
 	}
 }
 
-// validateWorkspaceRelativePath refuses anything that would resolve outside the
-// synchronized workspace. It refuses by name rather than normalizing an escape
-// away, so a configuration that meant to reach outside fails visibly.
-func validateWorkspaceRelativePath(key, p string) error {
-	switch {
-	case strings.TrimSpace(p) == "":
-		return errorf(ReasonProjectPathUnsafe, key, "a requirement path must not be empty")
-	case strings.ContainsAny(p, "\n\r\x00"):
-		return errorf(ReasonProjectPathUnsafe, key, "%q contains a newline or NUL", p)
-	case path.IsAbs(p), filepath.IsAbs(p):
-		return errorf(ReasonProjectPathUnsafe, key, "%q is absolute; requirement paths are workspace-relative", p)
+// requirementRoots maps the placeholder a requirement path may lead with onto
+// the worker root it resolves against. It is keyed by the same constants [env]
+// expansion uses, so a placeholder rexec accepts in one table can never be
+// unknown in the other (issue #7).
+var requirementRoots = map[string]RequirementRoot{
+	PlaceholderRemoteState: RootRemoteState,
+	PlaceholderRemoteCache: RootRemoteCache,
+}
+
+// parseRequirementPath splits a declared requirement path into the worker root
+// it names and the relative path below that root.
+//
+// A leading "{remote_state}/" or "{remote_cache}/" declares a dependency root
+// outside the mirror — the layout the starter config's own [env] example
+// recommends. Everything else is a mirror-relative path and keeps exactly the
+// meaning it had before. Placement is deliberately rigid: a placeholder
+// anywhere but the leading component is rejected rather than left as literal
+// braces, because a path that looks expanded but is not would be probed at a
+// directory nobody meant and reported as permanently missing.
+func parseRequirementPath(key, declared string) (RequirementRoot, string, error) {
+	if strings.TrimSpace(declared) == "" {
+		return "", "", errorf(ReasonProjectPathUnsafe, key, "a requirement path must not be empty")
 	}
-	clean := path.Clean(strings.ReplaceAll(p, `\`, "/"))
+	if strings.ContainsAny(declared, "\n\r\x00") {
+		return "", "", errorf(ReasonProjectPathUnsafe, key, "%q contains a newline or NUL", declared)
+	}
+
+	root := RootWorktree
+	rel := declared
+	if strings.HasPrefix(declared, "{") {
+		name, rest, split := strings.Cut(declared, "/")
+		known, ok := requirementRoots[name]
+		if !ok {
+			return "", "", errorf(ReasonProjectPathUnsafe, key,
+				"%q begins with an unknown placeholder; a requirement path is relative to the mirror or begins with %s/ or %s/",
+				declared, PlaceholderRemoteState, PlaceholderRemoteCache)
+		}
+		if !split {
+			return "", "", errorf(ReasonProjectPathUnsafe, key,
+				"%q names a worker root with no path below it; declare the dependency root itself, for example %q",
+				declared, name+"/python-env")
+		}
+		root, rel = known, rest
+	}
+	if strings.ContainsAny(rel, "{}") {
+		return "", "", errorf(ReasonProjectPathUnsafe, key,
+			"%q carries a placeholder outside its leading path component; only a leading %s/ or %s/ is expanded",
+			declared, PlaceholderRemoteState, PlaceholderRemoteCache)
+	}
+	if err := validateRelativePath(key, declared, rel); err != nil {
+		return "", "", err
+	}
+	return root, rel, nil
+}
+
+// validateRelativePath refuses anything that would resolve outside the root the
+// requirement named. It refuses by name rather than normalizing an escape away,
+// so a configuration that meant to reach outside fails visibly. Diagnostics
+// quote the declared path, not the remainder, so the rejection names bytes the
+// author can find in the file.
+func validateRelativePath(key, declared, rel string) error {
+	switch {
+	case strings.TrimSpace(rel) == "":
+		return errorf(ReasonProjectPathUnsafe, key, "a requirement path must not be empty")
+	case path.IsAbs(rel), filepath.IsAbs(rel):
+		return errorf(ReasonProjectPathUnsafe, key, "%q is absolute; requirement paths are relative to the mirror or to a declared worker root", declared)
+	}
+	clean := path.Clean(strings.ReplaceAll(rel, `\`, "/"))
 	if clean == ".." || strings.HasPrefix(clean, "../") {
-		return errorf(ReasonProjectPathUnsafe, key, "%q escapes the workspace", p)
+		return errorf(ReasonProjectPathUnsafe, key, "%q escapes the root it is relative to", declared)
 	}
 	return nil
 }

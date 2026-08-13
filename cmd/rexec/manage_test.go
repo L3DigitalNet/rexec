@@ -803,6 +803,156 @@ func TestCleanDefaultRemovesTheMirrorOnly(t *testing.T) {
 	}
 }
 
+// ---- requirements rooted outside the mirror (issue #7) ----
+
+// workspaceFor reports this sandbox's workspace directory on the worker: the
+// mirror's parent, and what "{remote_state}" expands to.
+func workspaceFor(w *fakeWorker, t *testing.T) string {
+	t.Helper()
+	return filepath.Dir(worktreeFor(w, t))
+}
+
+// issue #7: the starter config's own [env] example puts a project environment
+// at {remote_state}/python-env, so a requirement must be able to name it. The
+// probe has to resolve against the worker-reported root, which is why these
+// cases assert on the per-requirement line rather than on the overall verdict
+// alone.
+func TestDoctorProbesRequirementsRootedOutsideTheMirror(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		declared string
+
+		// create is the directory to materialize before the probe, resolved
+		// from the fixture's own roots; nil leaves the requirement missing.
+		create func(w *fakeWorker, t *testing.T) string
+
+		wantPresent bool
+	}{
+		{
+			name:     "remote state missing",
+			declared: "{remote_state}/python-env",
+		},
+		{
+			name:     "remote state present",
+			declared: "{remote_state}/python-env",
+			create: func(w *fakeWorker, t *testing.T) string {
+				return filepath.Join(workspaceFor(w, t), "python-env")
+			},
+			wantPresent: true,
+		},
+		{
+			name:     "remote cache present",
+			declared: "{remote_cache}/uv",
+			create: func(w *fakeWorker, t *testing.T) string {
+				return filepath.Join(w.layout.Cache, "uv")
+			},
+			wantPresent: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newInproc(t)
+			p.rootConfig(t, "\n[project.requirements]\n\""+tc.declared+"\" = \"rexec -- uv sync\"\n")
+			w := installFakeWorker(t)
+			workerDirs(t, w)
+			debianWorker(t)
+			if tc.create != nil {
+				dir := tc.create(w, t)
+				if err := os.MkdirAll(dir, 0o750); err != nil {
+					t.Fatalf("create %s: %v", dir, err)
+				}
+			}
+
+			code := run([]string{"doctor"})
+			stdout, _ := p.output()
+			want := "project requirement missing: " + tc.declared
+			if tc.wantPresent {
+				want = "project requirement present: " + tc.declared
+			}
+			if !strings.Contains(stdout, want) {
+				t.Errorf("doctor report = %q, want a line containing %q", stdout, want)
+			}
+			if !tc.wantPresent && code == 0 {
+				t.Errorf("exit status = 0, want not ready with a missing requirement outside the mirror")
+			}
+		})
+	}
+}
+
+// A requirement outside the mirror is drift on exactly the same terms as one
+// inside it: `setup --check` reports it, exits 3, and never remedies it.
+func TestSetupCheckReportsDriftForARequirementOutsideTheMirror(t *testing.T) {
+	p := newInproc(t)
+	canaryPath := filepath.Join(t.TempDir(), "remedy-executed")
+	p.rootConfig(t, "\n[project.requirements]\n\"{remote_state}/python-env\" = \"touch "+canaryPath+"\"\n")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	debianWorker(t)
+
+	if code := run([]string{"setup", "--check"}); code != statusCheckDrift {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want %d (check drift)\nstdout: %s\nstderr: %s", code, statusCheckDrift, stdout, stderr)
+	}
+	stdout, _ := p.output()
+	for _, want := range []string{"{remote_state}/python-env", "touch " + canaryPath, "drift"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("setup --check = %q, want a line containing %q", stdout, want)
+		}
+	}
+	if _, err := os.Stat(canaryPath); !os.IsNotExist(err) {
+		t.Fatalf("a configured remedy was executed (stat error: %v)", err)
+	}
+}
+
+// Which clean variant destroys a requirement follows from the targets it
+// removes: the workspace-rooted environment survives the mirror-only default and
+// falls to --cache and --all, while the shared cache lies outside every
+// variant's targets and must never be reported as a consequence at all.
+func TestCleanConsequencesForRequirementsOutsideTheMirror(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		declared         string
+		args             []string
+		wantConsequences bool
+	}{
+		{name: "state survives default", declared: "{remote_state}/python-env", args: []string{"clean"}},
+		{name: "state destroyed by cache", declared: "{remote_state}/python-env", args: []string{"clean", "--cache"}, wantConsequences: true},
+		{name: "state destroyed by all", declared: "{remote_state}/python-env", args: []string{"clean", "--all"}, wantConsequences: true},
+		{name: "shared cache survives default", declared: "{remote_cache}/uv", args: []string{"clean"}},
+		{name: "shared cache survives cache", declared: "{remote_cache}/uv", args: []string{"clean", "--cache"}},
+		{name: "shared cache survives all", declared: "{remote_cache}/uv", args: []string{"clean", "--all"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newInproc(t)
+			p.rootConfig(t, "\n[project.requirements]\n\""+tc.declared+"\" = \"rexec -- uv sync\"\n")
+			w := installFakeWorker(t)
+			workerDirs(t, w)
+			// Both roots exist: --cache enumerates the workspace remotely, so a
+			// directory that was never created could not be a target and the
+			// case would pass for the wrong reason.
+			stateDir := filepath.Join(workspaceFor(w, t), "python-env")
+			cacheDir := filepath.Join(w.layout.Cache, "uv")
+			for _, dir := range []string{worktreeFor(w, t), stateDir, cacheDir} {
+				if err := os.MkdirAll(dir, 0o750); err != nil {
+					t.Fatalf("create %s: %v", dir, err)
+				}
+			}
+
+			if code := run(tc.args); code != 0 {
+				stdout, stderr := p.output()
+				t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+			}
+			stdout, _ := p.output()
+			reported := strings.Contains(stdout, "recreating "+tc.declared)
+			if reported != tc.wantConsequences {
+				t.Errorf("clean report = %q: consequences reported = %v, want %v", stdout, reported, tc.wantConsequences)
+			}
+			if _, err := os.Stat(cacheDir); err != nil {
+				t.Errorf("cleanup removed shared cache state %s: %v", cacheDir, err)
+			}
+		})
+	}
+}
+
 // removalLines keeps only the "removing host:path" lines, so an assertion about
 // what was removed cannot be satisfied by an unrelated diagnostic.
 func removalLines(stdout string) []string {

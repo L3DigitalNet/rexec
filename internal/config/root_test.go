@@ -86,9 +86,13 @@ func TestLoadRootValidSchemaRoundTrip(t *testing.T) {
 		t.Errorf("Env[UV_CACHE_DIR] = %q, want the placeholder left intact", cfg.Env["UV_CACHE_DIR"])
 	}
 
+	// The placeholder entry pins issue #7: a dependency root outside the mirror
+	// keeps its declared spelling in Path while carrying the resolved root it
+	// will be probed against.
 	wantProject := []config.Requirement{
-		{Path: ".venv", Remedy: "uv sync"},
-		{Path: "node_modules", Remedy: "npm ci"},
+		{Path: ".venv", Remedy: "uv sync", Root: config.RootWorktree, Rel: ".venv"},
+		{Path: "node_modules", Remedy: "npm ci", Root: config.RootWorktree, Rel: "node_modules"},
+		{Path: "{remote_state}/python-env", Remedy: "rexec -- uv sync", Root: config.RootRemoteState, Rel: "python-env"},
 	}
 	if len(cfg.Project) != len(wantProject) {
 		t.Fatalf("Project = %+v, want %+v", cfg.Project, wantProject)
@@ -191,6 +195,59 @@ func TestLoadRootEffectiveOutputNamesDefaultsAndDeclarations(t *testing.T) {
 	}
 	if s := fullGot["tools.aqua:cli/cli@2.62.0"]; !strings.Contains(s.Value, config.MechanismNative) {
 		t.Errorf("Effective tools entry = %+v, want the resolved verification mechanism", s)
+	}
+	// `config show` is a configuration surface, so it must echo the file: the
+	// placeholder stays unexpanded, and it could not honestly be expanded here
+	// anyway because the worker roots are unknown until a worker answers.
+	if s, ok := fullGot["project.requirements.{remote_state}/python-env"]; !ok || s.Value != "rexec -- uv sync" {
+		t.Errorf("Effective project entry = %+v (present %v), want the declared placeholder path with its remedy", s, ok)
+	}
+}
+
+// A requirement resolves against the root it declared, which is what lets a
+// dependency root outside the mirror be probed and reported at all (issue #7).
+func TestRequirementResolveUsesTheDeclaredWorkerRoot(t *testing.T) {
+	t.Parallel()
+
+	roots := config.RemoteRoots{
+		Worktree:  "/srv/rexec/workspaces/ws/worktree",
+		Workspace: "/srv/rexec/workspaces/ws",
+		Cache:     "/srv/rexec/cache",
+	}
+	for _, tc := range []struct {
+		name string
+		req  config.Requirement
+		want string
+	}{
+		{
+			name: "mirror relative",
+			req:  config.Requirement{Path: ".venv", Root: config.RootWorktree, Rel: ".venv"},
+			want: "/srv/rexec/workspaces/ws/worktree/.venv",
+		},
+		{
+			name: "remote state",
+			req:  config.Requirement{Path: "{remote_state}/python-env", Root: config.RootRemoteState, Rel: "python-env"},
+			want: "/srv/rexec/workspaces/ws/python-env",
+		},
+		{
+			name: "remote cache",
+			req:  config.Requirement{Path: "{remote_cache}/uv", Root: config.RootRemoteCache, Rel: "uv"},
+			want: "/srv/rexec/cache/uv",
+		},
+		{
+			// A Requirement built without LoadRoot keeps the pre-placeholder
+			// meaning rather than silently probing a worker root.
+			name: "unresolved zero value",
+			req:  config.Requirement{Path: "node_modules"},
+			want: "/srv/rexec/workspaces/ws/worktree/node_modules",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := tc.req.Resolve(roots); got != tc.want {
+				t.Errorf("Resolve = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -389,6 +446,33 @@ func TestLoadRootRejections(t *testing.T) {
 			name:       "absolute project requirement",
 			files:      map[string]string{config.RootFileName: validHeader + "[project.requirements]\n\"/etc/passwd\" = { remedy = \"nope\" }\n"},
 			wantReason: config.ReasonProjectPathUnsafe,
+		},
+		// Placeholder handling is fail-closed (issue #7): anything rexec cannot
+		// expand is refused at load time rather than probed as literal braces,
+		// which would report a path nobody declared as permanently missing.
+		{
+			name:        "project requirement with an unknown placeholder",
+			files:       map[string]string{config.RootFileName: validHeader + "[project.requirements]\n\"{remote_home}/env\" = { remedy = \"nope\" }\n"},
+			wantReason:  config.ReasonProjectPathUnsafe,
+			wantMessage: []string{"{remote_home}/env", config.PlaceholderRemoteState},
+		},
+		{
+			name:        "project requirement with a placeholder below the leading component",
+			files:       map[string]string{config.RootFileName: validHeader + "[project.requirements]\n\"tools/{remote_state}/env\" = { remedy = \"nope\" }\n"},
+			wantReason:  config.ReasonProjectPathUnsafe,
+			wantMessage: []string{"leading path component"},
+		},
+		{
+			name:        "project requirement naming a worker root with no path below it",
+			files:       map[string]string{config.RootFileName: validHeader + "[project.requirements]\n\"{remote_state}\" = { remedy = \"nope\" }\n"},
+			wantReason:  config.ReasonProjectPathUnsafe,
+			wantMessage: []string{"{remote_state}"},
+		},
+		{
+			name:        "project requirement escaping its declared worker root",
+			files:       map[string]string{config.RootFileName: validHeader + "[project.requirements]\n\"{remote_cache}/../../etc\" = { remedy = \"nope\" }\n"},
+			wantReason:  config.ReasonProjectPathUnsafe,
+			wantMessage: []string{"escapes"},
 		},
 		{
 			name:       "empty sync exclude",

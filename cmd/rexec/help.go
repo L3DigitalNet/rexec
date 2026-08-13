@@ -687,7 +687,9 @@ EXCLUDED DEPENDENCY DIRECTORIES ARE NEVER RECONSTITUTED
   Declare the paths a command depends on under [project.requirements] so their absence
   is reported rather than discovered as a mid-run failure: ` + "`rexec doctor`" + ` and
   ` + "`rexec setup --check`" + ` both probe every declared path and report it missing, alongside its
-  remedy text, without ever running that remedy for you.
+  remedy text, without ever running that remedy for you. A declared path is relative to
+  the mirror, or begins with {remote_state}/ or {remote_cache}/ for a dependency root
+  kept outside the mirror — see ` + "`rexec help caches`" + `.
 `)
 	return b.String()
 }
@@ -841,6 +843,17 @@ remotely — leave the key unset for a repository that does that.
   [env]
   UV_CACHE_DIR = "{remote_cache}/uv"
   UV_PROJECT_ENVIRONMENT = "{remote_state}/python-env"
+
+A dependency root created this way can be declared as a requirement, using the same two
+placeholders as its leading component, so its absence is reported rather than discovered
+mid-run:
+
+  [project.requirements]
+  "{remote_state}/python-env" = "rexec -- uv sync"
+
+"clean --cache" and "--all" then name it as state they will destroy. A
+"{remote_cache}"-rooted requirement is never named there, because no clean variant
+removes shared cache state.
 
 Other tools follow the same shape, for example CCACHE_DIR, SCCACHE_DIR, CARGO_TARGET_DIR,
 GOMODCACHE or GOCACHE. Which caches are safe to share between workspaces is a project
