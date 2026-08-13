@@ -260,7 +260,7 @@ The v0.1 execution-policy options are removed, along with the fallback switches 
 
 ### `rexec setup [--check|--upgrade]`
 
-Converge the worker to what this repository declares: `[provision.debian] packages` and `[tools]`. It is the only command permitted to install a system package. Packages are installed with typed non-interactive apt as separate argument values, never through a shell; Debian is the supported worker family and no other package manager is driven. Apply mode may run `sudo` on the worker and prompt on the terminal; `--check` never mutates and therefore never prompts, exiting `3` for drift and `0` when converged. `--upgrade` also upgrades already-installed declared packages. Setup is the only mode that reclaims proven-orphan install residue, and it refuses to mutate the shared store when the worker reports less than the required free space. If packages converge but a declared tool cannot be resolved, setup exits `25` and names it.
+Converge the worker to what this repository declares: `[provision.debian] packages` and `[tools]`. It is the only command permitted to install a system package. Packages are installed with typed non-interactive apt as separate argument values, never through a shell; Debian is the supported worker family and no other package manager is driven. Apply mode may run `sudo` on the worker and prompt on the terminal; `--check` never mutates and therefore never prompts, exiting `3` for drift and `0` when converged. `--upgrade` also upgrades already-installed declared packages. Setup is the only mode that reclaims proven-orphan install residue, and it refuses to mutate the shared store when the worker reports less than the required free space. Declared project requirements are probed only, never remedied by setup. If packages converge but a declared tool cannot be resolved, or a declared project requirement is still missing, setup exits `25` and names it.
 
 ### `rexec doctor`
 
@@ -312,7 +312,7 @@ A pull failure after command success exits `24`. If the command already exited n
 | `22` | Synchronization (rsync) failure; the command was not started. |
 | `23` | Transport failure after the command may have started; completion is unknown. |
 | `24` | Artifact pull failure after a successful command. |
-| `25` | Package convergence succeeded but declared tools remain unresolved. |
+| `25` | Package convergence succeeded but declared tools or project requirements remain unresolved. |
 
 A completed command's status is always returned as it is, including when it collides with one of these numbers. The number alone therefore never identifies a `rexec` failure; the correlated `outcome` reason recorded with it does.
 

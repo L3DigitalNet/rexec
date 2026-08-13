@@ -46,7 +46,7 @@ var exitCodeRows = []exitCodeRow{
 	{statusSyncFailure, "synchronization failed; the command was not started"},
 	{statusCompletionUnknown, "the transport failed after the command may have started; completion unknown"},
 	{statusPullOnly, "the command succeeded but --pull retrieval failed"},
-	{statusSetupUnsatisfied, "packages converged but declared tools are still missing"},
+	{statusSetupUnsatisfied, "packages converged but declared tools or project requirements are still missing"},
 }
 
 // exitCodeTable renders the table shared by the overview and the exit-codes
@@ -287,8 +287,10 @@ container itself is an operator procedure rather than a rexec one.
 
 Declared tools are converged, not probed. Each exact identity is installed once into the
 worker's shared immutable store under a worker-wide lock, validated, and published with a
-receipt; later invocations reuse it without taking that lock. If packages converge but a
-declared tool cannot be resolved, setup exits %d and names it.
+receipt; later invocations reuse it without taking that lock. Declared project requirements
+are probed only: setup never applies a remedy. If packages converge but a declared tool
+cannot be resolved, or a declared project requirement is still missing, setup exits %d and
+names it.
 
 Setup is also the only mode that reclaims proven-orphan install residue, and it refuses to
 mutate the shared store when the worker reports less than the required free space.
