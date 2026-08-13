@@ -103,8 +103,12 @@ host = "rexec"
 # forwarded implicitly. {remote_state} and {remote_cache} expand to this workspace's
 # worker directory and the worker's shared cache.
 #
-# Keeping a project environment outside the mirror keeps it out of synchronization, so
-# a local .venv is never transferred and the remote one is never deleted by a sync.
+# .venv is already excluded from every transfer and excluded paths survive sync, so no
+# redirect is needed for that. Putting the environment in {remote_state} keeps it beside
+# the mirror, where it survives a plain "rexec clean"; "clean --cache" and "--all" still
+# remove it. Caution: with UV_PROJECT_ENVIRONMENT set, "uv sync" never creates .venv in
+# the mirror, so scripts that run .venv/bin/<tool> by path fail remotely — repositories
+# that invoke tools that way should leave this key unset.
 #UV_CACHE_DIR = "{remote_cache}/uv"
 #UV_PROJECT_ENVIRONMENT = "{remote_state}/python-env"
 #

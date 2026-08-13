@@ -729,8 +729,12 @@ placeholders are expanded per invocation, once the worker has reported its roots
   {remote_state}   this workspace's directory, the mirror's parent
   {remote_cache}   the worker's shared download cache root
 
-Python/uv example, which keeps the interpreter environment off the synchronized tree and
-out of the shared cache:
+Python/uv example. .venv is already excluded from every transfer and excluded paths
+survive sync regardless of this setting; the real benefit of UV_PROJECT_ENVIRONMENT is
+that {remote_state} keeps the environment beside the mirror, where it survives a plain
+"rexec clean" ("clean --cache" and "--all" still remove it). Caution: once set, uv sync
+never creates .venv in the mirror, so a script that runs .venv/bin/<tool> by path fails
+remotely — leave the key unset for a repository that does that.
 
   [env]
   UV_CACHE_DIR = "{remote_cache}/uv"
