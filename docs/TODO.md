@@ -6,8 +6,6 @@ Add maintainer requests here with a link to the related issue.
 
 ## Agent tasks
 
-- Fix issue #7: `[project.requirements]` cannot declare a `{remote_state}`-rooted dependency path even though the `[env]` example recommends that layout.
-- Fix issue #8: the worktree `.git` pointer FILE still syncs to the mirror when `git_context` is off (directory-only exclude shape gap; low severity).
 - Migration commit inventory: `docs/evidence/rexec-v0.2/external-checkpoints.md` (all listed repositories are now published).
 - Fix `rexec help parallel` to list the `py.test` alias in "Recognized forms" (cmd/rexec/policy.go:316, internal/parallel/transform.go:117).
   - docs/usage.md already documents the alias; only the embedded help text is missing it.
