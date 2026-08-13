@@ -189,7 +189,7 @@ The context is a real `.git` directory inside the mirror, so ordinary Git discov
 
 Consistency is proven before the command starts, and it means that history, refs, HEAD, and the index describe the same revision and staged state the mirror was taken from. The working tree may still differ from HEAD on the worker, exactly as it does in your checkout. `rexec` verifies that local HEAD did not move during the transfer, that the worker resolves HEAD to the same commit, and that it resolves it through the materialized context rather than an enclosing repository; anything unproven exits `22` before the command runs.
 
-The transfer is an allow-list — objects, refs, `packed-refs`, `shallow`, `HEAD`, and `index` — so `.git/config` never leaves the workstation and no credential helper, signing key, or token-bearing remote URL reaches the worker. Hooks and reflogs are not sent either; `rexec` generates a minimal remote config declaring only the object format and that the repository is not bare. The cost is a one-time transfer of the object store, incremental thereafter. Nothing a worker-side Git command writes can reach the local checkout, and the whole context is rebuilt on the next synchronization. A repository whose object store borrows through `objects/info/alternates` is refused, because the borrowed store does not exist on the worker.
+The transfer is an allow-list — objects, refs, `packed-refs`, `shallow`, `HEAD`, and `index` — so `.git/config` never leaves the workstation and no credential helper, signing key, or token-bearing remote URL reaches the worker. Hooks and reflogs are not sent either; `rexec` generates a minimal remote config declaring only the object format and that the repository is not bare. The cost is a one-time transfer of the object store, incremental thereafter. Nothing a worker-side Git command writes can reach the local checkout — synchronization is one way, only `--pull` returns anything, and `--pull` refuses `.git` outright — and the whole context is rebuilt on the next synchronization. A repository whose object store borrows through `objects/info/alternates` is refused, because the borrowed store does not exist on the worker.
 
 Run `rexec help git-context` for the same reference at the terminal.
 
@@ -261,7 +261,7 @@ The pipeline is: validate configuration, validate worker compatibility, converge
 | `--no-auto-parallel` | Export `REXEC_JOBS` but do not rewrite argv to inject a parallelism flag. |
 | `--env NAME=value` | Forward one environment entry to the remote command (repeatable). |
 | `--shell 'expr'` | Run `expr` through the worker's shell instead of an argv after `--`. |
-| `--pull path` | Copy a worker artifact back after execution (repeatable). |
+| `--pull path` | Copy a worker artifact back after execution (repeatable). `.git` and paths beneath it are always refused. |
 | `--no-wait` | Fail immediately when the workspace lock is held; valid for run, `sync`, and `clean`. |
 | `-v`, `-vv` | Info- and debug-level diagnostics on stderr. |
 | `--version` | Print the rexec version and exit. |
@@ -309,7 +309,7 @@ Use `--pull PATH` (repeatable) to copy files or directories back from the worker
 rexec --pull dist/ -- uv build
 ```
 
-Each path is repository-root-relative; absolute paths, traversal, and unsafe forms are rejected before SSH. The canonical worker source must exist below the canonical mirror, so intermediate symlinks cannot expose another path. Local destination parents and targets must not be symlinks below the repository root. Pull uses non-deleting rsync semantics, so unrelated local files are preserved.
+Each path is repository-root-relative; absolute paths, traversal, and unsafe forms are rejected before SSH. A path whose leading component is `.git`, in any case, is refused the same way and exits `2`: the local repository is authoritative for history, refs, and the index, and the worker's copy is a disposable context. The refusal is unconditional, so it holds whether or not `[sync] git_context` is enabled. The canonical worker source must exist below the canonical mirror, so intermediate symlinks cannot expose another path. Local destination parents and targets must not be symlinks below the repository root. Pull uses non-deleting rsync semantics, so unrelated local files are preserved.
 
 A pull failure after command success exits `24`. If the command already exited non-zero, that original status is retained and the pull error is also reported. No pull is attempted when completion is unknown.
 

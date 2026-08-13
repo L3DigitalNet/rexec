@@ -29,11 +29,20 @@ import (
 //     version adds under the git directory therefore stay on the workstation
 //     by default. Converting this to a deny-list would make every new Git file
 //     a disclosure until someone noticed.
+//
 //   - The remote context is disposable. Pass one carries --delete-excluded, so
 //     every non-object file the worker wrote under the context is removed and
 //     rewritten on the next synchronization. Combined with the one-way
 //     transfer and `--pull`-only returns, a worker-side commit, reset or
 //     `git gc` can never reach the local repository.
+//
+//     The `--pull` half of that claim is not structural: it holds only because
+//     [safety.ValidateRelativeArtifact] refuses an artifact rooted at `.git`.
+//     Without that guard `rexec --pull .git` would rsync this very directory
+//     back over the local repository's metadata with overwrite semantics and no
+//     excludes. Anything that relaxes that validator breaks the read-only
+//     guarantee stated here, in `rexec help git-context` and in docs/usage.md.
+//
 //   - HEAD and the index come from the *git directory* while objects and refs
 //     come from the *common directory*. For an ordinary checkout the two are
 //     the same path; for a `git worktree` checkout they are not, and taking

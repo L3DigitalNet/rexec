@@ -127,6 +127,14 @@ func TestValidateRelativeArtifactAccepts(t *testing.T) {
 		{name: "spaces", in: "my dir/my file.txt", want: "my dir/my file.txt"},
 		{name: "utf8", in: "résultats/日本語.txt", want: "résultats/日本語.txt"},
 		{name: "component containing dotdot", in: "a..b/c", want: "a..b/c"},
+
+		// The Git-metadata guard matches a whole leading component, so names
+		// that merely start with or contain ".git" stay retrievable. Workflow
+		// files under .github are the case a real repository would hit first.
+		{name: "github directory", in: ".github/workflows/ci.yml", want: ".github/workflows/ci.yml"},
+		{name: "gitignore file", in: ".gitignore", want: ".gitignore"},
+		{name: "git without the dot", in: "git/out.bin", want: "git/out.bin"},
+		{name: "git as a suffix", in: "vendor.git/report.xml", want: "vendor.git/report.xml"},
 	}
 
 	for _, tc := range tests {
@@ -165,6 +173,22 @@ func TestValidateRelativeArtifactRejects(t *testing.T) {
 		{name: "deep sneaky escape", in: "a/b/c/../../../../etc/passwd", wantErr: ErrEscapesRoot},
 		{name: "dot prefixed escape", in: "./../x", wantErr: ErrEscapesRoot},
 		{name: "resolves to base", in: "a/..", wantErr: ErrEscapesRoot},
+
+		// Retrieving the mirror's Git metadata would rsync the worker's HEAD,
+		// index, refs and objects over the local repository's own, which is
+		// what the read-only claim about the materialized context forbids. The
+		// spellings below are the ways the same local directory can be named:
+		// a bare directory, a file inside it, an indirect path that cleans down
+		// to it, and — on the case-insensitive filesystems macOS ships — a
+		// different case.
+		{name: "git directory", in: ".git", wantErr: ErrGitMetadata},
+		{name: "file inside git", in: ".git/HEAD", wantErr: ErrGitMetadata},
+		{name: "nested inside git", in: ".git/refs/heads/main", wantErr: ErrGitMetadata},
+		{name: "dot prefixed git", in: "./.git", wantErr: ErrGitMetadata},
+		{name: "git with trailing slash", in: ".git/", wantErr: ErrGitMetadata},
+		{name: "git reached by traversal", in: "dist/../.git/index", wantErr: ErrGitMetadata},
+		{name: "uppercase git", in: ".GIT", wantErr: ErrGitMetadata},
+		{name: "mixed case git", in: ".Git/objects", wantErr: ErrGitMetadata},
 	}
 
 	for _, tc := range tests {

@@ -41,7 +41,21 @@ var (
 	// ErrEscapesRoot reports a target that resolves outside its root, or onto
 	// the root itself.
 	ErrEscapesRoot = errors.New("path escapes root")
+
+	// ErrGitMetadata reports an artifact request that names the repository's
+	// Git metadata directory. See [ValidateRelativeArtifact] for why that is a
+	// rejection rather than a transfer.
+	ErrGitMetadata = errors.New("git metadata is never retrievable")
 )
+
+// gitDirName is the metadata directory [ValidateRelativeArtifact] refuses to
+// retrieve, matched case-insensitively.
+//
+// Case folding is not paranoia: on the case-insensitive filesystems macOS ships
+// by default, a pull of ".GIT" lands on the very same local directory as ".git",
+// so an exact-match guard would be bypassed by changing one letter. Git itself
+// treats the two as the same path on those filesystems for exactly this reason.
+const gitDirName = ".git"
 
 // ValidateUnderRoot resolves target against root and returns the cleaned
 // absolute remote path, or an error if the result is not strictly below root.
@@ -77,11 +91,29 @@ func ValidateUnderRoot(root, target string) (string, error) {
 }
 
 // ValidateRelativeArtifact returns the cleaned relative form of p, rejecting
-// absolute paths and any path that traverses above its base directory.
+// absolute paths, any path that traverses above its base directory, and any
+// path rooted at the Git metadata directory.
 //
 // Artifact paths are always interpreted relative to the remote workspace, so an
 // absolute path is a specification error rather than a path to be resolved
 // (spec §13.1).
+//
+// This is the sole validator for every `--pull` argument — cmd/rexec rejects
+// early so the diagnostic names the flag, and internal/sync revalidates at
+// transfer time so no caller can reach rsync without passing here. Any policy
+// about what may be retrieved therefore belongs in this function rather than at
+// one of the call sites, where the other two would silently not enforce it.
+//
+// The `.git` rejection is what makes the read-only claim about the materialized
+// Git context true (see internal/sync/gitcontext.go and `rexec help
+// git-context`). Without it `rexec --pull .git` would rsync the worker's HEAD,
+// index, refs and objects recursively over the local repository's own metadata
+// — overwrite semantics, no excludes — so a worker-side commit, reset or `git
+// gc` would rewrite local history that only the local repository is
+// authoritative for. It is unconditional rather than tied to the
+// `[sync].git_context` opt-in: the guarantee is stated without qualification,
+// and a rule that switched off with a configuration key would be one migration
+// away from being false again.
 func ValidateRelativeArtifact(p string) (string, error) {
 	if p == "" {
 		return "", fmt.Errorf("artifact path: %w", ErrEmptyPath)
@@ -102,6 +134,17 @@ func ValidateRelativeArtifact(p string) (string, error) {
 	}
 	if cleaned == "." {
 		return "", fmt.Errorf("artifact path %q resolves to its base directory: %w", p, ErrEscapesRoot)
+	}
+	// Only the leading component is checked, because that is the whole of what
+	// is reachable: the mirror's Git metadata lives at exactly <mirror>/.git,
+	// and synchronization excludes `.git` at every depth, so no nested Git
+	// directory exists on the worker for a deeper component to name.
+	leading, _, _ := strings.Cut(cleaned, "/")
+	if strings.EqualFold(leading, gitDirName) {
+		return "", fmt.Errorf(
+			"artifact path %q is inside %s: the local repository is authoritative for history, refs and the index, "+
+				"and the worker's copy is a disposable context that is rebuilt on every synchronization: %w",
+			p, gitDirName, ErrGitMetadata)
 	}
 	return cleaned, nil
 }

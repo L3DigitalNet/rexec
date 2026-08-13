@@ -161,8 +161,10 @@ DESCRIPTION
 
   The local checkout stays authoritative. Synchronization is one-way, .git is never
   transferred, local deletions are mirrored, and nothing is copied back except the paths
-  you name with --pull. Because the mirror carries no git metadata, a command that reads
-  history, branches or the index fails on the worker; run git locally instead.
+  you name with --pull — which always refuses .git, so nothing can overwrite your local
+  history. Unless [sync] git_context is enabled the mirror carries no git metadata, so a
+  command that reads history, branches or the index fails on the worker and you should
+  run git locally instead; see rexec help git-context.
 
   Only one rexec invocation may use a workspace at a time; a second one waits, or fails
   immediately with --no-wait.
@@ -306,8 +308,8 @@ Run the environment checklist and print one [ok], [fail] or [skip] line per chec
 git, rsync and ssh; the root configuration; connectivity and noninteractive authentication
 to the worker; the worker's baseline, store and layout schemas, its mise release and
 platform; the worker roots it reports; storage categories and free space; declared tools;
-declared packages; declared project requirements; and the absence of git metadata in the
-mirror.
+declared packages; declared project requirements; and whether the mirror carries git
+metadata, which it does only when [sync] git_context is enabled.
 
   -v, -vv     Diagnostics on stderr at info and debug level.
 
@@ -733,10 +735,10 @@ WHAT IT COSTS, AND WHAT IT CANNOT DO
   are immutable and rsync sends only what is new.
 
   The context is read-only in effect, not by permission. Nothing a worker-side Git command
-  writes can reach your checkout — synchronization is one way and only --pull returns
-  anything — and the whole context is rebuilt on the next synchronization, so a remote
-  commit, reset or gc is discarded rather than accumulated. There is no remote configured
-  on the worker, so nothing can be pushed or fetched there.
+  writes can reach your checkout — synchronization is one way, only --pull returns
+  anything, and --pull refuses .git outright — and the whole context is rebuilt on the next
+  synchronization, so a remote commit, reset or gc is discarded rather than accumulated.
+  There is no remote configured on the worker, so nothing can be pushed or fetched there.
 
   git status works but is slow the first time: the index carries your machine's stat data,
   which never matches the worker's, so Git re-reads file contents to decide what changed.

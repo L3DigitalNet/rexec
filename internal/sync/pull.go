@@ -43,8 +43,14 @@ func (e *PullError) Unwrap() error { return e.Err }
 //
 // destRoot is the local directory the relative paths resolve against; an empty
 // destRoot means the Syncer's LocalRoot. Each path is validated with
-// [safety.ValidateRelativeArtifact] first, so an absolute path or one traversing
-// above the workspace is rejected before it reaches rsync (spec §13.1).
+// [safety.ValidateRelativeArtifact] first, so an absolute path, one traversing
+// above the workspace, or one rooted at `.git` is rejected before it reaches
+// rsync (spec §13.1, FR-015).
+//
+// The revalidation here is deliberate duplication: cmd/rexec already rejects a
+// bad `--pull` at parse time so the diagnostic can name the flag, but this is
+// the last gate before an rsync that overwrites local files, and a future
+// caller that skipped the parse-time check must not be able to reach it.
 //
 // Every requested path is attempted even after an earlier one fails, and all
 // failures are returned joined, because a partial retrieval that reports only

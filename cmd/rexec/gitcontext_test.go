@@ -331,3 +331,83 @@ func TestReadGitContextProbeRequiresBothFields(t *testing.T) {
 		t.Errorf("probe = %+v, want both fields parsed", probe)
 	}
 }
+
+// The read-only guarantee stated in internal/sync/gitcontext.go, `rexec help
+// git-context` and docs/usage.md rests on one guard: `--pull` refuses the Git
+// metadata directory. Without it the pull path would rsync the worker's HEAD,
+// index, refs and objects recursively over the local repository's own metadata,
+// with overwrite semantics and no excludes, so a worker-side commit or reset
+// would rewrite local history.
+//
+// The rejection is unconditional, so it is exercised with the opt-in both on
+// and off: a guard that only held while the context existed would be one
+// configuration edit away from letting the same transfer through.
+func TestPullRefusesGitMetadataBeforeAnyTransfer(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		extra    string
+		artifact string
+	}{
+		{name: "opt-in enabled", extra: "\n[sync]\ngit_context = true\n", artifact: ".git"},
+		{name: "opt-in enabled, file inside", extra: "\n[sync]\ngit_context = true\n", artifact: ".git/HEAD"},
+		{name: "opt-in absent", artifact: ".git"},
+		{name: "opt-in absent, file inside", artifact: ".git/HEAD"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newInproc(t)
+			p.rootConfig(t, tc.extra)
+			installFakeWorker(t)
+			seedHistory(t, p)
+
+			// The canary proves the rejection happens before command start, not
+			// merely before the pull that would follow it.
+			canary := filepath.Join(p.repo, "ran.txt")
+			code := run([]string{"--pull", tc.artifact, "--", "sh", "-c", "echo ran > " + canary})
+
+			if code != exitUsage {
+				t.Errorf("exit status = %d, want %d: an invalid --pull argument is a client-usage rejection, not a runtime failure", code, exitUsage)
+			}
+			if _, err := os.Stat(canary); !os.IsNotExist(err) {
+				t.Errorf("the requested command ran despite the rejected --pull (stat error: %v)", err)
+			}
+			if got := p.rsyncCommands(t); got != "" {
+				t.Errorf("rsync ran despite the rejected --pull: %q", got)
+			}
+			if got := p.sshCommands(t); got != "" {
+				t.Errorf("ssh ran despite the rejected --pull: %q", got)
+			}
+			_, stderr := p.output()
+			if !strings.Contains(stderr, ".git") || !strings.Contains(stderr, "authoritative") {
+				t.Errorf("stderr = %q, want a diagnostic naming the path and why it is refused", stderr)
+			}
+		})
+	}
+}
+
+// The guard matches a whole leading component, so an ordinary artifact — and in
+// particular one whose name merely begins with ".git" — still transfers.
+func TestPullStillRetrievesOrdinaryArtifacts(t *testing.T) {
+	p := newInproc(t)
+	installRealRsync(t, p)
+	p.rootConfig(t, "\n[sync]\ngit_context = true\n")
+	w := installFakeWorker(t)
+	seedHistory(t, p)
+
+	// The artifact is created on the worker by the requested command itself, so
+	// the pull retrieves something that exists only remotely.
+	mirror := worktreeFor(w, t)
+	code := run([]string{"--pull", ".github/report.xml", "--", "sh", "-c",
+		"mkdir -p " + filepath.Join(mirror, ".github") + " && echo built > " + filepath.Join(mirror, ".github", "report.xml")})
+	if code != 0 {
+		_, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0 (stderr: %s)", code, stderr)
+	}
+
+	got, err := os.ReadFile(filepath.Join(p.repo, ".github", "report.xml")) // #nosec G304 -- test sandbox path.
+	if err != nil {
+		t.Fatalf("the pulled artifact did not arrive: %v", err)
+	}
+	if strings.TrimSpace(string(got)) != "built" {
+		t.Errorf("pulled artifact = %q, want the bytes the remote command wrote", got)
+	}
+}

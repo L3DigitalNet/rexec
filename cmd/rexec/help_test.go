@@ -201,6 +201,14 @@ func TestOverviewListsEverySubcommandAndTopic(t *testing.T) {
 
 // The overview must state the remote-only contract and the Git boundary, since
 // both replace behavior a v0.1 user relied on.
+//
+// The metadata sentence is pinned together with its condition. It was once
+// written as an unconditional claim and survived the arrival of
+// [sync].git_context, telling every reader of the always-printed overview
+// something the binary no longer did; the opt-in name below is what keeps a
+// future reflow from dropping the qualifier again. "--pull" and ".git" are
+// pinned for the same reason on the other side: the read-only guarantee the
+// Git-context topic states depends on that refusal being real and stated.
 func TestOverviewStatesTheRemoteOnlyAndGitBoundaries(t *testing.T) {
 	t.Parallel()
 
@@ -210,6 +218,8 @@ func TestOverviewStatesTheRemoteOnlyAndGitBoundaries(t *testing.T) {
 		"never retries",
 		"no git metadata",
 		"run git locally instead",
+		"git_context",
+		"--pull — which always refuses .git",
 	} {
 		if !strings.Contains(help, want) {
 			t.Errorf("the overview does not state %q", want)
