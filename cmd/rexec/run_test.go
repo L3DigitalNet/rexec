@@ -978,7 +978,10 @@ func TestSynchronizationExclusionsAreMandatoryAndOrdered(t *testing.T) {
 	if push == "" {
 		t.Fatal("no rsync push was recorded")
 	}
-	gitAt := strings.Index(push, "--exclude=.git/")
+	// The trailing space anchors the match to the whole argument: the rule is
+	// the slash-less ".git", so a bare prefix search would also accept a future
+	// ".gitattributes" exclusion sitting in its place.
+	gitAt := strings.Index(push, "--exclude=.git ")
 	recAt := strings.Index(push, "--exclude=.rexec/")
 	customAt := strings.Index(push, "--exclude=custom/")
 	if gitAt < 0 || recAt < 0 || customAt < 0 {

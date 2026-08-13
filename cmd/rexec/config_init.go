@@ -116,7 +116,7 @@ host = "rexec"
 
 [sync]
 
-# exclude: extra rsync exclude patterns, applied after the mandatory .git/ and .rexec/
+# exclude: extra rsync exclude patterns, applied after the mandatory .git and .rexec/
 # rules and the built-in defaults. This is the only configured exclusion authority.
 #exclude = [".env", ".env.*", "scratch/"]
 

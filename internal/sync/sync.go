@@ -4,7 +4,7 @@
 // This package is the authority boundary of rexec. Three properties are load
 // bearing and every change here must preserve them:
 //
-//   - Excludes decide what leaves the workstation. `.git/` and the record
+//   - Excludes decide what leaves the workstation. `.git` and the record
 //     directory are mandatory, and the configured patterns are how a developer
 //     keeps secrets local. A dropped pattern is a disclosure, not a cosmetic
 //     bug. Two exclusion authorities exist during the v0.2 transition:

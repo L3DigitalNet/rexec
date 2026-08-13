@@ -40,7 +40,7 @@ func newSyncer(f *fakeRunner, maxPasses int) *Syncer {
 		Host:           "worker",
 		LocalRoot:      "/repo",
 		RemoteWorktree: "/wt",
-		Excludes:       []string{".git/"},
+		Excludes:       []string{".git"},
 		MaxPasses:      maxPasses,
 		Stderr:         os.Stderr,
 		Run:            f.run,
@@ -297,12 +297,12 @@ func TestConvergeUsesConfiguredExcludes(t *testing.T) {
 
 	f := &fakeRunner{passes: []pass{{}, {}}}
 	s := newSyncer(f, 3)
-	s.Excludes = []string{".git/", "secrets/"}
+	s.Excludes = []string{".git", "secrets/"}
 	if _, err := s.Converge(t.Context()); err != nil {
 		t.Fatalf("Converge: %v", err)
 	}
 	for _, call := range f.calls {
-		if !slices.Contains(call, "--exclude=.git/") || !slices.Contains(call, "--exclude=secrets/") {
+		if !slices.Contains(call, "--exclude=.git") || !slices.Contains(call, "--exclude=secrets/") {
 			t.Errorf("every pass must carry the excludes: %q", call)
 		}
 	}

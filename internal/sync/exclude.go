@@ -13,16 +13,34 @@ import (
 
 // MandatoryExclude is the one pattern rexec never lets a caller drop.
 //
-// The remote worktree must not contain a synchronized `.git/` (spec §9.3,
+// The remote worktree must not contain a synchronized Git directory (spec §9.3,
 // AC-03): the remote side is an execution mirror, not a clone, and copying the
 // object store would both dwarf the source transfer and let a remote tool mutate
 // history that only the local repository is authoritative for (D1, D3).
 //
+// It is spelled without a trailing slash, and that is load bearing rather than
+// cosmetic. `.git/` matches only a directory, but in a `git worktree` checkout
+// the local `.git` is a pointer *file* holding `gitdir: <absolute local path>`,
+// so the trailing-slash form let that file through: it disclosed a local
+// filesystem path and left an inert artifact on the worker (issue #8), and with
+// `[sync].git_context` enabled it also overwrote the materialized context
+// directory with a same-named file on every pass (verified against rsync 3.4.4).
+// The slash-less form matches both shapes.
+//
+// Over-exclusion is impossible, which is what makes the broader pattern safe:
+// Git refuses `.git` as a tracked path at every depth — `git update-index`
+// answers "Invalid path '.git'" and `git add` ignores it (verified on Git
+// 2.55.0) — so no repository can legitimately carry content this rule would
+// withhold. rsync matches a slash-less pattern against the basename at any
+// depth, so a nested `.git` (a submodule's pointer file, a vendored checkout) is
+// covered too, and every one of those is Git metadata rather than tracked
+// content.
+//
 // The `[sync].git_context` opt-in does not weaken this rule; it withholds the
-// local `.git` just as strictly and materializes a separate, sanitized,
+// local Git directory just as strictly and materializes a separate, sanitized,
 // disposable context instead (see gitcontext.go). Nothing under the local Git
 // directory is ever transferred by this list.
-const MandatoryExclude = ".git/"
+const MandatoryExclude = ".git"
 
 // RunLogExclude keeps rexec's own repository-local execution log out of the
 // mirror.
@@ -69,7 +87,7 @@ func DefaultExcludes() []string {
 // BuildRootExcludes assembles the ordered schema-1 exclusion list.
 //
 // Order is the policy, because rsync applies the first matching rule: the
-// mandatory rules (`.git/`, `.rexec/`) come first and can never be overridden,
+// mandatory rules (`.git`, `.rexec/`) come first and can never be overridden,
 // then the built-in defaults, then `[sync].exclude` — most general to most
 // project-specific. `.rexecignore` deliberately contributes nothing: schema 1
 // rejects the file outright during configuration loading, so a repository that
@@ -81,17 +99,16 @@ func DefaultExcludes() []string {
 // transfer, so no configuration can push a repository-local record into the
 // worker mirror.
 //
-// policy.GitContext adds [GitContextExclude] immediately after the mandatory
-// pair, where it protects the materialized context from the mirror's deletion
-// pass. With the opt-in absent the returned list is byte-identical to the one
-// every v0.2.0 invocation used.
+// The list does not vary with policy.GitContext. The opt-in once appended a
+// second, slash-less `.git` rule of its own, which meant the default path kept
+// the narrower `.git/` and leaked a worktree checkout's pointer file (issue #8);
+// [MandatoryExclude] now carries the slash-less form for every invocation, so
+// there is one rule rather than two variants that can drift apart. policy is
+// still the parameter because `[sync].exclude` comes from it.
 func BuildRootExcludes(policy config.SyncPolicy) []string {
 	defaults := DefaultExcludes()
-	excludes := make([]string, 0, len(defaults)+len(policy.Exclude)+3)
+	excludes := make([]string, 0, len(defaults)+len(policy.Exclude)+2)
 	excludes = append(excludes, MandatoryExcludes()...)
-	if policy.GitContext {
-		excludes = append(excludes, GitContextExclude)
-	}
 	excludes = append(excludes, defaults...)
 	for _, pattern := range policy.Exclude {
 		if trimmed := strings.TrimSpace(pattern); trimmed != "" {
@@ -104,7 +121,7 @@ func BuildRootExcludes(policy config.SyncPolicy) []string {
 // BuildExcludes assembles the full ordered exclude list for a repository.
 //
 // Order is the policy, because rsync applies the first matching rule: the
-// mandatory rules (`.git/`, `.rexec/`) come first and can never be overridden,
+// mandatory rules (`.git`, `.rexec/`) come first and can never be overridden,
 // then the
 // spec §9.3 defaults, then configured patterns, then `.rexecignore` from the
 // repository root — most general to most project-specific.

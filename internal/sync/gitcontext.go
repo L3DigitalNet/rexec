@@ -61,20 +61,15 @@ const (
 	// temporary directory, a vendored checkout, or a `git -C elsewhere`
 	// invocation the command makes, silently pointing every one of them at the
 	// mirror's metadata.
-	GitContextDirName = ".git"
-
-	// GitContextExclude is the exclusion the main mirror transfer must carry
-	// while the context is enabled, in addition to [MandatoryExclude].
 	//
-	// It is spelled without a trailing slash on purpose. `.git/` matches only a
-	// directory, so in a `git worktree` checkout — where the local `.git` is a
-	// pointer *file* — rsync transfers that file and, because the destination
-	// already holds a directory of the same name, replaces the materialized
-	// context with it on every pass (verified against rsync 3.4.4). The
-	// slash-less form matches both shapes and, since rsync protects excluded
-	// entries from --delete, is also what keeps the context alive across the
-	// mirror's deletion pass.
-	GitContextExclude = ".git"
+	// Living inside the mirror means the mirror's own --delete pass would remove
+	// it between synchronization and command start were it not excluded.
+	// [MandatoryExclude] is what prevents that: it names this same directory, and
+	// rsync protects an excluded entry from deletion. That rule is therefore a
+	// cross-file contract, not merely a privacy measure — narrowing it back to a
+	// directory-only pattern would both leak a worktree checkout's pointer file
+	// and let that file overwrite this directory on the next pass.
+	GitContextDirName = ".git"
 
 	// UnbornHead is the sentinel [GitContext.Head] carries when the repository
 	// has no commit yet. A repository with an unborn HEAD is still consistent —

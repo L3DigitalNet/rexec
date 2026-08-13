@@ -9,10 +9,10 @@ import (
 func TestBuildArgsInitialPass(t *testing.T) {
 	t.Parallel()
 
-	got := BuildArgs("rsync", "/repo/", "worker:/remote/wt/", nil, []string{".git/", "secrets/"}, false)
+	got := BuildArgs("rsync", "/repo/", "worker:/remote/wt/", nil, []string{".git", "secrets/"}, false)
 	want := []string{
 		"rsync", "-rlptD", "--delete", "--delete-delay", "-s",
-		"--exclude=.git/", "--exclude=secrets/",
+		"--exclude=.git", "--exclude=secrets/",
 		"--", "/repo/", "worker:/remote/wt/",
 	}
 	if !slices.Equal(got, want) {

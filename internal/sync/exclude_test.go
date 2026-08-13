@@ -33,8 +33,12 @@ func TestBuildExcludesMandatoryIsAlwaysFirst(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildExcludes: %v", err)
 	}
-	if len(got) == 0 || got[0] != ".git/" {
-		t.Fatalf("first exclude = %q, want %q", got, ".git/")
+	// Derived from the constant on purpose: this case owns the ordering
+	// guarantee, and the pattern's exact spelling is pinned literally by
+	// TestBuildRootExcludesDoesNotVaryWithGitContext, where the trailing slash
+	// was the defect.
+	if len(got) == 0 || got[0] != MandatoryExclude {
+		t.Fatalf("first exclude = %q, want %q", got, MandatoryExclude)
 	}
 }
 

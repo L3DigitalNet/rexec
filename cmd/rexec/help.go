@@ -621,12 +621,15 @@ MANDATORY
 		fmt.Fprintf(&b, "  %s\n", pattern)
 	}
 	b.WriteString(`
-  .git/ is mandatory because the worker side is an execution mirror, not a clone: copying
+  .git is mandatory because the worker side is an execution mirror, not a clone: copying
   the object store would dwarf the source transfer and let a remote tool mutate history
   only the local repository is authoritative for. It is also why git commands that need
   history, branches or the index fail on the worker. Your local .git is never transferred
   by this list; the [sync].git_context opt-in materializes a separate, sanitized,
   read-only context instead — see rexec help git-context.
+  The rule carries no trailing slash so that it matches both shapes: in a git worktree
+  checkout .git is a pointer file rather than a directory, and a directory-only rule sent
+  it. Nothing legitimate is over-excluded, because git refuses .git as a tracked path.
   .rexec/ is mandatory because it is this machine's own execution log, which the worker
   never writes and the deletion pass would fight.
 
@@ -667,6 +670,10 @@ pass. After newly excluding a secret, run:
   rexec clean
 
 so that the next synchronization rebuilds the mirror without it.
+
+That is also why a mirror created before the .git rule dropped its trailing slash may
+still hold a .git pointer file from a git worktree checkout. It is inert — nothing reads
+it, and no later sync adds one — and rexec clean removes it with the rest of the mirror.
 
 EXCLUDED DEPENDENCY DIRECTORIES ARE NEVER RECONSTITUTED
 

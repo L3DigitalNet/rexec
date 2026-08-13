@@ -258,9 +258,9 @@ func TestIntegrationGitContextCoversWorktreeCheckouts(t *testing.T) {
 }
 
 // The mirror's own transfer must not destroy the context. This is the exact
-// interaction the slash-less [GitContextExclude] exists for: in a worktree
+// interaction the slash-less [MandatoryExclude] exists for: in a worktree
 // checkout the local `.git` is a pointer *file*, which `.git/` does not match,
-// so without the extra rule rsync would replace the materialized directory with
+// so under the narrower rule rsync would replace the materialized directory with
 // that file on every pass and leave a repository nothing can open.
 func TestIntegrationMirrorPassPreservesTheGitContext(t *testing.T) {
 	main, home := gitFixture(t)
@@ -297,6 +297,54 @@ func TestIntegrationMirrorPassPreservesTheGitContext(t *testing.T) {
 	}
 }
 
+// Issue #8: with the opt-in absent — the default — no Git metadata reaches the
+// mirror in either checkout shape.
+//
+// The worktree case is the regression. Its local `.git` is a pointer file
+// holding `gitdir: <absolute local path>`, which the old directory-only `.git/`
+// rule did not match, so rsync transferred it: a local filesystem path
+// disclosed to the worker and an inert artifact left behind. The ordinary case
+// is here as the control, because the fix widened a mandatory rule and the
+// obvious way to get this wrong is to start withholding tracked content.
+func TestIntegrationDefaultSyncSendsNoGitMetadata(t *testing.T) {
+	main, home := gitFixture(t)
+	base := t.TempDir()
+	worktree := filepath.Join(base, "wt")
+	git(t, home, main, "worktree", "add", "--quiet", "-b", "feature", worktree)
+
+	for name, checkout := range map[string]string{"ordinary checkout": main, "worktree checkout": worktree} {
+		t.Run(name, func(t *testing.T) {
+			remote := t.TempDir()
+			s := &Syncer{
+				LocalRoot:      checkout,
+				RemoteWorktree: remote,
+				Excludes:       BuildRootExcludes(config.SyncPolicy{}),
+				MaxPasses:      3,
+				Stderr:         os.Stderr,
+			}
+			if _, err := s.Converge(t.Context()); err != nil {
+				t.Fatalf("Converge: %v", err)
+			}
+
+			// Lstat, not Stat: the artifact under test is a regular file in the
+			// worktree case and a directory in the ordinary one, and Stat on a
+			// dangling pointer would answer for neither.
+			if info, err := os.Lstat(filepath.Join(remote, GitContextDirName)); err == nil {
+				t.Errorf("the mirror carries %s (mode %s); no Git metadata may be synchronized by default",
+					GitContextDirName, info.Mode())
+			}
+			// The pointer file's whole payload is an absolute path to the local
+			// gitdir, so the main checkout's path appearing anywhere under the
+			// mirror means it leaked even if the file itself was renamed away.
+			if found := grepTree(t, remote, main); len(found) > 0 {
+				t.Errorf("a local filesystem path reached the mirror at %v", found)
+			}
+			// The control: withholding metadata must not withhold tracked content.
+			mustExist(t, filepath.Join(remote, "after.txt"))
+		})
+	}
+}
+
 // Disposability: whatever a worker-side Git command writes into the context is
 // gone after the next materialization, so a remote mutation can never
 // accumulate or be mistaken for local state.
@@ -329,20 +377,29 @@ func TestDiscoverGitContextRejectsAlternates(t *testing.T) {
 	}
 }
 
-func TestBuildRootExcludesGitContext(t *testing.T) {
+// The exclusion list must not vary with the opt-in. It once did — the enabled
+// path appended its own slash-less `.git` while the default path kept `.git/` —
+// and that divergence is what let a worktree checkout's pointer file reach the
+// mirror by default (issue #8). One rule for both states is what makes the two
+// unable to drift apart again.
+func TestBuildRootExcludesDoesNotVaryWithGitContext(t *testing.T) {
 	t.Parallel()
 
 	off := BuildRootExcludes(config.SyncPolicy{Exclude: []string{"reports/"}})
-	if slices.Contains(off, GitContextExclude) {
-		t.Errorf("with the opt-in absent the exclusion list gained %q: %q", GitContextExclude, off)
-	}
-
 	on := BuildRootExcludes(config.SyncPolicy{Exclude: []string{"reports/"}, GitContext: true})
-	want := append(MandatoryExcludes(), GitContextExclude)
-	want = append(want, DefaultExcludes()...)
+
+	want := append(MandatoryExcludes(), DefaultExcludes()...)
 	want = append(want, "reports/")
-	if !slices.Equal(on, want) {
-		t.Errorf("BuildRootExcludes(git_context)\n got %q\nwant %q", on, want)
+	for name, got := range map[string][]string{"opt-in absent": off, "opt-in enabled": on} {
+		if !slices.Equal(got, want) {
+			t.Errorf("BuildRootExcludes(%s)\n got %q\nwant %q", name, got, want)
+		}
+		// Spelled out rather than derived, because the whole defect was the
+		// trailing slash: a list rebuilt from the same constant would agree with
+		// itself however that constant is spelled.
+		if !slices.Contains(got, ".git") {
+			t.Errorf("BuildRootExcludes(%s) = %q, want the slash-less %q rule that covers a pointer file", name, got, ".git")
+		}
 	}
 }
 

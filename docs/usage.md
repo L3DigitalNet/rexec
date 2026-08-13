@@ -170,17 +170,17 @@ Each exact identity is installed once into the worker's shared immutable store u
 
 ## SYNCHRONIZATION AND WORKSPACE LAYOUT
 
-The local checkout is authoritative. Each invocation mirrors committed, modified, and untracked files; mirrors local deletions; preserves ordinary rsync metadata; and never transfers `.git/` or `.rexec/` through this mirror. With `[sync] git_context` enabled, an allow-listed, sanitized subset of `.git/` (objects, refs, packed-refs, shallow, HEAD, index) is separately materialized as a read-only Git context; see `rexec help git-context`. Files that exist only on the worker disappear on the next converged sync. Nothing created on the worker returns automatically — name each required output with `--pull`.
+The local checkout is authoritative. Each invocation mirrors committed, modified, and untracked files; mirrors local deletions; preserves ordinary rsync metadata; and never transfers `.git` or `.rexec/` through this mirror. With `[sync] git_context` enabled, an allow-listed, sanitized subset of `.git/` (objects, refs, packed-refs, shallow, HEAD, index) is separately materialized as a read-only Git context; see `rexec help git-context`. Files that exist only on the worker disappear on the next converged sync. Nothing created on the worker returns automatically — name each required output with `--pull`.
 
 If files change during transfer, `rexec` repeats rsync until two snapshots agree. Exceeding `max_passes` exits `22` before the requested command starts. One local advisory lock covers convergence, synchronization, execution, and pulls for a workspace. A second run waits by default; `--no-wait` or `lock_wait = false` makes it fail with exit `21` instead.
 
 Exclusions are ordered, because rsync applies the first matching rule:
 
-1. the mandatory rules `.git/` and `.rexec/`, which no configuration can drop;
+1. the mandatory rules `.git` and `.rexec/`, which no configuration can drop;
 2. the built-in defaults `.venv/`, `__pycache__/`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `.tox/`, `.nox/`, `node_modules/`, `.DS_Store`;
 3. `[sync] exclude`, in the order written.
 
-`.git/` is mandatory because the worker side is an execution mirror rather than a clone. That is also why direct Git commands that need history, branches, or the index fail there by default: the mirror carries no Git metadata. `rexec` prints a warning before running an argv whose executable is `git`, and `rexec doctor` states the same limitation, but neither blocks the command — a context-free `git --version` is legitimate.
+`.git` is mandatory because the worker side is an execution mirror rather than a clone. The rule carries no trailing slash so that it matches both shapes a Git directory takes: in a `git worktree` checkout `.git` is a pointer file holding an absolute local path, not a directory, and a directory-only rule transferred it. No legitimate content is over-excluded, because Git refuses `.git` as a tracked path at any depth. A mirror created before that rule changed may still hold such a pointer file; it is inert, no later sync adds one, and `rexec clean` removes it with the rest of the mirror. The mandatory rule is also why direct Git commands that need history, branches, or the index fail there by default: the mirror carries no Git metadata. `rexec` prints a warning before running an argv whose executable is `git`, and `rexec doctor` states the same limitation, but neither blocks the command — a context-free `git --version` is legitimate.
 
 ### The opt-in Git context
 
@@ -341,7 +341,7 @@ A completed command's status is always returned as it is, including when it coll
 | `diagnostics.log` | Appended redacted debug diagnostics, correlated to history by `invocation_id`. |
 | `.gitignore` | `*`, written on first use, so the directory ignores itself. |
 
-The directory is created on the first logged invocation and never leaves the machine: `.rexec/` is a mandatory `rsync` exclusion alongside `.git/`, so no configuration can push it to the worker. Because the directory ignores itself, adding it never dirties `git status`.
+The directory is created on the first logged invocation and never leaves the machine: `.rexec/` is a mandatory `rsync` exclusion alongside `.git`, so no configuration can push it to the worker. Because the directory ignores itself, adding it never dirties `git status`.
 
 Each `history.jsonl` record carries these fields:
 
