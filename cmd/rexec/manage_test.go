@@ -357,6 +357,39 @@ func TestSetupCheckReportsDriftWithoutMutating(t *testing.T) {
 	}
 }
 
+// FR-014: a declared project requirement is drift on par with a missing tool
+// or package — `setup --check` must not print "converged" against a worker
+// where the project itself cannot run, and the remedy is a canary that proves
+// it was never handed to a shell.
+func TestSetupCheckReportsRequirementDrift(t *testing.T) {
+	p := newInproc(t)
+	canaryPath := filepath.Join(t.TempDir(), "remedy-executed")
+	p.rootConfig(t, "\n[project.requirements]\n\".venv\" = \"touch "+canaryPath+"\"\n")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	debianWorker(t)
+
+	if code := run([]string{"setup", "--check"}); code != statusCheckDrift {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want %d (check drift)\nstdout: %s\nstderr: %s", code, statusCheckDrift, stdout, stderr)
+	}
+	stdout, _ := p.output()
+	for _, want := range []string{".venv", "touch " + canaryPath, "drift"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("setup --check = %q, want a line containing %q", stdout, want)
+		}
+	}
+	if strings.Contains(stdout, "converged") {
+		t.Errorf("setup --check = %q, printed converged with a missing project requirement", stdout)
+	}
+	if strings.Contains(p.sshCommands(t), "touch "+canaryPath) {
+		t.Errorf("ssh log = %q, a configured remedy was sent to the worker", p.sshCommands(t))
+	}
+	if _, err := os.Stat(canaryPath); !os.IsNotExist(err) {
+		t.Fatalf("a configured remedy was executed (stat error: %v)", err)
+	}
+}
+
 func TestSetupCheckReportsConvergence(t *testing.T) {
 	p := newInproc(t)
 	p.rootConfig(t, "\n[provision.debian]\npackages = [\"rsync\"]\n")
@@ -427,6 +460,41 @@ func TestSetupUpgradeUpgradesOnlyDeclaredPackages(t *testing.T) {
 	privileged := commandsContaining(p.sshCommands(t), "apt-get")
 	if !strings.Contains(privileged, "--only-upgrade") || !strings.Contains(privileged, "rsync") {
 		t.Errorf("privileged commands = %q, want an --only-upgrade of the declared package", privileged)
+	}
+}
+
+// FR-014: a real `setup` still applies declared packages/tools normally, but
+// it never remedies a missing project requirement — it only reports one, and
+// the final verdict must say so rather than claim an unqualified "converged"
+// that packages/tools alone do not back up.
+func TestSetupAppliesWithMissingRequirementNeverExecutesRemedy(t *testing.T) {
+	p := newInproc(t)
+	canaryPath := filepath.Join(t.TempDir(), "remedy-executed")
+	p.rootConfig(t, "\n[tools]\ngo = \"1.26.5\"\n\n[project.requirements]\n\".venv\" = \"touch "+canaryPath+"\"\n")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	debianWorker(t)
+
+	if code := run([]string{"setup"}); code != statusSetupUnsatisfied {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want %d (requirement unsatisfied)\nstdout: %s\nstderr: %s",
+			code, statusSetupUnsatisfied, stdout, stderr)
+	}
+	if got := w.coldInstalls(); got != 1 {
+		t.Errorf("cold installs = %d, want 1 (the declared tool still applies)", got)
+	}
+	stdout, _ := p.output()
+	if !strings.Contains(stdout, ".venv") {
+		t.Errorf("setup = %q, want the missing requirement named", stdout)
+	}
+	if !strings.Contains(stdout, "remain missing") {
+		t.Errorf("setup = %q, want the qualified verdict naming the remaining requirement", stdout)
+	}
+	if strings.Contains(p.sshCommands(t), "touch "+canaryPath) {
+		t.Errorf("ssh log = %q, a configured remedy was sent to the worker", p.sshCommands(t))
+	}
+	if _, err := os.Stat(canaryPath); !os.IsNotExist(err) {
+		t.Fatalf("a configured remedy was executed (stat error: %v)", err)
 	}
 }
 

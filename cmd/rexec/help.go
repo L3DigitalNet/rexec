@@ -655,6 +655,20 @@ pass. After newly excluding a secret, run:
   rexec clean
 
 so that the next synchronization rebuilds the mirror without it.
+
+EXCLUDED DEPENDENCY DIRECTORIES ARE NEVER RECONSTITUTED
+
+  Directories such as .venv/ and node_modules/ are commonly excluded (see BUILT-IN
+  DEFAULTS above) because they are regenerable and large, not because the command that
+  needs them can do without them. Nothing on the worker regenerates an excluded
+  directory: it must exist there before a command that depends on it can run, so it has
+  to be created on the worker once, and created again after ` + "`rexec clean`" + ` removes it, since
+  clean deletes the whole mirror including anything built on the worker side.
+
+  Declare the paths a command depends on under [project.requirements] so their absence
+  is reported rather than discovered as a mid-run failure: ` + "`rexec doctor`" + ` and
+  ` + "`rexec setup --check`" + ` both probe every declared path and report it missing, alongside its
+  remedy text, without ever running that remedy for you.
 `)
 	return b.String()
 }

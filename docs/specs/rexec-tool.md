@@ -403,7 +403,7 @@ No secret values are part of `.rexec.toml`. SSH credentials remain owned by Open
 | FR-011 | Killed-transport completion-unknown integration | Not Started |
 | FR-012 | Pull file/directory/traversal/symlink contract | Not Started |
 | FR-013 | Command-plus-pull and pull-only status/reason contract | Not Started |
-| FR-014 | Project requirement/remedy non-execution contract | Not Started |
+| FR-014 | Project requirement/remedy non-execution contract (`TestDoctorDisplaysRemediesWithoutExecutingThem`, `TestSetupCheckReportsRequirementDrift`, `TestSetupAppliesWithMissingRequirementNeverExecutesRemedy` in `cmd/rexec/manage_test.go`) | Complete |
 | FR-015 | Help/doctor/direct-Git warning contract | Not Started |
 | FR-016 | Complete management CLI inventory and mutation boundaries | Not Started |
 | FR-017 | Cleanup impact/remedy reporting | Not Started |

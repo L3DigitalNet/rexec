@@ -1094,6 +1094,12 @@ type setupState struct {
 	missingTools []string
 	storage      storageReport
 	interactive  bool
+
+	// missingRequirements is probed with the same read-only rc.readiness() call
+	// doctorProject uses (FR-014). setup never remedies these — see setupApply —
+	// so this list is unchanged by an apply and reused verbatim afterward to
+	// decide whether the run may claim convergence.
+	missingRequirements []config.Requirement
 }
 
 // surveySetup gathers the complete picture without changing anything, so that
@@ -1147,6 +1153,19 @@ func (rc *runContext) surveySetup(
 		return setupState{}, err
 	}
 	state.storage = report
+
+	if len(rc.root.Project) > 0 {
+		present, err := rc.readiness(ctx, view)
+		if err != nil {
+			return setupState{}, err
+		}
+		for _, req := range rc.root.Project {
+			if !present[req.Path] {
+				state.missingRequirements = append(state.missingRequirements, req)
+			}
+		}
+	}
+
 	return state, nil
 }
 
@@ -1156,7 +1175,8 @@ func (s setupState) changesWorker() bool {
 	return len(s.plan.MissingPackages) > 0 ||
 		len(s.plan.UpgradePackages) > 0 ||
 		len(s.missingTools) > 0 ||
-		len(s.storage.orphans()) > 0
+		len(s.storage.orphans()) > 0 ||
+		len(s.missingRequirements) > 0
 }
 
 // print renders what setup would do, before it does it.
@@ -1180,6 +1200,17 @@ func (s setupState) print(w io.Writer, host string) {
 		formatKiB(s.storage.freeKiB), formatKiB(worker.MinFreeKiB))
 	if len(s.requirements.DebianPackages) > 0 && !s.packagesApply {
 		_, _ = fmt.Fprintf(w, "  declared [provision.debian] packages are not applicable to a %s worker\n", s.family)
+	}
+	// Requirements are probed, never installed by setup (FR-014, NG-002): unlike
+	// the sections above, this one never becomes something `setup` applies, so
+	// it stays missing across the apply below and must be reported here again.
+	for _, req := range s.missingRequirements {
+		if req.Remedy == "" {
+			_, _ = fmt.Fprintf(w, "  project requirement missing (probed, not installed by setup): %s\n", req.Path)
+			continue
+		}
+		_, _ = fmt.Fprintf(w, "  project requirement missing (probed, not installed by setup): %s — remedy: %s\n",
+			req.Path, req.Remedy)
 	}
 }
 
@@ -1267,6 +1298,18 @@ func (rc *runContext) setupApply(
 			return rc.fail(rec, reasonSetupUnsatisfied,
 				fmt.Errorf("%d declared requirement(s) remain unsatisfied on %s", unresolved, rc.root.Remote.Host))
 		}
+	}
+
+	// setup never remedies a project requirement (FR-014, NG-002), so a missing
+	// one survives every apply above untouched. An unqualified "converged" here
+	// would contradict the requirement lines state.print already showed, the
+	// same way doctor's summary distinguishes "ready" from a report that still
+	// lists a failed check.
+	if len(state.missingRequirements) > 0 {
+		fmt.Printf("%s is converged for packages and tools; %d project requirement(s) remain missing (see above)\n",
+			rc.root.Remote.Host, len(state.missingRequirements))
+		return rc.fail(rec, reasonSetupUnsatisfied, fmt.Errorf(
+			"%d project requirement(s) remain missing on %s", len(state.missingRequirements), rc.root.Remote.Host))
 	}
 
 	fmt.Printf("%s is converged\n", rc.root.Remote.Host)
