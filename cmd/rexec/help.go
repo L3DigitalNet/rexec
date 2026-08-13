@@ -247,7 +247,8 @@ PREREQUISITES
     port or key settings; it passes one validated destination operand to ssh.
   * Noninteractive key-based authentication: rexec connects with BatchMode=yes and will
     not answer a password prompt.
-  * rsync and a POSIX shell on both machines, and git locally.
+  * rsync and a POSIX shell on both machines, and git locally. Enabling [sync].git_context
+    additionally requires git on the worker; the managed worker baseline guarantees it.
   * A worker running the baseline this release was built against, with the pinned mise
     release %s. An older or newer worker is refused before anything is changed.
   * rexec doctor checks all of the above and reports exactly what is missing.
@@ -291,15 +292,16 @@ container itself is an operator procedure rather than a rexec one.
 Declared tools are converged, not probed. Each exact identity is installed once into the
 worker's shared immutable store under a worker-wide lock, validated, and published with a
 receipt; later invocations reuse it without taking that lock. Declared project requirements
-are probed only: setup never applies a remedy. If packages converge but a declared tool
-cannot be resolved, or a declared project requirement is still missing, setup exits %d and
-names it.
+are probed only: setup never applies a remedy. Any declared project requirement absent on
+the worker is drift: --check reports it and exits %d without mutating, the same as a
+missing package or tool. If packages converge but a declared tool cannot be resolved, or a
+declared project requirement is still missing, setup exits %d and names it.
 
 Setup is also the only mode that reclaims proven-orphan install residue, and it refuses to
 mutate the shared store when the worker reports less than the required free space.
 
 Declare the baseline with rexec config init, and read it with rexec help config.
-`, statusCheckDrift, statusSetupUnsatisfied)
+`, statusCheckDrift, statusCheckDrift, statusSetupUnsatisfied)
 }
 
 const helpDoctor = `usage: rexec doctor [-v|-vv]
@@ -332,7 +334,8 @@ held for the transfer, exactly as it is during a run.
   -v, -vv     Diagnostics on stderr at info and debug level.
 
 Prints the mirror path on the worker and the number of rsync passes it took to reach a
-quiescent tree.
+quiescent tree. With [sync].git_context enabled, sync also materializes and proves the
+Git context, exiting 22 if the proof fails, so a later rexec run pays no extra cost for it.
 `
 
 const helpPath = `usage: rexec path [-v|-vv]

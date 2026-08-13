@@ -10,6 +10,7 @@
 rexec [options] -- <command> [args...]
 rexec [options] --shell '<expression>'
 rexec <subcommand> [options]
+rexec help [topic]
 ```
 
 ## DESCRIPTION
@@ -24,7 +25,7 @@ This page describes the v0.2 hard cut. The normative contract is split between `
 
 - Run commands from inside a Git working tree. The repository root is the synchronization boundary and the location of the one configuration file; `help` and `--version` are the only forms that work outside a repository.
 - Configure the worker as the `rexec` destination in `~/.ssh/config`. `rexec` passes that single alias to OpenSSH as one destination argument and relies on SSH configuration for hostname, user, port, and key selection.
-- Install `git`, `rsync`, and `ssh` locally, and a POSIX shell plus `rsync` on the worker. Authentication must work noninteractively, because `rexec` always connects with `BatchMode=yes`.
+- Install `git`, `rsync`, and `ssh` locally, and a POSIX shell plus `rsync` on the worker. Enabling `[sync] git_context` additionally requires `git` on the worker; the managed worker baseline guarantees it (`docs/specs/rexec-worker-lxc.md` FR-001). Authentication must work noninteractively, because `rexec` always connects with `BatchMode=yes`.
 - Run a worker that satisfies `docs/specs/rexec-worker-lxc.md`, including the pinned mise release the client was built against. A worker reporting a different baseline, store, protocol, receipt, or layout schema, or a different mise release, is refused before anything is installed or changed.
 
 Run `rexec doctor` after installation or configuration changes to check the complete local, SSH, worker-baseline, layout, capacity, tool, package, and project baseline.
@@ -169,7 +170,7 @@ Each exact identity is installed once into the worker's shared immutable store u
 
 ## SYNCHRONIZATION AND WORKSPACE LAYOUT
 
-The local checkout is authoritative. Each invocation mirrors committed, modified, and untracked files; mirrors local deletions; preserves ordinary rsync metadata; and never transfers `.git/` or `.rexec/`. Files that exist only on the worker disappear on the next converged sync. Nothing created on the worker returns automatically — name each required output with `--pull`.
+The local checkout is authoritative. Each invocation mirrors committed, modified, and untracked files; mirrors local deletions; preserves ordinary rsync metadata; and never transfers `.git/` or `.rexec/` through this mirror. With `[sync] git_context` enabled, an allow-listed, sanitized subset of `.git/` (objects, refs, packed-refs, shallow, HEAD, index) is separately materialized as a read-only Git context; see `rexec help git-context`. Files that exist only on the worker disappear on the next converged sync. Nothing created on the worker returns automatically — name each required output with `--pull`.
 
 If files change during transfer, `rexec` repeats rsync until two snapshots agree. Exceeding `max_passes` exits `22` before the requested command starts. One local advisory lock covers convergence, synchronization, execution, and pulls for a workspace. A second run waits by default; `--no-wait` or `lock_wait = false` makes it fail with exit `21` instead.
 
@@ -273,7 +274,7 @@ The v0.1 execution-policy options are removed, along with the fallback switches 
 
 ### `rexec setup [--check|--upgrade]`
 
-Converge the worker to what this repository declares: `[provision.debian] packages` and `[tools]`. It is the only command permitted to install a system package. Packages are installed with typed non-interactive apt as separate argument values, never through a shell; Debian is the supported worker family and no other package manager is driven. Apply mode may run `sudo` on the worker and prompt on the terminal; `--check` never mutates and therefore never prompts, exiting `3` for drift and `0` when converged. `--upgrade` also upgrades already-installed declared packages. Setup is the only mode that reclaims proven-orphan install residue, and it refuses to mutate the shared store when the worker reports less than the required free space. Declared project requirements are probed only, never remedied by setup. If packages converge but a declared tool cannot be resolved, or a declared project requirement is still missing, setup exits `25` and names it.
+Converge the worker to what this repository declares: `[provision.debian] packages` and `[tools]`. It is the only command permitted to install a system package. Packages are installed with typed non-interactive apt as separate argument values, never through a shell; Debian is the supported worker family and no other package manager is driven. Apply mode may run `sudo` on the worker and prompt on the terminal; `--check` never mutates and therefore never prompts, exiting `3` for drift and `0` when converged. `--upgrade` also upgrades already-installed declared packages. Setup is the only mode that reclaims proven-orphan install residue, and it refuses to mutate the shared store when the worker reports less than the required free space. Declared project requirements are probed only, never remedied by setup. Any declared `[project.requirements]` path absent on the worker is drift: `--check` reports it and exits `3` without mutating, exactly as it does for a missing package or tool. If packages converge but a declared tool cannot be resolved, or a declared project requirement is still missing, setup exits `25` and names it.
 
 ### `rexec doctor`
 
@@ -281,7 +282,7 @@ Checks local `git`/`rsync`/`ssh`, the root configuration, reachability and nonin
 
 ### `rexec sync`
 
-Converges the declared tool environment and synchronizes the workspace without executing a command. It takes the normal workspace lock and prints the mirror path and convergence-pass count; `--no-wait` is supported.
+Converges the declared tool environment and synchronizes the workspace without executing a command. It takes the normal workspace lock and prints the mirror path and convergence-pass count; `--no-wait` is supported. With `[sync] git_context` enabled, `rexec sync` also materializes and proves the Git context, exiting `22` if the proof fails, so a later `rexec -- <command>` never pays for that materialization itself.
 
 ### `rexec path`
 
@@ -299,7 +300,7 @@ Removes the synchronized mirror. `--cache` removes this workspace's state beside
 
 ### `rexec help [topic]`
 
-Prints the built-in manual on stdout. `rexec --help` and `rexec -h` print the same overview, and `rexec <subcommand> --help` prints that subcommand's own page. Deep-dive topics are `config`, `tools`, `migrate`, `exclusions`, `git-context`, `parallel`, `caches`, `logging`, and `exit-codes` — for example `rexec help tools` for the declaration grammar, or `rexec help migrate` for the v0.1 migration. The manual is embedded in the binary, so it works with no repository, no network, and no documentation checkout.
+Prints the built-in manual on stdout. `rexec --help` and `rexec -h` print the same overview, and `rexec <subcommand> --help` prints that subcommand's own page — except `rexec help --help` and `rexec help -h`, which print the overview rather than a page for `help` itself. Deep-dive topics are `config`, `tools`, `migrate`, `exclusions`, `git-context`, `parallel`, `caches`, `logging`, and `exit-codes` — for example `rexec help tools` for the declaration grammar, or `rexec help migrate` for the v0.1 migration. The manual is embedded in the binary, so it works with no repository, no network, and no documentation checkout.
 
 ## ARTIFACT PULL
 
@@ -322,7 +323,7 @@ A pull failure after command success exits `24`. If the command already exited n
 | `3` | `rexec setup --check` found drift between declared and actual state. |
 | `20` | The worker was unreachable or incompatible before the command started. |
 | `21` | Client, configuration, workspace-lock, or pre-command control failure, or cancellation. |
-| `22` | Synchronization (rsync) failure; the command was not started. |
+| `22` | Synchronization or Git-context failure; the command was not started. |
 | `23` | Transport failure after the command may have started; completion is unknown. |
 | `24` | Artifact pull failure after a successful command. |
 | `25` | Package convergence succeeded but declared tools or project requirements remain unresolved. |
