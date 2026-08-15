@@ -15,7 +15,8 @@
 - Worker: worker (unprivileged Debian 13 on reference host) runs the v0.2 baseline additively atop the v0.1.3 toolchain; intentionally unchanged.
 - Worker (cont.): the existing baseline already supports git context (live-proven this session; worker git 2.47.3).
 - Baseline contents: pinned mise 2026.8.3, `store-v1` roots, manifest at `/opt/rexec/worker/manifest`; owning runbook in operations `.../rexec/`.
-- Worker addition 2026-08-15: `/mnt/pytesttmp` tmpfs (16g, 4M inodes, systemd `mnt-pytesttmp.mount`, boot-enabled) mirroring the workstation's verification-gate tmpfs; owned by operations `provision-toolchain.sh` § 7. Outside the rexec worker contract — the manifest and `worker-baseline.sh` are unchanged.
+- Worker addition 2026-08-15: `/mnt/pytesttmp` tmpfs (16g, 4M inodes, systemd `mnt-pytesttmp.mount`, boot-enabled) mirroring the workstation's verification-gate tmpfs; owned by operations `provision-toolchain.sh` § 8. Outside the rexec worker contract — the manifest and `worker-baseline.sh` are unchanged.
+- Worker addition 2026-08-15: SSH umask pinned to 0022 (`pam_umask.so umask=0022 nousergroups` in `/etc/pam.d/sshd`; operations `provision-toolchain.sh` § 7) so files created by remoted commands carry workstation-identical modes; Debian UPG relaxation to 0002 broke mode-asserting suites (664 vs 644). Also outside the worker contract.
 - Release channel: self-hosted release workflow (`.github/workflows/release.yml`), through tag `v0.3.0` (run 31726939222).
 - Rollback: prior v0.1.3 binary bytes and release sums captured; prior fleet configs Git-recoverable.
 - Worker rollback is the manifest-removal switch, proven live (EV-001).
