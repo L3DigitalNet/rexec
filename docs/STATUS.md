@@ -23,8 +23,9 @@
 - A fleet usage review of 1,421 telemetry records and 4,468 agent invocations is published at `docs/reviews/2026-08-26-rexec-fleet-usage-review.md`.
 - The review's source defect (git-context aborting on rsync exit 24) and diagnostic gaps 1-5, 7 were fixed 2026-08-26.
 - Version-alias 8 was also fixed 2026-08-26; recs 6/13, 8's history reader, and 9-12 landed 2026-08-26 too (26 commits, `rev-285..rev-356`).
-- Spec `docs/specs/rexec-tool.md` reached revision 0.7, governing mirror deletion: perishable exclusions (FR-025), nested-worktree purge (FR-026), and bounded single-recovery divergence (FR-027, ERR-011). FR-019 through FR-027 are implemented in the development build, unreleased.
-- Issues #9 (transport-killed run wedges the mirror), #10 (excluded-content-only orphan misreported as local instability), and #11 (sibling worktree content leaking into the mirror) are resolved in code, pending the v0.4.0 release.
+- Spec `docs/specs/rexec-tool.md` is at revision 0.7: perishable exclusions (FR-025), nested-worktree purge (FR-026), bounded recovery (FR-027, ERR-011).
+- FR-019 through FR-027 are implemented in the development build and unreleased.
+- Issues #9 (wedged mirror), #10 (orphan misreported as local churn), and #11 (sibling worktree leaking into the mirror) are resolved in code, pending v0.4.0.
 - Remaining owner-decision items (fleet rollout of the new optional keys, a possible v0.4.0 cut) are tracked in `docs/TODO.md`.
 - Observed economics: 68.5% of completed invocations run under five seconds at a 4.7:1 transport-to-work ratio, while the top 1% consume 72.1% of remote execution time.
 - The worker runs the v0.2 worker baseline (pinned mise 2026.8.3, store-v1); rollback is the manifest-removal switch per the operations runbook.
