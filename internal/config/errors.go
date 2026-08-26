@@ -56,7 +56,10 @@ const (
 	// synchronize files the repository has always withheld (FR-008, DR-001).
 	ReasonIgnoreFilePresent Reason = "config_rexecignore_present"
 
-	// ReasonHostMissing and ReasonHostUnsafe cover [remote].host.
+	// ReasonHostMissing and ReasonHostUnsafe cover [remote].host. Missing now
+	// means only "declared and left blank": an absent key takes the compiled
+	// DefaultRemoteHost, while a blank declaration is a half-finished edit that
+	// would otherwise route the invocation to a worker the file never named.
 	ReasonHostMissing Reason = "config_host_missing"
 	ReasonHostUnsafe  Reason = "config_host_unsafe"
 

@@ -64,6 +64,60 @@ type Root struct {
 	setKeys map[string]bool
 }
 
+// DefaultRemoteHost is the compiled default OpenSSH alias. Every adopting
+// repository so far declares this exact alias, so requiring it bought no safety
+// and cost every new repository a mandatory line; an alias that differs is
+// still declared explicitly and validated identically.
+const DefaultRemoteHost = "rexec"
+
+// DefaultDebianPackages is the worker baseline: the packages `rexec setup`
+// converges when a repository declares no list of its own, in this order.
+//
+// A declared [provision.debian].packages list replaces this default outright
+// rather than extending it. Merging was rejected because a repository that
+// deliberately narrows its worker to a short list could never express that
+// intent — the baseline would silently reappear underneath it.
+var DefaultDebianPackages = []string{
+	"rsync",
+	"git",
+	"git-lfs",
+	"make",
+	"build-essential",
+	"pkg-config",
+	"cmake",
+	"ninja-build",
+	"curl",
+	"ca-certificates",
+	"jq",
+	"sqlite3",
+	"unzip",
+	"zip",
+	"xz-utils",
+	"shellcheck",
+	"shfmt",
+	"ripgrep",
+	"python3-dev",
+	"python3-venv",
+	"libffi-dev",
+	"libssl-dev",
+	"zlib1g-dev",
+	"libbz2-dev",
+	"liblzma-dev",
+	"libsqlite3-dev",
+	"libreadline-dev",
+	"libyaml-dev",
+	"libjpeg-dev",
+	"libfreetype-dev",
+	"libpng-dev",
+	"libxml2-dev",
+	"libxslt1-dev",
+	"libpq-dev",
+	"default-libmysqlclient-dev",
+	"libopenblas-dev",
+	"liblapack-dev",
+	"gfortran",
+}
+
 // RemoteSection carries the only rexec-owned destination field. Endpoint
 // details (hostname, user, port, key) stay in OpenSSH configuration: rexec
 // passes the alias through as one argv element and parses none of it (IR-004).
@@ -205,10 +259,17 @@ func (r Requirement) Resolve(roots RemoteRoots) string {
 }
 
 // RootDefaults returns the compiled schema-1 defaults published by SPEC-IUFN
-// §18.2. Schema and host have no default: both are required declarations.
+// §18.2. Only schema has no default: it is the one required declaration, so a
+// document can never be interpreted without stating which schema it is.
+//
+// The Debian list is copied, not aliased: a caller that appends to the returned
+// Root's slice must not be able to grow the package-level baseline every other
+// load then inherits.
 func RootDefaults() Root {
 	return Root{
 		Schema: 0,
+		Remote: RemoteSection{Host: DefaultRemoteHost},
+		Debian: DebianPackages{Packages: append([]string(nil), DefaultDebianPackages...)},
 		SSH: SSHPolicy{
 			BatchMode:                  true,
 			ConnectTimeoutSeconds:      5,

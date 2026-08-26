@@ -379,9 +379,10 @@ func TestLoadRootRejections(t *testing.T) {
 			wantMessage: []string{"max_sync_passes", "[sync]"},
 		},
 		{
-			name:       "host missing",
-			files:      map[string]string{config.RootFileName: "schema = 1\n"},
-			wantReason: config.ReasonHostMissing,
+			name:        "host declared empty",
+			files:       map[string]string{config.RootFileName: "schema = 1\n[remote]\nhost = \"   \"\n"},
+			wantReason:  config.ReasonHostMissing,
+			wantMessage: []string{"remote.host"},
 		},
 		{
 			name:        "host that ssh would read as an option",
@@ -633,5 +634,93 @@ func TestLoadRootRejectsAMisspelledGitContextKey(t *testing.T) {
 	root := writeRoot(t, map[string]string{config.RootFileName: body})
 	if _, err := config.LoadRoot(root); err == nil {
 		t.Fatal("LoadRoot accepted a misspelled git_context key")
+	}
+}
+
+// The two compiled defaults added after the v0.2.0 cutover: an omitted
+// [remote].host and an omitted [provision.debian].packages must both produce a
+// usable configuration labelled as coming from a default, so that `config show`
+// stays honest about which values the repository actually chose.
+func TestLoadRootDefaultsHostAndDebianPackages(t *testing.T) {
+	t.Parallel()
+
+	root := writeRoot(t, map[string]string{config.RootFileName: fixture(t, "defaults-root.toml")})
+	cfg, err := config.LoadRoot(root)
+	if err != nil {
+		t.Fatalf("LoadRoot: %v", err)
+	}
+	if cfg.Remote.Host != config.DefaultRemoteHost {
+		t.Errorf("Remote.Host = %q, want the compiled default %q", cfg.Remote.Host, config.DefaultRemoteHost)
+	}
+	if !equalStrings(cfg.Debian.Packages, config.DefaultDebianPackages) {
+		t.Errorf("Debian.Packages = %v, want the compiled worker baseline", cfg.Debian.Packages)
+	}
+
+	got := effective(t, cfg)
+	for _, key := range []string{"remote.host", "provision.debian.packages"} {
+		if s := got[key]; s.Source != config.SourceDefault {
+			t.Errorf("Effective[%q].Source = %q, want %q", key, s.Source, config.SourceDefault)
+		}
+	}
+	if s := got["remote.host"]; s.Value != config.DefaultRemoteHost {
+		t.Errorf("Effective[remote.host] = %q, want %q", s.Value, config.DefaultRemoteHost)
+	}
+}
+
+// RootDefaults hands out a copy of the baseline: mutating one load's packages
+// must not grow the package-level slice every later load inherits.
+func TestRootDefaultsDoesNotAliasTheDebianBaseline(t *testing.T) {
+	t.Parallel()
+
+	first := config.RootDefaults()
+	first.Debian.Packages = append(first.Debian.Packages, "poisoned")
+	if len(config.RootDefaults().Debian.Packages) != len(config.DefaultDebianPackages) {
+		t.Error("RootDefaults aliases DefaultDebianPackages; an append leaked into the baseline")
+	}
+}
+
+// A declared package list replaces the compiled baseline outright. Merging
+// would make a deliberately narrowed worker impossible to express.
+func TestLoadRootDeclaredDebianPackagesReplaceTheDefault(t *testing.T) {
+	t.Parallel()
+
+	body := "schema = 1\n\n[provision.debian]\npackages = [\"rsync\", \"git\"]\n"
+	root := writeRoot(t, map[string]string{config.RootFileName: body})
+	cfg, err := config.LoadRoot(root)
+	if err != nil {
+		t.Fatalf("LoadRoot: %v", err)
+	}
+	if !equalStrings(cfg.Debian.Packages, []string{"rsync", "git"}) {
+		t.Errorf("Debian.Packages = %v, want exactly the declared list", cfg.Debian.Packages)
+	}
+	if s := effective(t, cfg)["provision.debian.packages"]; s.Source != config.SourceFile {
+		t.Errorf("Effective[provision.debian.packages].Source = %q, want %q", s.Source, config.SourceFile)
+	}
+
+	// An explicitly empty list is a declaration too: it converges nothing.
+	empty := writeRoot(t, map[string]string{config.RootFileName: "schema = 1\n\n[provision.debian]\npackages = []\n"})
+	emptyCfg, err := config.LoadRoot(empty)
+	if err != nil {
+		t.Fatalf("LoadRoot(empty packages): %v", err)
+	}
+	if len(emptyCfg.Debian.Packages) != 0 {
+		t.Errorf("Debian.Packages = %v, want the declared empty list", emptyCfg.Debian.Packages)
+	}
+}
+
+// A declared alias is validated exactly as before the default existed.
+func TestLoadRootDeclaredHostStillOverridesAndValidates(t *testing.T) {
+	t.Parallel()
+
+	root := writeRoot(t, map[string]string{config.RootFileName: "schema = 1\n[remote]\nhost = \"build-worker\"\n"})
+	cfg, err := config.LoadRoot(root)
+	if err != nil {
+		t.Fatalf("LoadRoot: %v", err)
+	}
+	if cfg.Remote.Host != "build-worker" {
+		t.Errorf("Remote.Host = %q, want the declared alias", cfg.Remote.Host)
+	}
+	if s := effective(t, cfg)["remote.host"]; s.Source != config.SourceFile {
+		t.Errorf("Effective[remote.host].Source = %q, want %q", s.Source, config.SourceFile)
 	}
 }

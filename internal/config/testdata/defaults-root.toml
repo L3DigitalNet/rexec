@@ -1,0 +1,4 @@
+# The smallest accepted schema-1 document. `schema` is the only required
+# declaration, so every other effective value in this fixture must come from a
+# compiled default -- including remote.host and the Debian worker baseline.
+schema = 1

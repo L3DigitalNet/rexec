@@ -1,6 +1,6 @@
-# The smallest accepted schema-1 document: schema plus the SSH alias. Every
-# other effective value must come from a compiled default, which is what the
-# effective-output test asserts.
+# A schema-1 document that declares the SSH alias explicitly, so the
+# effective-output test can pin the "file" source for a value that also has a
+# compiled default. See defaults-root.toml for the smallest accepted document.
 schema = 1
 
 [remote]

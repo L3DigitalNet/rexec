@@ -285,11 +285,18 @@ func applySchema(cfg *Root, raw rawRoot) error {
 }
 
 func applyRemote(cfg *Root, raw rawRoot) error {
-	if raw.Remote == nil || raw.Remote.Host == nil || strings.TrimSpace(*raw.Remote.Host) == "" {
-		return errorf(ReasonHostMissing, "remote.host",
-			"remote.host is required and names the OpenSSH alias of the worker")
+	if raw.Remote == nil || raw.Remote.Host == nil {
+		// Absent means the compiled default alias, already in cfg. An empty or
+		// blank string below is a different case: it is a declaration the
+		// author made and then failed to fill in, and defaulting it would send
+		// the invocation to a worker the file never named.
+		return nil
 	}
 	host := *raw.Remote.Host
+	if strings.TrimSpace(host) == "" {
+		return errorf(ReasonHostMissing, "remote.host",
+			"remote.host is declared empty; name the OpenSSH alias of the worker or remove the key to use the compiled default %q", DefaultRemoteHost)
+	}
 	// An alias reaches ssh as one destination argv element. A leading "-" would
 	// be read as an option (a "-oProxyCommand=..." alias is remote code
 	// execution), and whitespace or control characters would split or corrupt
@@ -394,7 +401,10 @@ func applyOperational(cfg *Root, raw rawRoot) error {
 		}
 	}
 
-	if raw.Provision != nil && raw.Provision.Debian != nil {
+	// A nil slice means the key was absent, so the compiled baseline in cfg
+	// stands. A declared list — including an explicitly empty one — replaces it
+	// entirely, which is how a repository says "converge nothing".
+	if raw.Provision != nil && raw.Provision.Debian != nil && raw.Provision.Debian.Packages != nil {
 		for _, pkg := range raw.Provision.Debian.Packages {
 			if strings.TrimSpace(pkg) == "" || strings.HasPrefix(pkg, "-") || strings.ContainsAny(pkg, " \t\n\r\x00") {
 				return errorf(ReasonValueOutOfRange, "provision.debian.packages",
