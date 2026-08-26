@@ -31,6 +31,10 @@ func requireRsync(t *testing.T) {
 // localSyncer wires a Syncer between two real directories with no remote host.
 func localSyncer(t *testing.T, local, remote string) *Syncer {
 	t.Helper()
+	// Exclude assembly discovers nested worktrees and is fail-closed, so the
+	// source of a transfer must be a real repository — which is what rexec
+	// always synchronizes anyway.
+	initRepoAt(t, local)
 	excludes, err := BuildExcludes(local, []string{"config-excluded/"})
 	if err != nil {
 		t.Fatalf("BuildExcludes: %v", err)
@@ -62,7 +66,7 @@ func TestIntegrationMirrorsTreeAndHonoursExcludes(t *testing.T) {
 	t.Parallel()
 	requireRsync(t)
 
-	local, remote := t.TempDir(), t.TempDir()
+	local, remote := tempRepo(t), t.TempDir()
 	writeFile(t, filepath.Join(local, "src", "main.go"), "package main\n")
 	writeFile(t, filepath.Join(local, "untracked.txt"), "untracked\n")  // AC-01
 	writeFile(t, filepath.Join(local, "build", "generated.o"), "obj\n") // §9.3: kept
@@ -103,7 +107,7 @@ func TestIntegrationPropagatesDeletions(t *testing.T) {
 	t.Parallel()
 	requireRsync(t)
 
-	local, remote := t.TempDir(), t.TempDir()
+	local, remote := tempRepo(t), t.TempDir()
 	writeFile(t, filepath.Join(local, "keep.txt"), "keep\n")
 	writeFile(t, filepath.Join(local, "gone", "doomed.txt"), "bye\n")
 
@@ -130,7 +134,7 @@ func TestIntegrationRemovesRemoteOnlyFiles(t *testing.T) {
 	t.Parallel()
 	requireRsync(t)
 
-	local, remote := t.TempDir(), t.TempDir()
+	local, remote := tempRepo(t), t.TempDir()
 	writeFile(t, filepath.Join(local, "a.txt"), "a\n")
 	writeFile(t, filepath.Join(remote, "stray.txt"), "stray\n")
 
@@ -144,7 +148,7 @@ func TestIntegrationPreservesSymlinksAndExecutableBits(t *testing.T) {
 	t.Parallel()
 	requireRsync(t)
 
-	local, remote := t.TempDir(), t.TempDir()
+	local, remote := tempRepo(t), t.TempDir()
 	writeFile(t, filepath.Join(local, "run.sh"), "#!/bin/sh\n")
 	if err := os.Chmod(filepath.Join(local, "run.sh"), 0o700); err != nil { // #nosec G302 -- test script needs the exec bit to verify executable-bit preservation.
 		t.Fatalf("chmod: %v", err)
@@ -179,7 +183,7 @@ func TestIntegrationConvergesAfterMidSyncWrite(t *testing.T) {
 	t.Parallel()
 	requireRsync(t)
 
-	local, remote := t.TempDir(), t.TempDir()
+	local, remote := tempRepo(t), t.TempDir()
 	writeFile(t, filepath.Join(local, "a.txt"), "a\n")
 
 	s := localSyncer(t, local, remote)
@@ -208,7 +212,7 @@ func TestIntegrationUnstableTreeFails(t *testing.T) {
 	t.Parallel()
 	requireRsync(t)
 
-	local, remote := t.TempDir(), t.TempDir()
+	local, remote := tempRepo(t), t.TempDir()
 	writeFile(t, filepath.Join(local, "a.txt"), "a\n")
 
 	s := localSyncer(t, local, remote)
@@ -256,7 +260,7 @@ func TestIntegrationPullFilesAndDirectories(t *testing.T) {
 	t.Parallel()
 	requireRsync(t)
 
-	local, remote := t.TempDir(), t.TempDir()
+	local, remote := tempRepo(t), t.TempDir()
 	writeFile(t, filepath.Join(remote, "dist", "pkg.whl"), "wheel\n")
 	writeFile(t, filepath.Join(remote, "dist", "sub", "extra.txt"), "extra\n")
 	writeFile(t, filepath.Join(remote, "reports", "coverage.xml"), "<coverage/>\n")
@@ -282,7 +286,7 @@ func TestIntegrationPullDoesNotDeleteLocalFiles(t *testing.T) {
 	t.Parallel()
 	requireRsync(t)
 
-	local, remote := t.TempDir(), t.TempDir()
+	local, remote := tempRepo(t), t.TempDir()
 	writeFile(t, filepath.Join(remote, "dist", "pkg.whl"), "wheel\n")
 	writeFile(t, filepath.Join(local, "dist", "local-only.txt"), "mine\n")
 
@@ -297,7 +301,7 @@ func TestIntegrationPullMissingArtifactFails(t *testing.T) {
 	t.Parallel()
 	requireRsync(t)
 
-	local, remote := t.TempDir(), t.TempDir()
+	local, remote := tempRepo(t), t.TempDir()
 	writeFile(t, filepath.Join(remote, "present.txt"), "here\n")
 
 	err := localSyncer(t, local, remote).Pull(t.Context(), []string{"absent.txt", "present.txt"}, "")
@@ -311,7 +315,7 @@ func TestIntegrationPullMissingArtifactFails(t *testing.T) {
 func TestNewAssemblesExcludesFromConfig(t *testing.T) {
 	t.Parallel()
 
-	root := t.TempDir()
+	root := tempRepo(t)
 	writeFile(t, filepath.Join(root, IgnoreFileName), "scratch/\n")
 
 	cfg := config.Defaults()
@@ -334,7 +338,7 @@ func TestNewAssemblesExcludesFromConfig(t *testing.T) {
 func TestNewPropagatesExcludeFailure(t *testing.T) {
 	t.Parallel()
 
-	root := t.TempDir()
+	root := tempRepo(t)
 	if err := os.Mkdir(filepath.Join(root, IgnoreFileName), 0o700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
@@ -351,7 +355,7 @@ func TestNewPropagatesExcludeFailure(t *testing.T) {
 func TestIntegrationRootSyncerWithholdsRecordsAndIgnoresLegacyIgnoreFile(t *testing.T) {
 	requireRsync(t)
 
-	local, remote := t.TempDir(), t.TempDir()
+	local, remote := tempRepo(t), t.TempDir()
 	writeFile(t, filepath.Join(local, "src", "main.go"), "package main")
 	writeFile(t, filepath.Join(local, ".git", "HEAD"), "ref: refs/heads/main")
 	writeFile(t, filepath.Join(local, ".rexec", "history.jsonl"), "{}")
@@ -362,7 +366,10 @@ func TestIntegrationRootSyncerWithholdsRecordsAndIgnoresLegacyIgnoreFile(t *test
 	writeFile(t, filepath.Join(local, ".rexecignore"), "src/\n")
 
 	root := config.Root{Sync: config.SyncPolicy{Exclude: []string{"config-excluded/"}, MaxPasses: 3}}
-	syncer := NewRoot(root, local, remote, nil)
+	syncer, err := NewRoot(root, local, remote, nil)
+	if err != nil {
+		t.Fatalf("NewRoot: %v", err)
+	}
 	syncer.Stderr = os.Stderr
 
 	if _, err := syncer.Converge(context.Background()); err != nil {
@@ -381,12 +388,15 @@ func TestIntegrationRootSyncerWithholdsRecordsAndIgnoresLegacyIgnoreFile(t *test
 func TestIntegrationRootSyncerMirrorsSavedEditsAndDeletions(t *testing.T) {
 	requireRsync(t)
 
-	local, remote := t.TempDir(), t.TempDir()
+	local, remote := tempRepo(t), t.TempDir()
 	writeFile(t, filepath.Join(local, "tracked.txt"), "v1")
 	writeFile(t, filepath.Join(local, "untracked.txt"), "never committed")
 
 	root := config.Root{Sync: config.SyncPolicy{MaxPasses: 3}}
-	syncer := NewRoot(root, local, remote, nil)
+	syncer, err := NewRoot(root, local, remote, nil)
+	if err != nil {
+		t.Fatalf("NewRoot: %v", err)
+	}
 	syncer.Stderr = os.Stderr
 
 	if _, err := syncer.Converge(context.Background()); err != nil {
@@ -430,10 +440,14 @@ func TestIntegrationNestedWorktreeIsNotMirrored(t *testing.T) {
 	}
 
 	remote := t.TempDir()
+	excludes, err := BuildRootExcludes(local, config.SyncPolicy{})
+	if err != nil {
+		t.Fatalf("BuildRootExcludes: %v", err)
+	}
 	s := &Syncer{
 		LocalRoot:      local,
 		RemoteWorktree: remote,
-		Excludes:       BuildRootExcludes(local, config.SyncPolicy{}),
+		Excludes:       excludes,
 		MaxPasses:      3,
 		Stderr:         os.Stderr,
 	}

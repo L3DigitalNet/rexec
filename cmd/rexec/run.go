@@ -184,7 +184,14 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 		return rc.fail(rec, reasonWorkerUnavailable, err)
 	}
 
-	syncer := sync.NewRoot(rc.root, rc.ws.Root, paths.worktree, rc.remoteShell())
+	syncer, err := sync.NewRoot(rc.root, rc.ws.Root, paths.worktree, rc.remoteShell())
+	if err != nil {
+		// Fail closed before any transfer: with nested-worktree discovery
+		// unanswered rexec cannot tell whether a sibling worktree would be
+		// mirrored into this workspace, and mirroring one is the defect the
+		// discovery exists to prevent (FR-021, OQ-003).
+		return rc.fail(rec, reasonClientConfig, err)
+	}
 	syncer.ResolveRemotePath = rc.client.ResolveUnderRoot
 	syncer.Stderr = os.Stderr
 	logNestedWorktrees(syncer)

@@ -74,8 +74,8 @@ func MandatoryExcludes() []string {
 // mirrored as content of the parent workspace: it churns under convergence and
 // strands directories the mirror can no longer reconcile (issue #11, fleet
 // usage review 2026-08-26 rec 11). Discovery is local and needs no
-// configuration; see [workspace.NestedWorktrees] for its degradation policy,
-// which is to withhold nothing rather than to fail the run.
+// configuration; see [workspace.NestedWorktrees] for what it treats as an
+// answerable repository.
 //
 // Each pattern carries a leading slash, which in rsync's filter syntax anchors
 // it to the transfer root. Without it rsync matches the pattern against the end
@@ -83,16 +83,23 @@ func MandatoryExcludes() []string {
 // called `.claude/worktrees/leg-a` inside a test corpus, say — would be
 // withheld too, and the developer would see tracked content silently missing
 // from the mirror.
-func NestedWorktreeExcludes(repoRoot string) []string {
-	nested := workspace.NestedWorktrees(repoRoot)
+//
+// It fails rather than returning an empty list when discovery fails, so an
+// unanswerable `git worktree list` stops the invocation before the mirror is
+// built instead of quietly mirroring a sibling checkout (FR-021, OQ-003).
+func NestedWorktreeExcludes(repoRoot string) ([]string, error) {
+	nested, err := workspace.NestedWorktrees(repoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("sync: discover nested worktrees: %w", err)
+	}
 	if len(nested) == 0 {
-		return nil
+		return nil, nil
 	}
 	patterns := make([]string, 0, len(nested))
 	for _, rel := range nested {
 		patterns = append(patterns, "/"+rel)
 	}
-	return patterns
+	return patterns, nil
 }
 
 // mandatoryExcludes is the single seam through which both [BuildExcludes] and
@@ -103,8 +110,17 @@ func NestedWorktreeExcludes(repoRoot string) []string {
 // one, and a rule present in only one of them would make consecutive commands
 // disagree about the mirror's contents — each pass deleting or restoring what
 // the other wrote. Add a mandatory rule here, never in one caller.
-func mandatoryExcludes(repoRoot string) []string {
-	return append(MandatoryExcludes(), NestedWorktreeExcludes(repoRoot)...)
+//
+// The nested-worktree patterns come back separately as well, so a caller that
+// must report them — the Syncer constructors, for the log line — does not run
+// `git worktree list` a second time and risk naming a different set from the
+// one rsync was given.
+func mandatoryExcludes(repoRoot string) (all, nested []string, err error) {
+	nested, err = NestedWorktreeExcludes(repoRoot)
+	if err != nil {
+		return nil, nil, err
+	}
+	return append(MandatoryExcludes(), nested...), nested, nil
 }
 
 // IgnoreFileName is the optional repository-root file holding project-specific
@@ -159,9 +175,19 @@ func DefaultExcludes() []string {
 // [MandatoryExclude] now carries the slash-less form for every invocation, so
 // there is one rule rather than two variants that can drift apart. policy is
 // still the parameter because `[sync].exclude` comes from it.
-func BuildRootExcludes(repoRoot string, policy config.SyncPolicy) []string {
+func BuildRootExcludes(repoRoot string, policy config.SyncPolicy) ([]string, error) {
+	mandatory, _, err := mandatoryExcludes(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	return rootExcludesFrom(mandatory, policy), nil
+}
+
+// rootExcludesFrom is the schema-1 assembly with the mandatory group already
+// resolved, so [BuildRootExcludes] and [NewRoot] share one discovery pass and
+// cannot produce different lists for the same repository.
+func rootExcludesFrom(mandatory []string, policy config.SyncPolicy) []string {
 	defaults := DefaultExcludes()
-	mandatory := mandatoryExcludes(repoRoot)
 	excludes := make([]string, 0, len(defaults)+len(policy.Exclude)+len(mandatory))
 	excludes = append(excludes, mandatory...)
 	excludes = append(excludes, defaults...)
@@ -191,7 +217,10 @@ func BuildRootExcludes(repoRoot string, policy config.SyncPolicy) []string {
 // synchronizes with the rest of the tree unless a rule excludes it (spec §9.4).
 func BuildExcludes(repoRoot string, cfgExcludes []string) ([]string, error) {
 	defaults := DefaultExcludes()
-	mandatory := mandatoryExcludes(repoRoot)
+	mandatory, _, err := mandatoryExcludes(repoRoot)
+	if err != nil {
+		return nil, err
+	}
 	excludes := make([]string, 0, len(defaults)+len(cfgExcludes)+len(mandatory)+8)
 	excludes = append(excludes, mandatory...)
 	excludes = append(excludes, defaults...)

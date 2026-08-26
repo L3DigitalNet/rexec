@@ -104,10 +104,14 @@ func gitFixture(t *testing.T) (root, home string) {
 func materialize(t *testing.T, local, remote string, gc GitContext) {
 	t.Helper()
 
+	excludes, err := BuildRootExcludes(local, config.SyncPolicy{GitContext: true})
+	if err != nil {
+		t.Fatalf("BuildRootExcludes: %v", err)
+	}
 	s := &Syncer{
 		LocalRoot:      local,
 		RemoteWorktree: remote,
-		Excludes:       BuildRootExcludes(local, config.SyncPolicy{GitContext: true}),
+		Excludes:       excludes,
 		MaxPasses:      3,
 		Stderr:         os.Stderr,
 	}
@@ -169,7 +173,11 @@ func TestIntegrationGitContextWithholdsConfigAndHooks(t *testing.T) {
 	// Deliberately not calling materialize: the generated config is written
 	// separately in production, so what PushGitContext alone leaves behind is
 	// what this test must inspect.
-	s := &Syncer{LocalRoot: local, RemoteWorktree: remote, Excludes: BuildRootExcludes(local, config.SyncPolicy{GitContext: true}), Stderr: os.Stderr}
+	excludes, err := BuildRootExcludes(local, config.SyncPolicy{GitContext: true})
+	if err != nil {
+		t.Fatalf("BuildRootExcludes: %v", err)
+	}
+	s := &Syncer{LocalRoot: local, RemoteWorktree: remote, Excludes: excludes, Stderr: os.Stderr}
 	if err := s.PushGitContext(t.Context(), gc); err != nil {
 		t.Fatalf("PushGitContext: %v", err)
 	}
@@ -281,10 +289,14 @@ func TestIntegrationMirrorPassPreservesTheGitContext(t *testing.T) {
 
 	// A second full mirror pass, after the context is in place, is the case
 	// that regresses.
+	excludes, err := BuildRootExcludes(checkout, config.SyncPolicy{GitContext: true})
+	if err != nil {
+		t.Fatalf("BuildRootExcludes: %v", err)
+	}
 	s := &Syncer{
 		LocalRoot:      checkout,
 		RemoteWorktree: remote,
-		Excludes:       BuildRootExcludes(checkout, config.SyncPolicy{GitContext: true}),
+		Excludes:       excludes,
 		MaxPasses:      3,
 		Stderr:         os.Stderr,
 	}
@@ -319,10 +331,14 @@ func TestIntegrationDefaultSyncSendsNoGitMetadata(t *testing.T) {
 	for name, checkout := range map[string]string{"ordinary checkout": main, "worktree checkout": worktree} {
 		t.Run(name, func(t *testing.T) {
 			remote := t.TempDir()
+			excludes, err := BuildRootExcludes(checkout, config.SyncPolicy{})
+			if err != nil {
+				t.Fatalf("BuildRootExcludes: %v", err)
+			}
 			s := &Syncer{
 				LocalRoot:      checkout,
 				RemoteWorktree: remote,
-				Excludes:       BuildRootExcludes(checkout, config.SyncPolicy{}),
+				Excludes:       excludes,
 				MaxPasses:      3,
 				Stderr:         os.Stderr,
 			}
@@ -389,8 +405,15 @@ func TestDiscoverGitContextRejectsAlternates(t *testing.T) {
 func TestBuildRootExcludesDoesNotVaryWithGitContext(t *testing.T) {
 	t.Parallel()
 
-	off := BuildRootExcludes(t.TempDir(), config.SyncPolicy{Exclude: []string{"reports/"}})
-	on := BuildRootExcludes(t.TempDir(), config.SyncPolicy{Exclude: []string{"reports/"}, GitContext: true})
+	repo := tempRepo(t)
+	off, err := BuildRootExcludes(repo, config.SyncPolicy{Exclude: []string{"reports/"}})
+	if err != nil {
+		t.Fatalf("BuildRootExcludes: %v", err)
+	}
+	on, err := BuildRootExcludes(repo, config.SyncPolicy{Exclude: []string{"reports/"}, GitContext: true})
+	if err != nil {
+		t.Fatalf("BuildRootExcludes: %v", err)
+	}
 
 	want := append(MandatoryExcludes(), DefaultExcludes()...)
 	want = append(want, "reports/")

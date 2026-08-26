@@ -12,8 +12,9 @@ package workspace
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
-	"log/slog"
+	"io/fs"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -143,32 +144,37 @@ func ID(sourceHostname, canonicalRoot string) string {
 // convergence and can strand stale directories in the mirror (issue #11, fleet
 // usage review 2026-08-26 rec 11). Callers use this list to withhold them.
 //
-// Never raises for a repository this cannot be enumerated in — degrades to nil
-// with a warning through slog, so a `git worktree list` failure (an old Git, a
-// broken administrative directory, a repository being reconfigured) cannot make
-// rexec unrunnable. The consequence of degrading is a fatter mirror, never a
-// disclosure: the mandatory `.git` exclusion is assembled separately and does
-// not depend on this call.
+// Discovery is fail-closed: a `git worktree list` that cannot answer — an old
+// Git, an unreadable administrative directory, a repository mid-reconfiguration
+// — returns an error naming the Git failure, and the invocation must stop
+// before the remote command starts (FR-021, OQ-003). Degrading to "no
+// exclusions" was rejected: it silently reinstates the leak this function
+// exists to prevent, mirroring a sibling worktree's whole checkout into the
+// parent workspace at exactly the moment nobody is watching for it (issue #11).
 //
 // The root is canonicalized here as well as in [Discover], even though callers
 // normally pass Discover's output: every reported worktree path is resolved
 // before the containment test, and comparing a resolved path against an
 // unresolved root would classify a nested worktree as external and silently
 // reinstate the leak.
-func NestedWorktrees(root string) []string {
+func NestedWorktrees(root string) ([]string, error) {
 	canonicalRoot, err := canonicalize(root)
 	if err != nil {
-		slog.Warn("canonicalizing the repository root for worktree discovery failed; nested worktrees will be synchronized as ordinary directories",
-			"root", root, "error", err)
-		return nil
+		return nil, fmt.Errorf("workspace: canonicalize repository root %q for worktree discovery: %w", root, err)
 	}
 
 	cmd := exec.Command("git", "-C", canonicalRoot, "worktree", "list", "--porcelain", "-z") // #nosec G204 -- canonicalRoot is a resolved local path, passed as an argument rather than through a shell.
 	out, err := cmd.Output()
 	if err != nil {
-		slog.Warn("listing linked worktrees failed; nested worktrees will be synchronized as ordinary directories",
-			"root", canonicalRoot, "error", err)
-		return nil
+		// Git writes the actual reason to standard error, which Output captures
+		// in an *exec.ExitError but drops from its Error() text; without it the
+		// user sees only "exit status 128" for anything from a corrupt
+		// administrative file to a Git too old for --porcelain -z.
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+			return nil, fmt.Errorf("workspace: git worktree list in %q failed: %w: %s", canonicalRoot, err, strings.TrimSpace(string(exitErr.Stderr)))
+		}
+		return nil, fmt.Errorf("workspace: git worktree list in %q failed: %w", canonicalRoot, err)
 	}
 
 	var nested []string
@@ -181,34 +187,52 @@ func NestedWorktrees(root string) []string {
 		if !ok {
 			continue
 		}
-		rel, ok := relativeUnder(canonicalRoot, path)
+		rel, ok, err := relativeUnder(canonicalRoot, path)
+		if err != nil {
+			return nil, fmt.Errorf("workspace: locate linked worktree %q reported by git in %q: %w", path, canonicalRoot, err)
+		}
 		if !ok {
 			continue
 		}
 		nested = append(nested, rel)
 	}
 	slices.Sort(nested)
-	return slices.Compact(nested)
+	return slices.Compact(nested), nil
 }
 
 // relativeUnder canonicalizes worktreePath and reports its path relative to
 // canonicalRoot, with a trailing slash, when it lies strictly below the root.
 //
 // The main checkout (equal to the root) and every worktree outside the root
-// return false, as does a path that no longer resolves: `git worktree list`
-// reports prunable entries whose directory has been deleted, and an exclude
-// for a directory that does not exist would be noise in the rsync filter.
-func relativeUnder(canonicalRoot, worktreePath string) (string, bool) {
+// report false without an error: neither can be mirrored as content of this
+// workspace.
+//
+// A path that has been deleted is the one resolution failure treated as
+// "not nested" rather than as an error. `git worktree list` keeps reporting
+// prunable entries after their directory is gone, and a directory that does not
+// exist cannot reach the mirror — failing the invocation over one would make
+// every run in a repository with a stale worktree entry unrunnable. Every other
+// resolution failure (a permission denied on a path component, an ELOOP) is
+// returned, because it leaves containment genuinely unknown, and an unknown
+// containment must stop the run rather than default to "synchronize it"
+// (FR-021, OQ-003).
+func relativeUnder(canonicalRoot, worktreePath string) (string, bool, error) {
 	canonical, err := canonicalize(worktreePath)
 	if err != nil {
-		return "", false
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, err
 	}
 	rel, err := filepath.Rel(canonicalRoot, canonical)
-	if err != nil || rel == "." || rel == "" {
-		return "", false
+	if err != nil {
+		return "", false, err
+	}
+	if rel == "." || rel == "" {
+		return "", false, nil
 	}
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", false
+		return "", false, nil
 	}
-	return filepath.ToSlash(rel) + "/", true
+	return filepath.ToSlash(rel) + "/", true, nil
 }

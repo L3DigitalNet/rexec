@@ -376,7 +376,12 @@ func cmdSyncTarget(ctx context.Context, inv targetInvocation) (int, error) {
 			return rc.fail(rec, reasonWorkerUnavailable, err)
 		}
 
-		syncer := sync.NewRoot(rc.root, rc.ws.Root, view.worktree, rc.remoteShell())
+		// Fail closed exactly as the run path does, so `rexec sync` and
+		// `rexec run` never disagree about what belongs in the mirror.
+		syncer, err := sync.NewRoot(rc.root, rc.ws.Root, view.worktree, rc.remoteShell())
+		if err != nil {
+			return rc.fail(rec, reasonClientConfig, err)
+		}
 		syncer.ResolveRemotePath = rc.client.ResolveUnderRoot
 		syncer.Stderr = os.Stderr
 		logNestedWorktrees(syncer)

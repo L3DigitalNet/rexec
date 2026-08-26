@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/L3DigitalNet/remote-execution/internal/config"
@@ -271,7 +272,10 @@ func TestNestedWorktreesReportsWorktreesInsideRoot(t *testing.T) {
 	gitIn(t, home, root, "worktree", "add", "--quiet", "-b", "leg-a", ".claude/worktrees/leg-a")
 	gitIn(t, home, root, "worktree", "add", "--quiet", "-b", "leg-b", ".workflow/worktrees/leg-b")
 
-	got := NestedWorktrees(root)
+	got, err := NestedWorktrees(root)
+	if err != nil {
+		t.Fatalf("NestedWorktrees: %v", err)
+	}
 	want := []string{".claude/worktrees/leg-a/", ".workflow/worktrees/leg-b/"}
 	if !slices.Equal(got, want) {
 		t.Errorf("NestedWorktrees(%q) = %q, want %q", root, got, want)
@@ -285,15 +289,53 @@ func TestNestedWorktreesOmitsTheMainCheckoutAndExternalWorktrees(t *testing.T) {
 	outside := filepath.Join(t.TempDir(), "sibling")
 	gitIn(t, home, root, "worktree", "add", "--quiet", "-b", "sibling", outside)
 
-	if got := NestedWorktrees(root); len(got) != 0 {
+	got, err := NestedWorktrees(root)
+	if err != nil {
+		t.Fatalf("NestedWorktrees: %v", err)
+	}
+	if len(got) != 0 {
 		t.Errorf("NestedWorktrees(%q) = %q, want none: the main checkout and an external worktree are both outside the mirror's scope", root, got)
 	}
 }
 
-// Discovery degrades instead of failing: rexec must stay runnable where
-// `git worktree list` cannot answer, at the cost of a fatter mirror only.
-func TestNestedWorktreesDegradesOutsideARepository(t *testing.T) {
-	if got := NestedWorktrees(t.TempDir()); got != nil {
-		t.Errorf("NestedWorktrees outside a repository = %q, want nil", got)
+// Discovery is fail-closed (FR-021, OQ-003): returning "no nested worktrees"
+// when Git cannot answer would reinstate the leak precisely where the caller
+// has no way to notice it, so the error must reach the caller and the message
+// must name Git's own complaint rather than a bare exit status.
+func TestNestedWorktreesFailsClosedWhenGitCannotAnswer(t *testing.T) {
+	dir := t.TempDir()
+
+	got, err := NestedWorktrees(dir)
+	if err == nil {
+		t.Fatalf("NestedWorktrees(%q) = %q, nil error; want a failure outside a repository", dir, got)
+	}
+	if got != nil {
+		t.Errorf("NestedWorktrees returned %q alongside its error; a partial list must never be used", got)
+	}
+	if !strings.Contains(err.Error(), "git worktree list") || !strings.Contains(err.Error(), dir) {
+		t.Errorf("error %q names neither the failing command nor the repository", err)
+	}
+	if !strings.Contains(err.Error(), "not a git repository") {
+		t.Errorf("error %q drops git's own diagnostic, leaving only an exit status to act on", err)
+	}
+}
+
+// A worktree whose directory has been deleted keeps appearing in
+// `git worktree list` until someone prunes it. It cannot reach the mirror, so
+// it is the one resolution failure that must not stop the run — otherwise a
+// stale administrative entry would make the repository unrunnable.
+func TestNestedWorktreesSkipsAPrunableEntry(t *testing.T) {
+	root, home := worktreeFixture(t)
+	gitIn(t, home, root, "worktree", "add", "--quiet", "-b", "gone", ".claude/worktrees/gone")
+	if err := os.RemoveAll(filepath.Join(root, ".claude", "worktrees", "gone")); err != nil {
+		t.Fatalf("remove worktree directory: %v", err)
+	}
+
+	got, err := NestedWorktrees(root)
+	if err != nil {
+		t.Fatalf("NestedWorktrees over a prunable entry: %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("NestedWorktrees = %q, want none for a deleted worktree directory", got)
 	}
 }

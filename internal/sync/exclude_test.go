@@ -3,6 +3,7 @@ package sync
 import (
 	"errors"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -11,10 +12,39 @@ import (
 	"github.com/L3DigitalNet/remote-execution/internal/config"
 )
 
+// tempRepo returns a canonicalized, freshly initialized Git repository root.
+//
+// A bare t.TempDir() is no longer a valid exclusion-assembly input: assembly
+// discovers nested worktrees and is fail-closed (FR-021, OQ-003), so it refuses
+// a directory Git cannot answer for. rexec only ever assembles excludes for a
+// repository it has already discovered, so a repository is also the honest
+// fixture.
+func tempRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	initRepoAt(t, dir)
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", dir, err)
+	}
+	return resolved
+}
+
+// initRepoAt makes dir a repository, creating it if needed. It is separate from
+// tempRepo because some fixtures need the repository at a path they chose (a
+// name with spaces, a subdirectory) rather than at a bare t.TempDir().
+func initRepoAt(t *testing.T, dir string) {
+	t.Helper()
+	cmd := osexec.Command("git", "init", "--quiet", dir) // #nosec G204 -- the argument is this test's own temporary directory.
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init %s: %v\n%s", dir, err, out)
+	}
+}
+
 func TestBuildExcludesOrderWithoutIgnoreFile(t *testing.T) {
 	t.Parallel()
 
-	got, err := BuildExcludes(t.TempDir(), []string{"secrets/", "  ", "tmp/"})
+	got, err := BuildExcludes(tempRepo(t), []string{"secrets/", "  ", "tmp/"})
 	if err != nil {
 		t.Fatalf("BuildExcludes: %v", err)
 	}
@@ -29,7 +59,7 @@ func TestBuildExcludesOrderWithoutIgnoreFile(t *testing.T) {
 func TestBuildExcludesMandatoryIsAlwaysFirst(t *testing.T) {
 	t.Parallel()
 
-	got, err := BuildExcludes(t.TempDir(), []string{"anything"})
+	got, err := BuildExcludes(tempRepo(t), []string{"anything"})
 	if err != nil {
 		t.Fatalf("BuildExcludes: %v", err)
 	}
@@ -69,7 +99,7 @@ func TestDefaultExcludesMatchesSpec(t *testing.T) {
 func TestBuildExcludesReadsIgnoreFile(t *testing.T) {
 	t.Parallel()
 
-	root := t.TempDir()
+	root := tempRepo(t)
 	content := "" +
 		"# local-only secrets\n" +
 		".env\n" +
@@ -95,7 +125,7 @@ func TestBuildExcludesReadsIgnoreFile(t *testing.T) {
 func TestBuildExcludesMissingIgnoreFileIsNotAnError(t *testing.T) {
 	t.Parallel()
 
-	if _, err := BuildExcludes(filepath.Join(t.TempDir(), "no-such-repo"), nil); err != nil {
+	if _, err := BuildExcludes(tempRepo(t), nil); err != nil {
 		t.Fatalf("BuildExcludes with absent %s: %v", IgnoreFileName, err)
 	}
 }
@@ -103,7 +133,7 @@ func TestBuildExcludesMissingIgnoreFileIsNotAnError(t *testing.T) {
 func TestBuildExcludesRejectsIgnoreFileSymlink(t *testing.T) {
 	t.Parallel()
 
-	root := t.TempDir()
+	root := tempRepo(t)
 	secret := filepath.Join(t.TempDir(), "private-filter-rules")
 	const privatePattern = "outside-file-content-marker"
 	writeFile(t, secret, privatePattern+"\n")
@@ -163,7 +193,7 @@ func writeFile(t *testing.T, path, content string) {
 // rexec's own log directory must never reach the remote worktree, and no
 // configuration may remove it.
 func TestBuildExcludesAlwaysExcludesRunLog(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempRepo(t)
 	if err := os.WriteFile(filepath.Join(dir, IgnoreFileName), []byte("!.rexec/\n"), 0o600); err != nil {
 		t.Fatalf("write ignore file: %v", err)
 	}
@@ -187,7 +217,10 @@ func TestBuildExcludesAlwaysExcludesRunLog(t *testing.T) {
 func TestBuildRootExcludesIgnoresTheLegacyIgnoreFile(t *testing.T) {
 	t.Parallel()
 
-	got := BuildRootExcludes(t.TempDir(), config.SyncPolicy{Exclude: []string{"custom/", "  ", "reports/"}})
+	got, err := BuildRootExcludes(tempRepo(t), config.SyncPolicy{Exclude: []string{"custom/", "  ", "reports/"}})
+	if err != nil {
+		t.Fatalf("BuildRootExcludes: %v", err)
+	}
 
 	want := append(MandatoryExcludes(), DefaultExcludes()...)
 	want = append(want, "custom/", "reports/")
@@ -211,7 +244,10 @@ func nestedWorktreeFixture(t *testing.T, rel string) string {
 func TestBuildRootExcludesPlacesNestedWorktreesInTheMandatoryGroup(t *testing.T) {
 	root := nestedWorktreeFixture(t, ".claude/worktrees/leg-a")
 
-	got := BuildRootExcludes(root, config.SyncPolicy{Exclude: []string{"reports/"}})
+	got, err := BuildRootExcludes(root, config.SyncPolicy{Exclude: []string{"reports/"}})
+	if err != nil {
+		t.Fatalf("BuildRootExcludes: %v", err)
+	}
 
 	want := append(MandatoryExcludes(), "/.claude/worktrees/leg-a/")
 	if len(got) < len(want) || !slices.Equal(got[:len(want)], want) {
@@ -226,7 +262,10 @@ func TestBuildRootExcludesPlacesNestedWorktreesInTheMandatoryGroup(t *testing.T)
 func TestNestedWorktreeExcludesAreAnchoredAtTheRoot(t *testing.T) {
 	root := nestedWorktreeFixture(t, ".claude/worktrees/leg-a")
 
-	got := NestedWorktreeExcludes(root)
+	got, err := NestedWorktreeExcludes(root)
+	if err != nil {
+		t.Fatalf("NestedWorktreeExcludes: %v", err)
+	}
 
 	want := []string{"/.claude/worktrees/leg-a/"}
 	if !slices.Equal(got, want) {
@@ -245,7 +284,10 @@ func TestBothExclusionAuthoritiesWithholdTheSameNestedWorktrees(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildExcludes: %v", err)
 	}
-	schema1 := BuildRootExcludes(root, config.SyncPolicy{})
+	schema1, err := BuildRootExcludes(root, config.SyncPolicy{})
+	if err != nil {
+		t.Fatalf("BuildRootExcludes: %v", err)
+	}
 
 	const want = "/.workflow/worktrees/leg-a/"
 	if !slices.Contains(legacy, want) || !slices.Contains(schema1, want) {
@@ -259,10 +301,32 @@ func TestBothExclusionAuthoritiesWithholdTheSameNestedWorktrees(t *testing.T) {
 func TestBuildRootExcludesAddsNothingWithoutNestedWorktrees(t *testing.T) {
 	root, _ := gitFixture(t)
 
-	got := BuildRootExcludes(root, config.SyncPolicy{})
+	got, err := BuildRootExcludes(root, config.SyncPolicy{})
+	if err != nil {
+		t.Fatalf("BuildRootExcludes: %v", err)
+	}
 
 	want := append(MandatoryExcludes(), DefaultExcludes()...)
 	if !slices.Equal(got, want) {
 		t.Errorf("BuildRootExcludes\n got %q\nwant %q", got, want)
+	}
+}
+
+// Both authorities must refuse to assemble a list when nested-worktree
+// discovery cannot answer, rather than fall back to the historical set: a list
+// that looks complete is the one way this defect reaches rsync unnoticed
+// (FR-021, OQ-003). rexec has already discovered a repository by the time
+// excludes are assembled, so a directory that is not one is exactly the state
+// that must not be synchronized.
+func TestExclusionAuthoritiesFailClosedWhenDiscoveryFails(t *testing.T) {
+	t.Parallel()
+
+	notARepo := t.TempDir()
+
+	if got, err := BuildRootExcludes(notARepo, config.SyncPolicy{}); err == nil {
+		t.Errorf("BuildRootExcludes = %q, nil error; want failure", got)
+	}
+	if got, err := BuildExcludes(notARepo, nil); err == nil {
+		t.Errorf("BuildExcludes = %q, nil error; want failure", got)
 	}
 }

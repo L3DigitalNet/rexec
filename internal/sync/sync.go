@@ -204,12 +204,20 @@ func New(cfg config.Config, localRoot, remoteWorktree string) (*Syncer, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Discovery repeats the one BuildExcludes already performed. This legacy
+	// constructor is off the hot path, and repeating a local `git worktree
+	// list` is cheaper than threading the list through the v0.1 assembly; the
+	// authoritative copy is the one inside excludes either way.
+	nested, err := NestedWorktreeExcludes(localRoot)
+	if err != nil {
+		return nil, err
+	}
 	return &Syncer{
 		Host:            cfg.Host,
 		LocalRoot:       localRoot,
 		RemoteWorktree:  remoteWorktree,
 		Excludes:        excludes,
-		NestedWorktrees: NestedWorktreeExcludes(localRoot),
+		NestedWorktrees: nested,
 		MaxPasses:       cfg.MaxSyncPasses,
 	}, nil
 }
@@ -222,16 +230,26 @@ func New(cfg config.Config, localRoot, remoteWorktree string) (*Syncer, error) {
 // root `.rexecignore` during configuration loading, so silently merging one
 // here would resurrect the second authority the hard cut removed (FR-008,
 // DR-001).
-func NewRoot(root config.Root, localRoot, remoteWorktree string, remoteShell []string) *Syncer {
+//
+// It returns an error only when the nested-worktree discovery behind the
+// mandatory exclusion set fails. That is fail-closed by decision (FR-021,
+// OQ-003): with the discovery unanswered rexec cannot tell whether a sibling
+// worktree would be mirrored into this workspace, so the caller must abort with
+// the client/config status rather than transfer an unknown tree.
+func NewRoot(root config.Root, localRoot, remoteWorktree string, remoteShell []string) (*Syncer, error) {
+	mandatory, nested, err := mandatoryExcludes(localRoot)
+	if err != nil {
+		return nil, err
+	}
 	return &Syncer{
 		Host:            root.Remote.Host,
 		LocalRoot:       localRoot,
 		RemoteWorktree:  remoteWorktree,
-		Excludes:        BuildRootExcludes(localRoot, root.Sync),
-		NestedWorktrees: NestedWorktreeExcludes(localRoot),
+		Excludes:        rootExcludesFrom(mandatory, root.Sync),
+		NestedWorktrees: nested,
 		MaxPasses:       root.Sync.MaxPasses,
 		RemoteShell:     remoteShell,
-	}
+	}, nil
 }
 
 // RsyncError reports that rsync ran to completion but exited non-zero for a
