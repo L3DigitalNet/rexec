@@ -727,6 +727,13 @@ previous configuration file together, and verify that combination before relying
 // run — that has no fixed pattern to print here and is described in prose
 // instead; see sync.MandatoryExcludes' own doc comment for why it is excluded
 // from that list.
+//
+// The prose after the lists describes what withholding does to content already
+// on the worker, which is not derivable from the patterns: exclusions are
+// perishable, nested worktrees are hidden and purged, divergence is recovered
+// once, and one residual case still needs `rexec clean`. Those four claims are
+// the contract of internal/sync's filter kinds and mirror repair — change one
+// there and this text is wrong.
 func topicExclusions() string {
 	var b strings.Builder
 	b.WriteString(`WHAT IS WITHHELD FROM THE WORKER
@@ -758,8 +765,11 @@ MANDATORY
   Every linked git worktree checkout nested strictly under the repository root is also
   mandatory, though it has no fixed pattern to print above: rexec discovers it fresh each
   run with git worktree list --porcelain, anchors the exclusion at the repository root,
-  and logs it at info. A worktree list that cannot be answered fails the invocation with
-  exit 21 rather than risk mirroring a sibling checkout into this workspace.
+  and logs it at info. Such a checkout is hidden from the transfer and additionally
+  purged from the mirror on every synchronization, so a sibling checkout copied there
+  before these rules existed is removed rather than kept forever. A worktree list that
+  cannot be answered fails the invocation with exit 21 rather than risk mirroring a
+  sibling checkout into this workspace.
 
 BUILT-IN DEFAULTS
 `)
@@ -790,14 +800,32 @@ BUILT-IN DEFAULTS
   during migration. .gitignore is not reused either: a file can be untracked and still
   needed on the worker, and rexec will not guess.
 
-IMPORTANT: exclusion applies at synchronization time only. It stops a file from being
-sent; it does not remove one that is already there. A file excluded after it has already
-been mirrored stays in the mirror, because the new rule also hides it from the deletion
-pass. After newly excluding a secret, run:
+EXCLUSION IS PERISHABLE
+
+  An exclusion stops a file from being sent. It does not protect the copy already on the
+  worker: when you delete a directory locally, the whole of it is removed from the mirror,
+  including any excluded content sitting inside it. A local build cache under a
+  package you deleted leaves with the package rather than pinning an undeletable
+  directory on the worker forever.
+
+MIRROR RECOVERY
+
+  A mirror can still end up holding content the transfer cannot reconcile — a directory
+  the worker refuses to delete, or a path re-reported by every pass while the local file
+  under it never changes. rexec removes that path from the worker and sends it once more.
+  If that single retry does not converge, the run fails with exit 22, names the paths,
+  and says they did not change locally, so the failure is never mistaken for something
+  your editor did. Rebuild the workspace with:
 
   rexec clean
 
-so that the next synchronization rebuilds the mirror without it.
+WHEN rexec clean IS STILL REQUIRED
+
+  One case recovery deliberately cannot repair: content excluded *after* it was already
+  mirrored, under a directory that still exists locally. Nothing removes that directory,
+  so the deletion pass has no reason to descend into it and the stale copy stays on the
+  worker. After newly excluding a secret that has already been synchronized, run rexec
+  clean so that the next synchronization rebuilds the mirror without it.
 
 That is also why a mirror created before the .git rule dropped its trailing slash may
 still hold a .git pointer file from a git worktree checkout. It is inert — nothing reads
@@ -1093,9 +1121,13 @@ Notes:
   * A command missing on the worker exits 127, exactly as a shell would report it.
   * %d covers every failure before the command could start, including a cancelled
     invocation: your command provably never ran.
+  * %d covers two different synchronization failures, told apart by the failure_kind in
+    the history record: sync_failure means the local tree kept changing under the
+    transfer and wants an exclusion, while mirror_divergence means the worker's copy
+    held content rexec could not reconcile or remove — run rexec clean for that one.
   * %d means the connection failed after the command may have started. Completion is
     unknown, so rexec neither claims success nor retries, and no --pull is attempted.
   * %d is used only when the command itself succeeded. If the command failed and --pull
     also failed, the command's status is kept and both problems are reported.
-`, exitCodeTable(), statusClientOrCancelled, statusCompletionUnknown, statusPullOnly)
+`, exitCodeTable(), statusClientOrCancelled, statusSyncFailure, statusCompletionUnknown, statusPullOnly)
 }

@@ -481,6 +481,50 @@ func TestExclusionsTopicListsEveryCompiledPattern(t *testing.T) {
 	}
 }
 
+// What withholding does to content already on the worker is the half of the
+// contract the pattern lists cannot show, and the half issues #9/#10/#11 were
+// misdiagnosed from. Each claim below is a distinct outcome, so a reader can
+// tell which of them applies to the mirror in front of them.
+func TestExclusionsTopicExplainsMirrorConsequences(t *testing.T) {
+	t.Parallel()
+
+	topic, ok := lookupTopic("exclusions")
+	if !ok {
+		t.Fatal("the exclusions topic is missing")
+	}
+	for _, want := range []struct {
+		claim   string
+		phrases []string
+	}{
+		{"exclusions are perishable", []string{"delete a directory locally", "removed from the mirror"}},
+		{"nested worktrees are purged", []string{"purged from the mirror on every synchronization"}},
+		{"recovery retries once", []string{"sends it once more", "exit 22"}},
+		{"the residual case needs rexec clean", []string{"still exists locally", "rexec clean"}},
+	} {
+		for _, phrase := range want.phrases {
+			if !strings.Contains(topic.body, phrase) {
+				t.Errorf("the exclusions topic does not explain that %s: %q is missing", want.claim, phrase)
+			}
+		}
+	}
+}
+
+// Exit 22 covers two failures with opposite remedies, and the status alone
+// cannot tell them apart: the topic must name the failure_kind that does.
+func TestExitCodesTopicNamesBothSynchronizationFailures(t *testing.T) {
+	t.Parallel()
+
+	topic, ok := lookupTopic("exit-codes")
+	if !ok {
+		t.Fatal("the exit-codes topic is missing")
+	}
+	for _, want := range []string{"sync_failure", failureKindMirrorDivergence, "rexec clean"} {
+		if !strings.Contains(topic.body, want) {
+			t.Errorf("the exit-codes topic does not mention %q", want)
+		}
+	}
+}
+
 // The logging topic is the only documentation of the record format a copied
 // binary carries, so every field name must appear in it.
 func TestLoggingTopicDocumentsEveryRecordField(t *testing.T) {

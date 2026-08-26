@@ -63,7 +63,11 @@ func classify(err error) int {
 		return exitSetupUnsatisfied
 	}
 	switch {
-	case errors.Is(err, sync.ErrUnstableTree):
+	case errors.Is(err, sync.ErrUnstableTree), errors.Is(err, sync.ErrMirrorDiverged):
+		// Both are "the mirror never converged, so the command was not
+		// started", which is what the status has to tell a script. They are
+		// separated in the history record by failureKind, not here (spec 0.7
+		// OQ-005).
 		return remote.ExitSyncFailure
 	case errors.Is(err, lock.ErrBusy):
 		return remote.ExitClientFailure
@@ -89,6 +93,24 @@ func syncExitCode(err error) int {
 	return classify(err)
 }
 
+// failureKindMirrorDivergence extends internal/remote's failure vocabulary with
+// the one kind that package cannot name: the mirror kept content the transfer
+// could not reconcile and rexec's own recovery did not clear it.
+//
+// It is a distinct kind rather than remote.SyncFailure's "sync_failure" (spec
+// 0.7 OQ-005) because the two send a reader to different places: sync_failure
+// means the local tree kept changing and the answer is an exclude rule, while
+// this one means the worker's copy is broken and the answer is `rexec clean`.
+// Reporting both as sync_failure is what sent developers hunting a nonexistent
+// editor race (issues #9, #10, #11). The exit status stays 22 for both, so
+// history is the only place the distinction survives.
+//
+// The runlog record carries FailureKind as a free string (internal/runlog is
+// deliberately not a closed enum), so this constant is the vocabulary: any new
+// value must be added here beside the remote.FailureKind names, never spelled
+// at a call site.
+const failureKindMirrorDivergence = "mirror_divergence"
+
 // failureKind names the rexec-level failure an invocation ended with, for the
 // history record. It is empty when nothing rexec owns went wrong — including
 // when the command itself exited non-zero, which is a result and not a failure
@@ -113,6 +135,11 @@ func failureKind(err error) string {
 	var pe *sync.PullError
 	if errors.As(err, &pe) {
 		return remote.ArtifactFailure.String()
+	}
+	// Checked before the SyncFailure group, which ErrMirrorDiverged would
+	// otherwise fall into: the two conditions share exit 22 but not a remedy.
+	if errors.Is(err, sync.ErrMirrorDiverged) {
+		return failureKindMirrorDivergence
 	}
 	var rse *sync.RsyncError
 	if errors.As(err, &rse) || errors.Is(err, sync.ErrUnstableTree) {

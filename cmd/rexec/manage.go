@@ -19,7 +19,6 @@ import (
 	"github.com/L3DigitalNet/remote-execution/internal/provision"
 	"github.com/L3DigitalNet/remote-execution/internal/remote"
 	"github.com/L3DigitalNet/remote-execution/internal/runlog"
-	"github.com/L3DigitalNet/remote-execution/internal/sync"
 	"github.com/L3DigitalNet/remote-execution/internal/worker"
 )
 
@@ -378,12 +377,10 @@ func cmdSyncTarget(ctx context.Context, inv targetInvocation) (int, error) {
 
 		// Fail closed exactly as the run path does, so `rexec sync` and
 		// `rexec run` never disagree about what belongs in the mirror.
-		syncer, err := sync.NewRoot(rc.root, rc.ws.Root, view.worktree, rc.remoteShell())
+		syncer, err := rc.newSyncer(view.worktree)
 		if err != nil {
 			return rc.fail(rec, reasonClientConfig, err)
 		}
-		syncer.ResolveRemotePath = rc.client.ResolveUnderRoot
-		syncer.Stderr = os.Stderr
 		logNestedWorktrees(syncer)
 
 		rec.enterPhase(phaseSync)

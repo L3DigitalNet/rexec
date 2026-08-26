@@ -137,6 +137,7 @@ func TestClassify(t *testing.T) {
 		{"remote exit carries no reserved code", &remote.Error{Kind: remote.RemoteExit}, remote.ExitClientFailure},
 		{"wrapped remote error", fmt.Errorf("context: %w", &remote.Error{Kind: remote.RemoteUnavailable}), remote.ExitRemoteUnavailable},
 		{"unstable tree", fmt.Errorf("sync: %w", sync.ErrUnstableTree), remote.ExitSyncFailure},
+		{"mirror divergence", fmt.Errorf("sync: %w", &sync.MirrorError{Passes: 4, Paths: []string{"pkg"}}), remote.ExitSyncFailure},
 		{"rsync failure", &sync.RsyncError{Code: 23}, remote.ExitSyncFailure},
 		{"pull failure", &sync.PullError{Path: "dist/", Err: errors.New("boom")}, remote.ExitArtifactFailure},
 		{"lock busy", fmt.Errorf("busy: %w", lock.ErrBusy), remote.ExitClientFailure},
@@ -149,6 +150,35 @@ func TestClassify(t *testing.T) {
 			t.Parallel()
 			if got := classify(tc.err); got != tc.want {
 				t.Errorf("classify(%v) = %d, want %d", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+// Spec 0.7 OQ-005: a diverged mirror and an unstable tree share exit 22 but
+// must not share a history classification, because they send the reader to
+// different remedies — `rexec clean` against the worker's copy versus an
+// exclusion against the local tree. Reporting both as sync_failure is what made
+// issues #9/#10/#11 look like an editor race.
+func TestFailureKindSeparatesMirrorDivergenceFromLocalChurn(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"mirror divergence", &sync.MirrorError{Passes: 4, Paths: []string{"pkg"}}, failureKindMirrorDivergence},
+		{"wrapped mirror divergence", fmt.Errorf("synchronization failed after 4 pass(es): %w",
+			&sync.MirrorError{Passes: 4}), failureKindMirrorDivergence},
+		{"unstable tree", fmt.Errorf("sync: %w", sync.ErrUnstableTree), remote.SyncFailure.String()},
+		{"rsync failure", &sync.RsyncError{Code: 23}, remote.SyncFailure.String()},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := failureKind(tc.err); got != tc.want {
+				t.Errorf("failureKind(%v) = %q, want %q", tc.err, got, tc.want)
 			}
 		})
 	}

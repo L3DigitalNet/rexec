@@ -368,7 +368,7 @@ func TestRunLogNeverReachesTheMirror(t *testing.T) {
 		if !strings.Contains(line, "--delete") {
 			continue // a pull, which carries no exclude rules
 		}
-		if !strings.Contains(line, "--exclude=.rexec/") {
+		if !strings.Contains(line, "--filter=-p .rexec/") {
 			t.Errorf("push argv %q does not exclude the run log directory", line)
 		}
 	}

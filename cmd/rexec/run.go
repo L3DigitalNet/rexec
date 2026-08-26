@@ -203,7 +203,7 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 		return rc.fail(rec, reasonWorkerUnavailable, err)
 	}
 
-	syncer, err := sync.NewRoot(rc.root, rc.ws.Root, paths.worktree, rc.remoteShell())
+	syncer, err := rc.newSyncer(paths.worktree)
 	if err != nil {
 		// Fail closed before any transfer: with nested-worktree discovery
 		// unanswered rexec cannot tell whether a sibling worktree would be
@@ -211,8 +211,6 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 		// discovery exists to prevent (FR-021, OQ-003).
 		return rc.fail(rec, reasonClientConfig, err)
 	}
-	syncer.ResolveRemotePath = rc.client.ResolveUnderRoot
-	syncer.Stderr = os.Stderr
 	logNestedWorktrees(syncer)
 
 	rec.enterPhase(phaseSync)
@@ -1206,8 +1204,37 @@ func runlogModeFor(inv targetInvocation) string {
 	return runlog.CommandModeArgv
 }
 
-// logNestedWorktrees reports the linked worktrees rexec withheld from the
-// mirror, for both `rexec run` and the management path in manage.go.
+// newSyncer builds the Syncer for one mirror worktree with every hosted-mode
+// callback wired.
+//
+// It is shared by `rexec run` and `rexec sync` because the two must agree
+// exactly on what the mirror may contain: a callback wired on one path only
+// would make the same repository converge differently depending on which
+// command touched it last. Callers keep their own failure classification —
+// construction fails closed on unanswered nested-worktree discovery (FR-021).
+//
+// RemoveRemote is the mirror-repair hook internal/sync calls for the
+// nested-worktree purge and for divergence recovery. It is a method value
+// rather than a closure over a captured root: the Syncer passes its own
+// RemoteWorktree as the root on every call, so the removal can never target a
+// workspace other than the one being synchronized. Leaving it nil (its state
+// before this wiring) silently disables both repairs on hosted runs, which is
+// what left orphan directories and stale nested checkouts on the worker
+// (issues #9, #10, #11).
+func (rc *runContext) newSyncer(worktree string) (*sync.Syncer, error) {
+	syncer, err := sync.NewRoot(rc.root, rc.ws.Root, worktree, rc.remoteShell())
+	if err != nil {
+		return nil, err
+	}
+	syncer.ResolveRemotePath = rc.client.ResolveUnderRoot
+	syncer.RemoveRemote = rc.client.RemoveManyUnderRoot
+	syncer.Stderr = os.Stderr
+	return syncer, nil
+}
+
+// logNestedWorktrees reports the linked worktrees rexec withholds from the
+// mirror and purges from it, for both `rexec run` and the management path in
+// manage.go.
 //
 // Silence would be the wrong default here: the exclusion is implicit and
 // unconfigurable, so a developer who looks for a sibling leg's checkout on the
@@ -1215,9 +1242,14 @@ func runlogModeFor(inv targetInvocation) string {
 // from a synchronization defect (issue #11). Nothing is logged when there are
 // none, because the ordinary single-worktree repository should not pay a line
 // for a rule that changed nothing.
+//
+// This is the only report of the purge: internal/sync logs nothing at all — it
+// returns errors and leaves diagnostics to its callers — so the line states both
+// halves of what happens to these paths, and no second line elsewhere repeats
+// it under -v.
 func logNestedWorktrees(syncer *sync.Syncer) {
 	if len(syncer.NestedWorktrees) == 0 {
 		return
 	}
-	slog.Info("excluding nested worktrees", "paths", syncer.NestedWorktrees)
+	slog.Info("withholding nested worktrees and purging them from the mirror", "paths", syncer.NestedWorktrees)
 }

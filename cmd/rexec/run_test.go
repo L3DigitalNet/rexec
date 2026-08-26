@@ -981,9 +981,13 @@ func TestSynchronizationExclusionsAreMandatoryAndOrdered(t *testing.T) {
 	// The trailing space anchors the match to the whole argument: the rule is
 	// the slash-less ".git", so a bare prefix search would also accept a future
 	// ".gitattributes" exclusion sitting in its place.
-	gitAt := strings.Index(push, "--exclude=.git ")
-	recAt := strings.Index(push, "--exclude=.rexec/")
-	customAt := strings.Index(push, "--exclude=custom/")
+	//
+	// The rules are `--filter=-p PATTERN`, not `--exclude=`: an ordinary
+	// exclude also protects matching mirror content from --delete, which is
+	// what left orphan directories on the worker forever (issues #10, #11).
+	gitAt := strings.Index(push, "--filter=-p .git ")
+	recAt := strings.Index(push, "--filter=-p .rexec/")
+	customAt := strings.Index(push, "--filter=-p custom/")
 	if gitAt < 0 || recAt < 0 || customAt < 0 {
 		t.Fatalf("push argv %q is missing a required exclusion", push)
 	}
@@ -992,6 +996,78 @@ func TestSynchronizationExclusionsAreMandatoryAndOrdered(t *testing.T) {
 	}
 	if !strings.Contains(push, "--delete-delay") {
 		t.Errorf("push argv %q does not propagate local deletions", push)
+	}
+}
+
+// addNestedWorktree registers a linked git worktree at rel under the sandbox
+// repository and returns rel.
+//
+// The empty commit is not incidental: `git worktree add` needs a commit to
+// check out, and a repository with no HEAD reports no linked worktrees at all,
+// so the discovery this fixture exists to exercise would silently find nothing.
+// The identity is supplied through the environment because the sandbox HOME
+// holds no git configuration.
+func (p *inproc) addNestedWorktree(t *testing.T, rel string) string {
+	t.Helper()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", p.repo}, args...)...) // #nosec G204 -- fixed arguments over the test's own temporary repository.
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=rexec test", "GIT_AUTHOR_EMAIL=test@invalid",
+			"GIT_COMMITTER_NAME=rexec test", "GIT_COMMITTER_EMAIL=test@invalid")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	git("commit", "--allow-empty", "--quiet", "-m", "base")
+	git("worktree", "add", "--detach", "--quiet", filepath.Join(p.repo, rel), "HEAD")
+	return rel
+}
+
+// Issues #9/#10/#11: the mirror-repair hook must be wired on every path that
+// synchronizes, not just on `rexec run`. With sync.Syncer.RemoveRemote left nil
+// the purge is silently skipped, so a sibling checkout already on the worker
+// survives every future run — the defect this asserts against. The nested
+// worktree's removal reaching the transport is the observable proof, because
+// nothing else in the pipeline issues a removal.
+func TestMirrorRemovalIsWiredForRunAndSync(t *testing.T) {
+	const nested = ".claude/worktrees/leg-a"
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "run", args: []string{"--", "true"}},
+		{name: "sync", args: []string{"sync"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newInproc(t)
+			p.rootConfig(t, "")
+			w := installFakeWorker(t)
+			workerDirs(t, w)
+			p.addNestedWorktree(t, nested)
+
+			if code := run(tc.args); code != 0 {
+				stdout, stderr := p.output()
+				t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+			}
+
+			// The removal is one remote command whose script spans several
+			// lines, and the harness logs it line by line, so the assertion is
+			// over the whole log rather than a single line. The target is
+			// matched as the absolute path under this workspace's mirror: the
+			// bare relative path also appears in the transfer's filter rules,
+			// and only the joined form proves the removal was rooted where the
+			// Syncer says it is.
+			ssh := p.sshCommands(t)
+			if !strings.Contains(ssh, "rm -rf") {
+				t.Fatalf("no mirror removal reached the transport; ssh log = %q", ssh)
+			}
+			target := filepath.Join(worktreeFor(w, t), nested)
+			if !strings.Contains(ssh, target) {
+				t.Errorf("ssh log %q does not name the nested worktree %q for removal", ssh, target)
+			}
+		})
 	}
 }
 
