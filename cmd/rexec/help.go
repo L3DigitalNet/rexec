@@ -719,9 +719,13 @@ previous configuration file together, and verify that combination before relying
 
 // topicExclusions renders the exclusion topic from the exact lists
 // internal/sync applies, in the order it applies them. It is a drift guard in
-// prose form: the two mandatory rules and the built-in defaults are printed
-// from BuildRootExcludes' own inputs rather than retyped, so a rule added there
-// cannot go undocumented.
+// prose form: the static mandatory rules and the built-in defaults are printed
+// from sync.MandatoryExcludes and sync.DefaultExcludes rather than retyped, so
+// a rule added there cannot go undocumented. The mandatory group also carries
+// a per-repository rule — every nested linked worktree, discovered fresh each
+// run — that has no fixed pattern to print here and is described in prose
+// instead; see sync.MandatoryExcludes' own doc comment for why it is excluded
+// from that list.
 func topicExclusions() string {
 	var b strings.Builder
 	b.WriteString(`WHAT IS WITHHELD FROM THE WORKER
@@ -729,7 +733,7 @@ func topicExclusions() string {
 Synchronization mirrors the saved working tree. The exclusion list is ordered, because
 rsync applies the first matching rule, and rexec assembles it in exactly this order:
 
-  1. the two mandatory rules, which no configuration can drop
+  1. the mandatory rules, which no configuration can drop
   2. the built-in defaults: local machine state and regenerable caches
   3. [sync].exclude from .rexec.toml, in the order written
 
@@ -750,6 +754,11 @@ MANDATORY
   it. Nothing legitimate is over-excluded, because git refuses .git as a tracked path.
   .rexec/ is mandatory because it is this machine's own execution log, which the worker
   never writes and the deletion pass would fight.
+  Every linked git worktree checkout nested strictly under the repository root is also
+  mandatory, though it has no fixed pattern to print above: rexec discovers it fresh each
+  run with git worktree list --porcelain, anchors the exclusion at the repository root,
+  and logs it at info. A worktree list that cannot be answered fails the invocation with
+  exit 21 rather than risk mirroring a sibling checkout into this workspace.
 
 BUILT-IN DEFAULTS
 `)
