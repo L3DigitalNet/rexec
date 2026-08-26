@@ -117,7 +117,7 @@ reason = "mutates authoritative Git state"
 | Key | Required | Compiled default | Effect |
 | --- | --- | --- | --- |
 | `schema` | yes | none | Configuration generation. Exactly `1` is accepted; any other value is rejected, never interpreted. |
-| `[remote] host` | yes | none | One validated OpenSSH destination alias. It may not be empty, begin with `-`, or contain whitespace. |
+| `[remote] host` | no | `rexec` | One validated OpenSSH destination alias. It may not be empty, begin with `-`, or contain whitespace. Declared explicitly only to name a different alias; a declared empty value is rejected rather than treated as absent. |
 | `[ssh] batch_mode` | no | `true` | Adds `BatchMode=yes`. `false` is rejected: an unattended invocation must fail rather than prompt. |
 | `[ssh] connect_timeout_seconds` | no | `5` | Bounds connection establishment. Valid range `1`–`600`. |
 | `[ssh] server_alive_interval_seconds` | no | `15` | OpenSSH keepalive interval. Valid range `1`–`3600`. |
@@ -132,7 +132,7 @@ reason = "mutates authoritative Git state"
 | `[execution] jobs` | no | `0` | Fixed job count. `0` detects the worker's effective CPU count. |
 | `[logging] enabled` | no | `true` | Write the repository-local history and diagnostics. |
 | `[logging] history_max_bytes` | no | `5242880` | Rotate history to one `.1` generation past this size. |
-| `[provision.debian] packages` | no | empty | Debian packages `rexec setup` may install with typed non-interactive apt. |
+| `[provision.debian] packages` | no | the worker baseline | Debian packages `rexec setup` may install with typed non-interactive apt. The compiled default is the 38-package worker baseline; a declared list replaces it outright rather than extending it, so a repository can deliberately narrow its worker. When the list is defaulted and the worker is not Debian, `doctor` skips it and `setup` converges nothing; when it is declared, a non-Debian worker is a failure. |
 | `[project.requirements] "<path>"` | no | empty | Readiness paths with a display-only remedy. A path is relative to the mirror, or begins with `{remote_state}/` or `{remote_cache}/` to name a dependency root outside it. |
 | `[[routing.remote]]` / `[[routing.local]]` | no | empty | Declared commands and their reason, echoed back by `rexec routing`. Descriptive only — nothing is matched or enforced. Both `command` and `reason` are required on every entry; an entry with either missing fails to load. |
 
@@ -293,7 +293,7 @@ Converge the worker to what this repository declares: `[provision.debian] packag
 
 ### `rexec doctor`
 
-Checks local `git`/`rsync`/`ssh`, the root configuration, reachability and noninteractive authentication, the worker's baseline/store/layout schemas, mise release and platform, the reported worker roots, storage categories and free space, declared tools, declared packages, declared project requirements, and whether the mirror carries Git metadata — absent by default, present when `[sync] git_context` is enabled. It prints one `[ok]`, `[fail]`, or `[skip]` line per check and ends with `ready`/exit `0` or `not ready`/exit `21`. Nothing it does mutates either machine. A failed SSH or baseline check skips the checks that depend on it. A surviving v0.1 user-level file is reported as present but inactive, with none of its values read.
+Checks local `git`/`rsync`/`ssh`, the root configuration, reachability and noninteractive authentication, the worker's baseline/store/layout schemas, mise release and platform, the reported worker roots, storage categories and free space, declared tools, the effective Debian package list, declared project requirements, and whether the mirror carries Git metadata — absent by default, present when `[sync] git_context` is enabled. It prints one `[ok]`, `[fail]`, or `[skip]` line per check and ends with `ready`/exit `0` or `not ready`/exit `21`. Nothing it does mutates either machine. A failed SSH or baseline check skips the checks that depend on it. A surviving v0.1 user-level file is reported as present but inactive, with none of its values read. When `[provision.debian] packages` is left at the compiled baseline and the worker is not Debian, the package check is skipped rather than failed: the baseline is rexec's own expectation, not something the repository declared.
 
 ### `rexec sync`
 
@@ -309,7 +309,7 @@ Removes the synchronized mirror. `--cache` removes this workspace's state beside
 
 ### `rexec config init [--force]` and `rexec config show`
 
-`init` writes the annotated schema-1 `.rexec.toml` at the discovered repository root and prints the path written; the current directory must therefore be inside a Git repository. An existing regular file is never replaced without `--force`, and a symbolic-link target is always refused, including with `--force`. Every key appears with its compiled default and a one-line explanation, so the file doubles as the reference; only `schema` and `[remote] host` are active. There is no user-level file to write.
+`init` writes the annotated schema-1 `.rexec.toml` at the discovered repository root and prints the path written; the current directory must therefore be inside a Git repository. An existing regular file is never replaced without `--force`, and a symbolic-link target is always refused, including with `--force`. Every key appears with its compiled default and a one-line explanation, so the file doubles as the reference; only `schema` and `[remote] host` are active, and the host line restates the compiled default so the destination stays greppable. There is no user-level file to write.
 
 `show` prints the effective configuration, one key per line, each labelled with the source it came from — `file` or `default`. Neither action contacts the worker.
 
@@ -439,7 +439,7 @@ v0.2 is a hard cut. A v0.1 configuration is not upgraded in place and not partia
 The migration procedure is:
 
 1. Record the repository's **effective** v0.1 configuration — compiled defaults overlaid with the user file and then the repository file. The repository file alone is not it, and a value that came only from the user layer is the one most easily lost.
-2. Write the schema-1 file with `rexec config init` and restate every effective value, or record deliberately that a value changes. `schema = 1` and `[remote] host` are required.
+2. Write the schema-1 file with `rexec config init` and restate every effective value, or record deliberately that a value changes. `schema = 1` is the only required declaration; `[remote] host` defaults to `rexec` and is declared only to name a different alias.
 3. Transcribe every `.rexecignore` pattern into `[sync] exclude` in the same order, then delete `.rexecignore`. Order is policy, because rsync applies the first matching rule.
 4. Replace each probe-only tool with the exact version the repository actually requires. Derive it from the repository's own source of truth — for a Go repository, the `toolchain` directive in `go.mod`.
 5. Verify with `rexec config show`, which labels every value `file` or `default`, and with `rexec doctor`.

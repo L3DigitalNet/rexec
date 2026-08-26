@@ -915,3 +915,52 @@ func TestLoadRootProjectExecutablesRejections(t *testing.T) {
 		})
 	}
 }
+
+// Declared is the load-bearing distinction behind the Debian baseline's
+// behaviour on a non-Debian worker, so it is pinned against both origins of one
+// effective value rather than against the map it reads.
+func TestRootDeclaredSeparatesFileValuesFromCompiledDefaults(t *testing.T) {
+	t.Parallel()
+
+	declared := loadRootFrom(t, "schema = 1\n\n[provision.debian]\npackages = [\"rsync\"]\n")
+	if !declared.Declared("provision.debian.packages") {
+		t.Error("Declared(provision.debian.packages) = false for a list the file declares")
+	}
+	if declared.Declared("remote.host") {
+		t.Error("Declared(remote.host) = true for a host the file never names")
+	}
+
+	defaulted := loadRootFrom(t, "schema = 1\n")
+	if defaulted.Declared("provision.debian.packages") {
+		t.Error("Declared(provision.debian.packages) = true for the compiled baseline")
+	}
+	if !equalStrings(defaulted.Debian.Packages, config.DefaultDebianPackages) {
+		t.Errorf("Debian.Packages = %v, want the compiled baseline", defaulted.Debian.Packages)
+	}
+
+	// An empty declared list is a declaration, not an absence: it is how a
+	// repository says "converge no packages at all" instead of inheriting the
+	// baseline, and Declared is what keeps those two apart.
+	empty := loadRootFrom(t, "schema = 1\n\n[provision.debian]\npackages = []\n")
+	if !empty.Declared("provision.debian.packages") {
+		t.Error("Declared(provision.debian.packages) = false for an explicitly empty list")
+	}
+	if len(empty.Debian.Packages) != 0 {
+		t.Errorf("Debian.Packages = %v, want none for an explicitly empty list", empty.Debian.Packages)
+	}
+
+	if defaulted.Declared("no.such.key") {
+		t.Error("Declared(no.such.key) = true; an untracked key must degrade to \"default\"")
+	}
+}
+
+// loadRootFrom loads one in-memory root document, so a case can show the exact
+// bytes whose declared/defaulted split it asserts.
+func loadRootFrom(t *testing.T, body string) config.Root {
+	t.Helper()
+	cfg, err := config.LoadRoot(writeRoot(t, map[string]string{config.RootFileName: body}))
+	if err != nil {
+		t.Fatalf("LoadRoot(%q): %v", body, err)
+	}
+	return cfg
+}

@@ -35,8 +35,9 @@ const configFilePerm fs.FileMode = 0o600
 //
 // Every commented key shows its compiled default, so the file doubles as the
 // reference `rexec config show` renders at runtime. Only `schema` and
-// `remote.host` are active: both are required declarations with no default,
-// and everything else is optional.
+// `remote.host` are active. `schema` is the one key with no default; the host
+// line restates the compiled default rather than omitting it, because a
+// destination worth grepping for should be visible in the file that names it.
 const rootConfigTemplate = `# rexec repository configuration (.rexec.toml), committed with the repository.
 #
 # This is the only configuration rexec reads. It must be a regular file at the
@@ -55,6 +56,8 @@ schema = 1
 # host: the ssh alias of the worker, exactly as it appears in ~/.ssh/config. rexec
 # passes it to ssh verbatim and never duplicates hostname, user, port or key settings.
 # Worker directories are reported by the worker itself and cannot be declared here.
+# "rexec" is also the compiled default; the line is written out so the destination is
+# greppable, and a different alias is declared exactly here.
 host = "rexec"
 
 [ssh]

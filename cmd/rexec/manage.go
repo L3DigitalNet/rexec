@@ -1024,11 +1024,37 @@ func doctorTools(ctx context.Context, rc *runContext, c *checklist, view workerV
 	c.fail("declared tools not converged: %s (run `rexec setup`)", strings.Join(missing, ", "))
 }
 
+// debianPackagesKey is the dotted [config.Root.Declared] key for the package
+// list. It is named once because doctor and setup must ask the same question:
+// a defaulted list is the compiled worker baseline rexec expects, while a
+// declared one is a contract this repository states.
+const debianPackagesKey = "provision.debian.packages"
+
+// packageLabel names the package list the way its origin justifies, so a report
+// never calls the compiled baseline "declared" in a repository that declared
+// nothing.
+func packageLabel(declared bool) string {
+	if declared {
+		return "declared debian packages"
+	}
+	return "baseline debian packages"
+}
+
 // doctorPackages reports Debian package drift with an unprivileged query. It
 // never installs: only explicit setup may (SPEC-8T82 FR-003).
+//
+// The declared/defaulted distinction decides what a non-Debian worker means.
+// A declared list is a repository contract, so a worker that cannot satisfy it
+// is a failure; the compiled baseline is only rexec's own assumption about the
+// worker family, so being wrong about it is reported as inapplicable and the
+// verdict stays clean. Failing on the baseline would make `doctor` permanently
+// "not ready" on every non-Debian worker for a repository that never asked for
+// a package at all.
 func doctorPackages(ctx context.Context, rc *runContext, c *checklist) {
+	declared := rc.root.Declared(debianPackagesKey)
+	label := packageLabel(declared)
 	if len(rc.root.Debian.Packages) == 0 {
-		c.ok("declared debian packages: none")
+		c.ok("%s: none", label)
 		return
 	}
 	provider, family, err := rc.selectProvider(ctx, false)
@@ -1037,24 +1063,28 @@ func doctorPackages(ctx context.Context, rc *runContext, c *checklist) {
 		return
 	}
 	if family != provision.FamilyDebian {
+		if !declared {
+			c.skip("Debian baseline packages not applicable on %s", family)
+			return
+		}
 		c.fail("declared [provision.debian] packages need a Debian worker, but %s was detected", family)
 		return
 	}
 	req, err := provision.DebianRequirements(rc.root.Debian.Packages)
 	if err != nil {
-		c.fail("declared debian packages: %v", err)
+		c.fail("%s: %v", label, err)
 		return
 	}
 	plan, err := provider.Plan(ctx, req, provision.PlanOptions{})
 	if err != nil {
-		c.fail("declared debian packages: %v", err)
+		c.fail("%s: %v", label, err)
 		return
 	}
 	if len(plan.MissingPackages) == 0 {
-		c.ok("declared debian packages installed (%d)", len(plan.SatisfiedPackages))
+		c.ok("%s installed (%d)", label, len(plan.SatisfiedPackages))
 		return
 	}
-	c.fail("declared debian packages missing: %s (run `rexec setup`)", strings.Join(plan.MissingPackages, ", "))
+	c.fail("%s missing: %s (run `rexec setup`)", label, strings.Join(plan.MissingPackages, ", "))
 }
 
 // doctorProject reports project readiness separately from tool readiness,
@@ -1157,9 +1187,13 @@ type setupState struct {
 	family       provision.Family
 	plan         provision.Plan
 
-	// packagesApply reports whether the declared packages apply to the detected
-	// worker family at all.
-	packagesApply bool
+	// packagesApply reports whether the package list applies to the detected
+	// worker family at all. packagesDeclared records where that list came from:
+	// a repository declaration or the compiled worker baseline. Only the
+	// wording of the report differs — setup skips inapplicable packages either
+	// way, because it has no non-Debian package manager to drive.
+	packagesApply    bool
+	packagesDeclared bool
 
 	missingTools []string
 	storage      storageReport
@@ -1182,7 +1216,11 @@ func (rc *runContext) surveySetup(
 	req provision.Requirements,
 	interactive bool,
 ) (setupState, error) {
-	state := setupState{requirements: req, interactive: interactive}
+	state := setupState{
+		requirements:     req,
+		interactive:      interactive,
+		packagesDeclared: rc.root.Declared(debianPackagesKey),
+	}
 
 	if len(req.DebianPackages) > 0 {
 		provider, family, err := rc.selectProvider(ctx, interactive)
@@ -1269,7 +1307,11 @@ func (s setupState) print(w io.Writer, host string) {
 	_, _ = fmt.Fprintf(w, "  free space on the tool volume: %s (shared mutation requires %s)\n",
 		formatKiB(s.storage.freeKiB), formatKiB(worker.MinFreeKiB))
 	if len(s.requirements.DebianPackages) > 0 && !s.packagesApply {
-		_, _ = fmt.Fprintf(w, "  declared [provision.debian] packages are not applicable to a %s worker\n", s.family)
+		if s.packagesDeclared {
+			_, _ = fmt.Fprintf(w, "  declared [provision.debian] packages are not applicable to a %s worker\n", s.family)
+		} else {
+			_, _ = fmt.Fprintf(w, "  Debian baseline packages are not applicable to a %s worker; none were converged\n", s.family)
+		}
 	}
 	// Requirements are probed, never installed by setup (FR-014, NG-002): unlike
 	// the sections above, this one never becomes something `setup` applies, so

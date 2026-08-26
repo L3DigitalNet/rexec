@@ -540,10 +540,12 @@ COMPILED DEFAULTS
   execution.jobs                    %-6d 0 detects the worker's effective CPU count
   logging.enabled                   %t
   logging.history_max_bytes         %d
+  remote.host                       %-6s the OpenSSH alias; declare a different one explicitly
+  provision.debian.packages         the worker baseline (%d packages); a declared list replaces it
 
-schema and remote.host have no default: both are required declarations. Zero and negative
-values mean "disabled" to OpenSSH, which is why the ranges above start at 1 rather than
-treating 0 as "unset".
+schema has no default: it is the one required declaration. Zero and negative values mean
+"disabled" to OpenSSH, which is why the ranges above start at 1 rather than treating 0 as
+"unset".
 
 ----------------------------------------------------------------------------------------
 ROOT CONFIG: <repository-root>/.rexec.toml
@@ -562,6 +564,7 @@ v0.1 configuration here.
 		d.Sync.MaxPasses, d.Sync.LockWait, d.Sync.GitContext,
 		d.Execution.AutoParallel, d.Execution.Jobs,
 		d.Logging.Enabled, d.Logging.HistoryMaxBytes,
+		d.Remote.Host, len(config.DefaultDebianPackages),
 		rootConfigTemplate)
 }
 
@@ -690,7 +693,8 @@ WHAT TO DO
   1. Record the effective v0.1 configuration of the repository, including the values its
      user-level file contributed. Both layers merged, so the root file alone is not it.
   2. Write the schema-1 file with rexec config init and restate every effective value,
-     or decide deliberately that a value changes. schema = 1 and remote.host are required.
+     or decide deliberately that a value changes. schema = 1 is required; remote.host
+     defaults to "rexec" and is declared only to name a different alias.
   3. Transcribe every .rexecignore pattern into [sync].exclude in the same order, then
      delete .rexecignore. Order is policy: rsync applies the first matching rule.
   4. Check the result with rexec config show, which labels every value file or default,

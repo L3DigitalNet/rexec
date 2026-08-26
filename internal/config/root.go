@@ -413,3 +413,23 @@ func (r Root) setting(key, value string) Setting {
 	}
 	return Setting{Key: key, Value: value, Source: source}
 }
+
+// Declared reports whether the root file itself defined key, as opposed to the
+// effective value coming from a compiled default. The key is the dotted form
+// [Effective] uses, e.g. "provision.debian.packages".
+//
+// The distinction is behavioral, not cosmetic. A defaulted value is an
+// expectation rexec holds about a worker; a declared one is a contract the
+// repository states. `doctor` uses this to decide whether the compiled Debian
+// baseline being inapplicable to a non-Debian worker is a skip (rexec assumed
+// Debian and was wrong) or a failure (the repository declared packages that
+// worker cannot provide).
+//
+// An unknown or untracked key reports false, which is the safe answer: a caller
+// that misspells a key degrades to treating the value as a default rather than
+// asserting a declaration that was never made. The tracked set is definedKeys
+// in rootload.go — a new effective setting must be added there or Declared will
+// silently report it as defaulted.
+func (r Root) Declared(key string) bool {
+	return r.setKeys[key]
+}

@@ -42,6 +42,20 @@ func debianWorker(t *testing.T, installed ...string) {
 	t.Setenv("REXEC_TEST_DPKG_OUT", b.String())
 }
 
+// baselineDebianWorker is a Debian worker that already carries the compiled
+// package baseline, which is what a repository declaring no [provision.debian]
+// packages now expects to find.
+//
+// Tests about tools, requirements or residue use this so the baseline stays
+// converged and never becomes the subject of the assertion. A test that is
+// genuinely about "converge nothing" declares `packages = []` in its root
+// configuration instead, which is a different statement: an empty declared list
+// replaces the baseline rather than expecting it.
+func baselineDebianWorker(t *testing.T) {
+	t.Helper()
+	debianWorker(t, config.DefaultDebianPackages...)
+}
+
 // workerDirs creates the owned roots the fixture reports, so the storage and
 // residue probes have a real filesystem to measure.
 func workerDirs(t *testing.T, w *fakeWorker) {
@@ -201,6 +215,62 @@ func TestDoctorReportsAReadyWorker(t *testing.T) {
 		if !strings.Contains(stdout, want) {
 			t.Errorf("doctor report = %q, want a line containing %q", stdout, want)
 		}
+	}
+}
+
+// The compiled Debian baseline is rexec's own expectation about a worker, not a
+// statement the repository made, so a worker of another family makes it
+// inapplicable rather than wrong. A declared list is the opposite: the
+// repository named those packages, so a worker that cannot provide them is a
+// readiness failure. Both directions are pinned here because collapsing them
+// would either make doctor permanently "not ready" on a non-Debian worker for
+// every repository that declares no packages, or silently swallow a genuine
+// contract violation.
+func TestDoctorSeparatesTheDebianBaselineFromADeclaredPackageList(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		config   string
+		wantCode int
+		wantLine string
+	}{
+		{
+			name:     "defaulted baseline",
+			config:   "",
+			wantCode: 0,
+			wantLine: "[skip] Debian baseline packages not applicable on fedora",
+		},
+		{
+			name:     "declared list",
+			config:   "\n[provision.debian]\npackages = [\"rsync\"]\n",
+			wantCode: statusClientOrCancelled,
+			wantLine: "[fail] declared [provision.debian] packages need a Debian worker, but fedora was detected",
+		},
+		{
+			// An explicitly empty list is a declaration that nothing converges,
+			// so no family question arises at all.
+			name:     "declared empty list",
+			config:   "\n[provision.debian]\npackages = []\n",
+			wantCode: 0,
+			wantLine: "[ok] declared debian packages: none",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newInproc(t)
+			p.rootConfig(t, tc.config)
+			w := installFakeWorker(t)
+			workerDirs(t, w)
+			// The fake host reports Fedora unless a test redirects it, which is
+			// exactly the non-Debian worker this case needs.
+
+			if code := run([]string{"doctor"}); code != tc.wantCode {
+				stdout, stderr := p.output()
+				t.Fatalf("exit status = %d, want %d\nstdout: %s\nstderr: %s", code, tc.wantCode, stdout, stderr)
+			}
+			stdout, _ := p.output()
+			if !strings.Contains(stdout, tc.wantLine) {
+				t.Errorf("doctor report = %q, want a line containing %q", stdout, tc.wantLine)
+			}
+		})
 	}
 }
 
@@ -473,7 +543,7 @@ func TestSetupAppliesWithMissingRequirementNeverExecutesRemedy(t *testing.T) {
 	p.rootConfig(t, "\n[tools]\ngo = \"1.26.5\"\n\n[project.requirements]\n\".venv\" = \"touch "+canaryPath+"\"\n")
 	w := installFakeWorker(t)
 	workerDirs(t, w)
-	debianWorker(t)
+	baselineDebianWorker(t)
 
 	if code := run([]string{"setup"}); code != statusSetupUnsatisfied {
 		stdout, stderr := p.output()
@@ -498,6 +568,34 @@ func TestSetupAppliesWithMissingRequirementNeverExecutesRemedy(t *testing.T) {
 	}
 }
 
+// setup has no package manager but apt, so an inapplicable package list is
+// skipped rather than failed on either origin. What must differ is the report:
+// calling the compiled baseline "declared" would send an operator looking for a
+// declaration their .rexec.toml does not contain.
+func TestSetupSkipsTheDefaultedBaselineOnANonDebianWorker(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	// The fake host reports Fedora by default; no apt may be reached.
+
+	if code := run([]string{"setup"}); code != 0 {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	stdout, _ := p.output()
+	want := "Debian baseline packages are not applicable to a fedora worker; none were converged"
+	if !strings.Contains(stdout, want) {
+		t.Errorf("setup = %q, want a line containing %q", stdout, want)
+	}
+	if strings.Contains(stdout, "declared [provision.debian] packages") {
+		t.Errorf("setup = %q, want no claim that the repository declared packages", stdout)
+	}
+	if got := commandsContaining(p.sshCommands(t), "apt-get"); got != "" {
+		t.Errorf("setup drove apt on a non-Debian worker: %q", got)
+	}
+}
+
 // AW-001: setup prewarms every declared exact tool and nothing else, and a
 // second setup installs nothing at all.
 func TestSetupPrewarmsExactlyTheDeclaredToolsAndRepeatsIdempotently(t *testing.T) {
@@ -505,7 +603,7 @@ func TestSetupPrewarmsExactlyTheDeclaredToolsAndRepeatsIdempotently(t *testing.T
 	p.rootConfig(t, "\n[tools]\ngo = \"1.26.5\"\npython = \"3.13.1\"\n")
 	w := installFakeWorker(t)
 	workerDirs(t, w)
-	debianWorker(t)
+	baselineDebianWorker(t)
 
 	if code := run([]string{"setup"}); code != 0 {
 		stdout, stderr := p.output()
@@ -530,7 +628,7 @@ func TestSetupReclaimsOnlyProvenOrphanResidue(t *testing.T) {
 	p.rootConfig(t, "")
 	w := installFakeWorker(t)
 	workerDirs(t, w)
-	debianWorker(t)
+	baselineDebianWorker(t)
 	orphan := residue(t, w, orphanResidue)
 	live := residue(t, w, liveResidue())
 
@@ -995,7 +1093,7 @@ func TestManagementSubcommandsAreRecorded(t *testing.T) {
 			p.rootConfig(t, "")
 			w := installFakeWorker(t)
 			workerDirs(t, w)
-			debianWorker(t)
+			baselineDebianWorker(t)
 
 			if code := run(tc.args); code != 0 {
 				stdout, stderr := p.output()
