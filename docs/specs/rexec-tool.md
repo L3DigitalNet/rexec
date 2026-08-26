@@ -35,15 +35,15 @@ related:
 | 0.4 | 2026-08-10 | Codex | Specify cancellation statuses, SSH schema/defaults, job precedence, and management mutation boundaries; align the worker-owned mise pin. |
 | 0.5 | 2026-08-10 | Codex | Bound SSH controls, align effective transport acceptance, and make cancellation state and verification explicit. |
 | 0.6 | 2026-08-26 | Claude Code | Add compiled fleet defaults, descriptive routing declarations, nested-worktree mirror exclusion, lock holder visibility with `rexec status`, declared worker executables, and the `rexec history` reader from the 2026-08-26 fleet usage review. Clarified in review: FR-001 and C-001 are scoped to repository-dependent operations with the repository-independent help and version forms enumerated, the opt-in Git context is restated as sanitized, non-authoritative, and disposable rather than read-only, and the stale Git-metadata prohibitions in NG-005, WH-001, and Appendix B.2 are corrected now that FR-015 shipped in v0.3.0; status output and holder attribution narrowed after review. |
-| 0.7 | 2026-08-26 | Claude Code | Govern mirror deletion: make every exclusion perishable so a locally removed directory is deleted from the mirror whatever it contains (FR-025, issue #10), hide rather than protect nested linked worktrees and purge their registered paths from the mirror on every synchronization (FR-026, issue #11), and distinguish mirror-side non-convergence from local churn with one bounded recovery removal before a path-naming exit `22` (FR-027, ERR-011, issue #9). Records the one residue that only `rexec clean` can remove: excluded content mirrored before its rule existed whose containing directories still exist locally. |
+| 0.7 | 2026-08-26 | Claude Code | Govern mirror deletion: make every exclusion perishable so a locally removed directory is deleted from the mirror whatever it contains (FR-025, issue #10), hide rather than protect nested linked worktrees and purge their registered paths from the mirror on every synchronization (FR-026, issue #11), and distinguish mirror-side non-convergence from local churn with one bounded recovery removal before a path-naming exit `22` (FR-027, ERR-011, issue #9). Records the one residue that only `rexec clean` can remove: excluded content mirrored before its rule existed whose containing directories still exist locally. Corrected in review: the lifecycle sections are rebased on the released v0.3.0 baseline and the post-0.3.0 development build, with v0.4.0 named as the next release and every §17.3 row classified as retained baseline, shipped-after-0.3.0, or target scope; FR-027 and §12.2 now define pass accounting, including the one granted post-recovery pass and the penultimate-, final-, and single-pass boundaries in EC-016 through EC-018; and DEV-002 is applied, making Darwin/arm64 a build-only distribution tier with runtime acceptance restricted to Linux in NFR-005 and §18.1. All three corrections answer the 2026-08-26 cross-agent specification review. |
 
 This specification is living until approved. Post-approval changes require a revision row and owner approval when they affect scope or behavior.
 
 ## 1. Purpose & Background
 
-`rexec` lets a developer or coding agent run an explicit repository command on a trusted remote worker while the local checkout remains authoritative. The v0.1 tool already synchronizes saved working-tree files over rsync, executes through SSH, preserves remote caches, streams output, and retrieves requested artifacts. Its optional layered configuration and automatic local fallback, however, cannot guarantee which environment an explicit invocation used and cannot express exact versions for arbitrary repository tooling.
+`rexec` lets a developer or coding agent run an explicit repository command on a trusted remote worker while the local checkout remains authoritative. Historically — this paragraph is background, not current state — the v0.1 tool synchronized saved working-tree files over rsync, executed through SSH, preserved remote caches, streamed output, and retrieved requested artifacts, but its optional layered configuration and automatic local fallback could not guarantee which environment an explicit invocation used and could not express exact versions for arbitrary repository tooling. The v0.2.0 hard cut of 2026-08-10 removed both, and v0.3.0 added the opt-in Git context; §3.1 records what is deployed now.
 
-The target release makes remote intent and repository requirements unambiguous. Every repository-dependent `rexec` invocation — remote execution and every management or diagnostic operation — starts inside a Git repository with one root `.rexec.toml`, runs only on the configured worker, converges the repository's exact declared user-space tools before command start, and never silently executes locally. The help and version forms enumerated in FR-001 are the only exceptions: they describe the tool itself and are answered before repository discovery. Direct commands remain ordinary local execution. This specification owns the client CLI, configuration, synchronization, command lifecycle, diagnostics, and client-side records; the worker baseline and shared installation store are governed by [SPEC-8T82](rexec-worker-lxc.md).
+This specification states one contract for the whole release lineage, which makes remote intent and repository requirements unambiguous. Every clause below is normative whether the behavior is already deployed or still target scope; §17.3 classifies each requirement, and §3 names the released baseline and the next release. Every repository-dependent `rexec` invocation — remote execution and every management or diagnostic operation — starts inside a Git repository with one root `.rexec.toml`, runs only on the configured worker, converges the repository's exact declared user-space tools before command start, and never silently executes locally. The help and version forms enumerated in FR-001 are the only exceptions: they describe the tool itself and are answered before repository discovery. Direct commands remain ordinary local execution. This specification owns the client CLI, configuration, synchronization, command lifecycle, diagnostics, and client-side records; the worker baseline and shared installation store are governed by [SPEC-8T82](rexec-worker-lxc.md).
 
 ## 2. Scope
 
@@ -71,7 +71,7 @@ The target release makes remote intent and repository requirements unambiguous. 
 
 | ID | Deferred Capability | Why Deferred | Revisit When |
 | --- | --- | --- | --- |
-| WH-001 | Remote Git objects, references, and history. | Delivered: the capability was deferred only while authority and worktree semantics were unresolved, issue #6 supplied the approved design, and the `[sync].git_context` opt-in specified by FR-015 shipped in v0.3.0 (`rev-307`). | Delivered; the ID is retained as a historical identifier and no revisit is pending. |
+| WH-001 | Remote Git objects, references, and history. _Historical row: no longer deferred._ | The capability was deferred only while authority and worktree semantics were unresolved; issue #6 supplied the approved design and the `[sync].git_context` opt-in specified by FR-015 shipped in released v0.3.0 (`rev-307`). | Never: the ID is retained only as a historical identifier for the deferral, and FR-015 now owns the delivered behavior. |
 | WH-002 | Automatic project dependency bootstrap. | Display-only remedies close false readiness without creating a task engine. | A separately approved bootstrap design exists. |
 | WH-003 | OCI execution for system-library conflicts. | No repository has demonstrated the need. | A real project cannot run against the maintained LXC baseline. |
 | WH-004 | Multiple workers or automatic cost-based routing. | The current use case has one dedicated worker. | Measured queueing or availability requires scheduling. |
@@ -88,18 +88,24 @@ The target release makes remote intent and repository requirements unambiguous. 
 
 ### 3.1 Current State
 
-Released `rexec` v0.1.3 is a compiled Go CLI with eleven internal packages. It supports SSH/rsync execution, local fallback, optional user and repository configuration, Fedora and Debian package setup, CPU-aware command rewriting, explicit artifact pulls, cleanup, diagnostics, and correlated history. The live target is the Debian 13 `rexec` worker. This behavior remains deployed until the hard-cut release is installed.
+`rexec` v0.3.0 is released and installed. The v0.2.0 hard cut was released and rolled out to the fleet on 2026-08-10, removing local execution and layered configuration; v0.3.0 followed with the `[sync].git_context` opt-in (`rev-307`), the `--pull` refusal of the Git metadata directory, and project-requirement drift reporting. The workstation runs it through the clone-and-symlink install (`~/.local/bin/rexec` → this repository's `bin/rexec`), every adopting repository carries a committed schema-1 `.rexec.toml` (28 were migrated in the cutover and the 2026-08-26 fleet review counted 30 adopters), and the live worker is worker, an unprivileged Debian 13 container running the v0.2 baseline with pinned mise 2026.8.3. Source: [docs/STATUS.md](../STATUS.md) and [docs/handoff/deployed.md](../handoff/deployed.md).
+
+The installed binary is a development build past the tag (`v0.3.0-44-grev-356`), not the v0.3.0 artifact itself. It carries the requirements added by revision 0.6 — FR-019 through FR-024, with their supporting CLI surfaces `status`, `routing`, `history`, and `version` — implemented but unreleased, so the published release channel and the fleet's older binaries do not have them. Two consequences are current state rather than target scope: an older binary rejects a configuration that declares the optional keys those requirements add, which is the incident recorded in `docs/handoff/deployed.md`, and FR-021 currently ships as an ordinary rsync exclusion rather than the hide rule this specification requires.
+
+FR-025, FR-026, FR-027, ERR-011, and EC-011 through EC-018 are not implemented in any build.
 
 ### 3.2 Target State
 
-The hard-cut release, expected to be v0.2.0, removes local execution and layered configuration from `rexec`. A valid root `.rexec.toml` completely declares repository remote intent. The CLI validates and converges the worker environment before synchronizing and starting the requested command, while retaining the proven v0.1 synchronization, streaming, safety, and observability behavior that is not explicitly replaced here.
+The next release is v0.4.0. It publishes the post-0.3.0 work already in the development build and adds the mirror-deletion contract this revision specifies: perishable exclusions (FR-025), the nested linked-worktree purge and hide semantics (FR-021, FR-026), and the bounded single-recovery divergence contract with its pass accounting (FR-027, ERR-011, §12.2). Schema stays `1`; v0.4.0 adds no key beyond the optional ones already implemented, so migration is a binary install rather than a configuration cutover.
+
+Because those optional keys are additive but not backward compatible, the rollout order is part of the release. A repository may take on a post-0.3.0 configuration shape only after the client that understands it is installed for every caller of that repository, in either of its two forms: declaring a key an older client rejects as unknown (`[routing]`, `[project].executables`), or relying on a compiled default an older client does not have — an older client requires `[remote].host` and rejects the configuration without it, and would resolve an omitted `[provision.debian].packages` as an empty list rather than the Appendix C baseline. The retained behavior of §7 that v0.4.0 does not explicitly change — synchronization, streaming, safety, and observability — stays as released.
 
 ### 3.3 Assumptions
 
 | ID | Assumption | Impact if False |
 | --- | --- | --- |
 | A-001 | Exact declared versions are sufficient to prevent the observed repository tool conflicts. | Stronger artifact locking would need a separate revision. |
-| A-002 | The controlled repository fleet can migrate configuration and binary versions in one maintenance window. | A compatibility window would require owner approval and new requirements. |
+| A-002 | The controlled repository fleet can migrate configuration and binary versions in one maintenance window. Validated once by the 2026-08-10 cutover; retained because the v0.4.0 rollout depends on it again, this time with the client install ordered before any repository adopts a post-0.3.0 configuration shape. | A compatibility window would require owner approval and new requirements. |
 | A-003 | Direct command execution is an adequate local path. | A future local execution feature would require an explicit new contract. |
 
 ### 3.4 Constraints
@@ -162,7 +168,7 @@ The hard-cut release, expected to be v0.2.0, removes local execution and layered
 | FR-013 | The system shall preserve the remote command's failure status when artifact retrieval fails or is cancelled and shall use client status `24` when retrieval alone fails or is cancelled after command success. Pull cancellation records `pull_cancelled`; already created or overwritten local artifact bytes remain for explicit caller inspection and are never deleted automatically. | The primary failure must not be hidden and local source must not be destructively rolled back. | Command failure plus pull failure/cancellation returns the command status and both reasons; pull-only failure/cancellation returns `24` and its pull reason; pre-existing unrelated local files remain unchanged and any partial requested artifact is reported rather than silently removed. | Must |
 | FR-014 | The system shall report missing `[project.requirements]` paths in `doctor` and `setup --check`, displaying the configured remedy without parsing or executing it. | Tool readiness must not imply project dependency readiness. | Missing and present paths produce truthful read-only results; remedy bytes never reach a shell. | Must |
 | FR-015 | The system shall state in help and doctor whether remote Git metadata is absent, which it is unless the repository declares the schema-valid `[sync].git_context` opt-in, and shall warn on a direct Git command without blocking context-free Git invocations. Under the opt-in the system shall materialize a sanitized, non-authoritative, disposable Git context: only objects, refs, HEAD, and the index are transferred under an allow-list, and Git configuration, remotes, hooks, and logs are never sent. Worker-side mutation of that context is permitted and shall never reach the local repository, because the transfer is one-way, the system shall refuse any `--pull` artifact rooted at the Git metadata directory, and the system shall delete, re-materialize, and prove the context against the synchronized revision before every command start. The system shall not claim read-only enforcement at the worker's operating-system boundary, which it does not have: the requested command runs as the account that owns the context. | Known Git limitations must be visible, and lifting one must not weaken local authority. A read-only claim the worker cannot enforce would be relied on; the disposable contract states only what the one-way transfer, the pull refusal, and re-materialization actually enforce. | With the opt-in absent, help and doctor name the absent metadata boundary and the warning directs the caller to run Git locally; with it declared, both surfaces report the context as present and the warning states that history, refs, and the index are readable there while anything the command writes is discarded on the next synchronization. A direct `git --version` emits the contextual warning, executes remotely, and returns Git's status in both states; no warning claims shell/indirect Git detection. Under the opt-in, remote history, ref, and index reads succeed against the synchronized revision; no transferred path lies outside the objects/refs/HEAD/index allow-list; a remote command that commits, resets, or garbage-collects leaves local `.git` byte-identical and the next invocation still proves a consistent context; an unprovable context fails before command start; and `--pull .git` or any path beneath it is rejected as a client-usage error before any transfer, whether or not the opt-in is declared. | Must |
-| FR-016 | The system shall provide `config init`, `config show`, `setup`, `setup --check`, `setup --upgrade`, `doctor`, `sync`, `path`, `status`, `routing`, `history`, `version`, and workspace-scoped `clean` operations under the target contract. `config init` writes only root `.rexec.toml` and replaces an existing file only with `--force`; `config show`, `path`, `status`, `routing`, `history`, and `version` are read-only and perform no local or remote mutation. `version` and `help` are the FR-001 repository-independent forms; every other operation in this list is repository-dependent and fails outside a Git worktree under FR-001. | Users need explicit lifecycle and diagnostic controls. | Each operation accepts only IR-001 arguments, performs only its stated mutation class, and emits effective output consistent with schema-1 defaults; help and dispatch expose the same operation set; `version` prints the identity `--version` prints. | Must |
+| FR-016 | The system shall provide `config init`, `config show`, `setup`, `setup --check`, `setup --upgrade`, `doctor`, `sync`, `path`, `status`, `routing`, `history`, `version`, and workspace-scoped `clean` operations under this specification's contract. `config init` writes only root `.rexec.toml` and replaces an existing file only with `--force`; `config show`, `path`, `status`, `routing`, `history`, and `version` are read-only and perform no local or remote mutation. `version` and `help` are the FR-001 repository-independent forms; every other operation in this list is repository-dependent and fails outside a Git worktree under FR-001. | Users need explicit lifecycle and diagnostic controls. | Each operation accepts only IR-001 arguments, performs only its stated mutation class, and emits effective output consistent with schema-1 defaults; help and dispatch expose the same operation set; `version` prints the identity `--version` prints. | Must |
 | FR-017 | The system shall report which declared project dependency roots cleanup will require the user to recreate. | Cleanup consequences must be known before mutation. | Dry diagnostic output identifies affected roots and remedies; cleanup never executes remedies. | Must |
 | FR-018 | The system shall derive the effective job count using `--jobs` over `[execution].jobs` over detected worker logical CPUs, export a positive result as `REXEC_JOBS`, and narrowly add supported concurrency flags only when the caller supplied no equivalent setting. `--no-auto-parallel` suppresses argv rewriting but not a known positive `REXEC_JOBS`; failed CPU detection with no explicit/configured count leaves the variable unset and disables rewriting, and failed xdist detection disables only pytest rewriting. | Remote compute should be usable without overriding caller intent or turning optional probes into command failures. | `make`/`gmake`/`ninja` receive `-j N`; `cmake --build` receives `--parallel N`; supported pytest forms receive `-n N` only when xdist is confirmed. Explicit equivalent settings remain byte-for-byte caller-authoritative. Go, Cargo, unknown commands, disabled rewriting, and pytest without confirmed xdist receive no argv rewrite; the precedence and probe-failure matrix produces the stated environment. | Must |
 | FR-019 | The system shall supply compiled schema-1 defaults for `[remote].host` (`"rexec"`) and `[provision.debian].packages` (the baseline list in Appendix C), making both keys optional. A declared value replaces its compiled default outright: a declared package list is never merged with, appended to, or subtracted from the baseline, and an explicitly declared empty list is a declaration that yields no packages. `config show` labels each effective value's source `file` or `default`. The schema version stays `1`, and unknown-key and v0.1-key rejection is unchanged. | Thirty adopting repositories declare byte-identical values for both keys, so the fleet invariant belongs in compiled defaults rather than per-repository boilerplate; replacement keeps the effective set reviewable in one file. | A config declaring neither key resolves host `rexec` and the complete Appendix C list, each labelled `default`; a config declaring one package resolves exactly that package labelled `file`; `packages = []` resolves to no packages and is distinguished from an absent key; a declared host is labelled `file`; unknown keys and v0.1 keys still fail closed before SSH. | Must |
@@ -173,7 +179,7 @@ The hard-cut release, expected to be v0.2.0, removes local execution and layered
 | FR-024 | `rexec history [--last N] [--json]` shall read `<repository-root>/.rexec/history.jsonl`, extend into `history.jsonl.1` only when the current file holds fewer than `N` records, and print the selected records newest first as one line each carrying `started_at`, `invocation_id`, `mode`, `exit_code`, `failure_kind`, `duration_ms`, `sync_ms`, `lock_wait_ms`, and `exec_ms`. `N` defaults to `20` and must be greater than zero. `--json` shall emit the selected records verbatim as JSON lines in the same order. A missing history file shall print `no history recorded` and exit `0`. The operation is read-only: it contacts no worker, mutates nothing, and never takes the workspace lock. | Agents wanting their own telemetry resort to `tail -c` on the raw record file, and the recorded stream already carries the fields they read. | `--last` selects exactly the N newest records and reaches into `history.jsonl.1` only when the current generation is short; `--last 0` and negative values are usage errors returning `2`; `--json` output is byte-identical to the selected source lines; a missing file prints `no history recorded` and exits `0`; the operation acquires no lock and starts no SSH process. | Must |
 | FR-025 | The system shall apply every mirror exclusion — the mandatory `.git` rule, compiled platform-specific defaults, and schema-1 `[sync].exclude` entries — as a _perishable_ transfer filter rule: it withholds the matching path from transfer and protects a matching path already on the mirror only while the directory containing it still exists locally, and it is ignored inside any directory the synchronization is deleting. An exclusion shall therefore never keep a mirror directory alive after the local tree removed it: when a local directory disappears, the mirror's copy is removed in full, whatever excluded content it holds. The system shall not claim to remove excluded content whose containing directories all still exist locally; such content, including content mirrored before its rule was declared, is indistinguishable from the worker-generated cache the mirror deliberately preserves and is removed only by `rexec clean`. | A protecting exclusion turns any local deletion into a permanent orphan, because the transfer cannot delete a non-empty directory: a removed `.claude/worktrees/<leg>` holding nothing but an excluded `.ruff_cache` was re-itemized on every pass and misreported as local instability until the mirror was cleaned by hand (issue #10). Perishability restores deletion without giving up the remote-cache preservation that makes a warm invocation cheap. | A mirror holding `<dir>/<excluded-cache>/…` whose local `<dir>` was removed contains neither path after one synchronization and that synchronization converges; excluded worker-generated content under a still-present local directory survives synchronization and is removed by `rexec clean`; mandatory, compiled-default, and configured exclusions behave identically in all three cases. | Must |
 | FR-026 | Before transferring, every synchronization shall remove from the mirror each nested linked-worktree path FR-021 enumerated, using one bounded removal operation contained in the validated remote workspace root. The removal targets exactly those repository-relative paths, is a no-op when a path is absent remotely, and is skipped with no additional round trip when the repository registers no nested linked worktree. It shall not be waivable by configuration and shall not be suppressed when a `[sync].exclude` entry also matches the path or any of its parents. | A filter rule can only act on what the transfer scans, and the transfer never descends into a directory an exclusion withheld. A repository that excludes `.claude/worktrees/` therefore hides its own poison: content mirrored before the FR-021 rule existed sits under an unscanned parent and survives every later synchronization, which is the live state observed in `sample-config` (issue #11). One explicit removal reaches it; no filter rule can. | A mirror seeded with content under a nested linked-worktree path holds none of it after one synchronization, both when the parent directory is visible to the transfer and when `[sync].exclude` withholds that parent; a worker-side recursive traversal of the mirror then finds no path under any registered nested worktree; a repository registering no nested linked worktree issues no removal operation; the removal rejects any target that does not resolve inside the workspace root. | Must |
-| FR-027 | The system shall distinguish local churn from mirror divergence when convergence passes keep reporting changes. It shall treat only itemized-change lines as evidence of a change, classify a path as locally churning when its local metadata changed between passes, and classify a path as stuck when it is itemized on consecutive passes while its local counterpart is unchanged or when the transfer reports that the worker cannot delete it. On the first pass that identifies at least one and at most 50 stuck paths, the system shall attempt exactly one recovery — remove exactly those mirror paths through the bounded workspace-contained removal FR-026 uses, then continue the remaining convergence passes — and shall attempt no second recovery in the same invocation. A recovery removal shall never target a path outside the validated workspace root and never a path whose first component is the Git metadata directory, including a materialized Git context, or the repository-local rexec record directory. When more than 50 paths are stuck, when the recovery removal fails, or when convergence still fails after the recovery, the system shall fail before command start with exit `22` and a mirror-divergence diagnostic that names the offending paths, reports the count of any it did not name, and advises `rexec clean`. A synchronization defeated by local churn alone shall keep the existing working-tree-changed diagnostic and shall remove nothing from the mirror. | Non-convergence was reported as a local editor race whatever its cause, sending operators to `git status` on a provably quiet tree while the real cause sat in the mirror; four consecutive invocations failed that way before `rexec clean` resolved it (issues #9 and #10). One bounded self-repair covers the common orphan; refusing a larger one keeps rexec from silently deleting a large part of a mirror whose state it does not understand. | A mirror wedged by an undeletable directory converges after exactly one recovery removal with no local file touched; a mirror scripted to re-itemize a path forever fails with exit `22`, a mirror-divergence diagnostic naming that path, the unnamed-remainder count, and the `rexec clean` advice, having attempted exactly one removal; a churning local tree still fails with the working-tree-changed diagnostic and issues no removal; a fixture with 51 stuck paths attempts no removal and fails with the mirror-divergence diagnostic; a failing recovery removal is reported rather than retried; a stuck path under the Git metadata or rexec record directory is never a removal target; the correlated diagnostic and history record classify mirror divergence distinguishably from local churn. | Must |
+| FR-027 | The system shall distinguish local churn from mirror divergence when convergence passes keep reporting changes. It shall treat only itemized-change lines as evidence of a change, classify a path as locally churning when its local metadata changed between passes, and classify a path as stuck when it is itemized on consecutive passes while its local counterpart is unchanged or when the transfer reports that the worker cannot delete it. Convergence performs at most `[sync].max_passes` ordinary passes (compiled default `3`, minimum `1`); consecutive-pass evidence therefore first exists on the second ordinary pass, while an undeletable path is identifiable on any pass including the first, and either class may first be identifiable on the final ordinary pass. On the first pass that identifies at least one and at most 50 stuck paths — whatever that pass's ordinal, the final ordinary pass included — the system shall attempt exactly one recovery: remove exactly those mirror paths through the bounded workspace-contained removal FR-026 uses. A removal that succeeds shall grant exactly one additional synchronization pass that does not count against `[sync].max_passes`; the grant is made once per invocation and only for a removal that actually ran and succeeded. The system shall then continue over any remaining ordinary passes followed by the granted pass, shall attempt no second recovery in that invocation whatever those passes itemize, and shall report success only after observing one post-recovery pass that itemizes nothing; success shall never be inferred from an exhausted pass budget. Because removing a mirror path whose local counterpart still exists makes the next pass re-send it, a recovery ordered on the final ordinary pass converges only when the removed paths have nothing local left to re-transfer; otherwise the invocation fails and a later one retries from the mirror the removal already changed. A recovery removal shall never target a path outside the validated workspace root and never a path whose first component is the Git metadata directory, including a materialized Git context, or the repository-local rexec record directory. When more than 50 paths are stuck, when the recovery removal fails, or when the remaining ordinary passes and the granted pass are exhausted without one of them itemizing nothing, the system shall fail before command start with exit `22` and a mirror-divergence diagnostic that names the offending paths, reports the count of any it did not name, and advises `rexec clean`. A synchronization defeated by local churn alone shall keep the existing working-tree-changed diagnostic and shall remove nothing from the mirror. | Non-convergence was reported as a local editor race whatever its cause, sending operators to `git status` on a provably quiet tree while the real cause sat in the mirror; four consecutive invocations failed that way before `rexec clean` resolved it (issues #9 and #10). One bounded self-repair covers the common orphan; refusing a larger one keeps rexec from silently deleting a large part of a mirror whose state it does not understand. | A mirror wedged by an undeletable directory converges after exactly one recovery removal with no local file touched; a mirror scripted to re-itemize a path forever fails with exit `22`, a mirror-divergence diagnostic naming that path, the unnamed-remainder count, and the `rexec clean` advice, having attempted exactly one removal; a churning local tree still fails with the working-tree-changed diagnostic and issues no removal; a fixture with 51 stuck paths attempts no removal and fails with the mirror-divergence diagnostic; a failing recovery removal is reported rather than retried and grants no additional pass; a stuck path under the Git metadata or rexec record directory is never a removal target; the correlated diagnostic and history record classify mirror divergence distinguishably from local churn. Pass accounting is asserted by count at `[sync].max_passes = 3`: identification on pass 2 leaves ordinary pass 3 and granted pass 4; identification on pass 3 still triggers the removal and is decided by granted pass 4 alone; a converged run reports success only from a pass that itemized nothing; a permanently stuck path exits `22` after exactly four passes and one removal; and every run records at most one removal. | Must |
 
 ### 7.2 Non-Functional Requirements
 
@@ -183,7 +189,7 @@ The hard-cut release, expected to be v0.2.0, removes local execution and layered
 | NFR-002 | Reliability | The system shall maintain a strict pre-command/possible-start/completed phase boundary for every outcome and honor caller cancellation in all phases. Cold-lock waiting is visible and continues until the lock is acquired or the caller cancels; a failed convergence is not automatically retried within the invocation. | Every injected fault/cancellation maps to one phase, releases owned locks safely, exposes no invalid tool identity, and never duplicates command execution. | Must |
 | NFR-003 | Concurrency | The system shall prevent overlapping synchronization or command operations from corrupting one workspace while allowing independent workspaces and warm tool activations to proceed concurrently. | Deterministically overlapped same-workspace operations serialize without mirror/record corruption, while independent workspaces and a warm activation make progress. | Must |
 | NFR-004 | Observability | The system shall create correlated phase history, the DR-005 lock holder sidecar, and append-only diagnostics without recording secret values, environment contents, caller argument values, `--shell` source, `--env` values, command output, or opaque errors that may embed them. Persisted command identity is limited to executable identity plus a redaction marker. | Every phase produces one correlated safe classification; distinctive secret markers in argv, shell source, environment values, output, and wrapped errors appear in no persistent record, the holder sidecar included. | Must |
-| NFR-005 | Portability | The client shall run on supported Linux and macOS architectures while targeting a POSIX/Linux worker. | Every declared release artifact builds and starts on its named OS/architecture and completes the documented smoke contract against a compatible worker. | Should |
+| NFR-005 | Portability | The client shall run on the supported Linux release architectures while targeting a POSIX/Linux worker. Darwin/arm64 is a build-only distribution tier, not a supported runtime: the release channel builds and hash-records that artifact, and the specification makes no claim that it starts, runs, or is supported on macOS. Adding a runtime tier requires hardware on which its smoke contract can actually be executed. | Every _supported_ release artifact builds and starts on its named Linux OS/architecture and completes the documented smoke contract against a compatible worker; the build-only Darwin/arm64 artifact is required only to build and to have its hash recorded, is excluded from runtime acceptance and from the smoke contract, and no acceptance criterion depends on executing it. | Should |
 | NFR-006 | Performance | A warm invocation shall perform delta synchronization and shall not reinstall already validated exact tools. | A repeated unchanged invocation leaves the shared tool store byte/state-identical and transfers no unchanged source content; a changed invocation transfers only its delta. | Must |
 
 ### 7.3 Interface Requirements
@@ -244,6 +250,7 @@ flowchart LR
 | D-010 | Express every mirror exclusion as a perishable filter rule rather than a plain exclusion. | An exclusion states what not to transfer; it was never meant to promise that a directory stays alive on the mirror. Perishability lets a local deletion propagate in full while excluded content inside directories that still exist keeps its cache-preserving protection. | Keeping plain exclusions was rejected: it is the direct cause of the permanently wedged mirror in issue #10, where a removed directory holding only excluded cache could never be deleted. Deleting all excluded content on the mirror was rejected too: it would destroy the remote build and dependency caches whose preservation is why a warm invocation is cheap, and would re-fight the same paths on every pass. | None |
 | D-011 | Hide nested linked worktrees from the sender instead of protecting them on the mirror, and additionally purge their registered paths before every transfer. | Hiding removes a copy that is already on the mirror instead of preserving it, and the explicit purge reaches the one place no filter rule can: content beneath a parent the configuration excludes, which the transfer never scans. | Treating a nested worktree as an ordinary exclusion was rejected because it makes mirror poisoning permanent (issue #11). Relying on the hide rule alone was rejected for the excluded-parent case that produced the observed leak. Leaving `rexec clean` as the fleet-wide remedy was rejected: the poison is rexec's own output, and thirty repositories cannot be asked to notice it. | None |
 | D-012 | Recover from mirror divergence exactly once, within a bounded path budget, then fail with a diagnostic that names the paths. | One removal repairs the common orphan without a retry loop, and a hard bound keeps a self-repair from turning into an unreviewed mass deletion of a mirror whose state rexec does not understand. | Unbounded retries were rejected: against a genuinely wedged mirror they never terminate. An automatic full `rexec clean` was rejected: it discards every cache and forces a cold re-transfer of the whole repository to remove one orphan directory. Diagnosing without repairing was rejected because it leaves every operator hand-running `rsync --dry-run --itemize-changes`, which is exactly what issue #10 had to do. Removing the first 50 of a larger stuck set was rejected as an arbitrary partial deletion that still cannot converge — it pays a destructive cost for the same exit `22`. | None |
+| D-013 | Grant exactly one extra synchronization pass after a successful recovery removal, outside the `[sync].max_passes` budget, and require that budget to end on a pass that itemized nothing. | Evidence of a stuck path can only appear late, and at `[sync].max_passes = 1` or on the final ordinary pass there is no ordinary pass left in which to observe the repair. Granting one pass makes the repair observable at every detection point without letting a self-repair extend the retry budget indefinitely, and requiring an itemize-nothing pass keeps success a proof rather than an inference from an exhausted counter. | Reserving the pass instead — refusing recovery unless an ordinary pass remains — was rejected: it makes the common late-detected orphan unrepairable for no safety gain, since the removal is bounded either way. Letting the recovery consume the ordinary budget was rejected because the outcome would then depend on when detection happened rather than on what the mirror did. Inferring success from an exhausted budget was rejected outright: it reports convergence the system never observed, which is the ambiguity the 2026-08-26 cross-agent review raised. Granting a pass per stuck path, or one per removal attempt, was rejected as an unbounded retry loop wearing a different name. | None |
 
 ### 8.5 Design Constraints
 
@@ -253,7 +260,7 @@ flowchart LR
 - Unknown commands receive `REXEC_JOBS` but no speculative argv rewriting.
 - Cleanup and pull operations must remain contained within validated workspace-owned paths.
 - Every mirror deletion rexec initiates — perishable-exclusion deletion, the FR-026 nested-worktree purge, and the single FR-027 recovery removal — must resolve inside the validated workspace root, must never target the Git metadata directory or the repository-local rexec record directory, and must be bounded in the number of paths it removes.
-- Legacy config, probe-only tools, and fallback semantics must not be accepted by the target parser.
+- Legacy config, probe-only tools, and fallback semantics must not be accepted by the released schema-1 parser.
 
 ## 9. Data Model
 
@@ -323,6 +330,9 @@ sequenceDiagram
 | EC-013 | A path is itemized on consecutive passes while its local counterpart is unchanged. | Classify it as stuck rather than churning, remove exactly that mirror path in the single recovery, and continue the remaining passes; only a path still itemized after that recovery produces a mirror-divergence failure. |
 | EC-014 | The single recovery removal fails, for example on a permission error. | Do not retry it and do not fall back to the local-churn diagnostic: fail before command start with exit `22`, naming the path and the removal failure and advising `rexec clean`. |
 | EC-015 | More than 50 paths are stuck on the same pass. | Attempt no removal — the mirror is wedged beyond what a bounded self-repair should touch — and fail with exit `22`, naming a bounded sample plus the count of the remainder and advising `rexec clean`. |
+| EC-016 | A stuck path is first identifiable on the penultimate ordinary pass (pass 2 at the default `[sync].max_passes = 3`). | Run the single recovery removal after that pass. Ordinary pass 3 then runs; if it itemizes nothing the invocation converges after three passes and one removal. If it re-itemizes the removed path — expected when the path still exists locally and must be re-sent — the granted pass 4 decides: itemizing nothing converges after four passes, and anything else is ERR-011 exit `22` after four passes and exactly one removal. |
+| EC-017 | A stuck path is first identifiable on the final ordinary pass (pass 3 at the default). | Still run the removal; being late is not a reason to skip it. No ordinary pass remains, so the granted pass 4 is the only post-recovery pass and decides alone: it converges only when the removed paths have nothing local left to re-transfer, which is the issue #10 orphan case. When the path must be re-sent, that pass itemizes it and the invocation returns ERR-011 exit `22` after four passes and one removal; the next invocation starts from the mirror the removal already changed and converges there. |
+| EC-018 | `[sync].max_passes` is set to its minimum of `1`. | Consecutive-pass evidence cannot exist, so only a path the worker reports as undeletable can be classified as stuck; a re-sent path is never stuck at this setting. When that classification does occur on pass 1, the removal runs and the granted pass 2 decides under EC-017's rule. A repository that sets `1` therefore forfeits the re-sent-path class of self-repair. |
 
 ### 10.4 State Transitions
 
@@ -363,15 +373,29 @@ Not applicable: `rexec` exposes a CLI and repository file interface, fully speci
 | ERR-008 | Caller cancels before command start | Terminate the current validation, lock-wait, convergence, or synchronization operation promptly without starting the command; return `21`/`pre_command_cancelled`. | Correlated pre-command cancellation reason, distinct from worker unavailability. | Reinvoke explicitly after inspecting any reported inactive residue. |
 | ERR-009 | Caller cancels after possible command start and before command completion is observed | Terminate transport promptly, return `23`/`completion_unknown_cancelled`, and do not pull or rerun because command completion is unknown; pull-phase cancellation after observed completion is governed by ERR-007. | Correlated possible-start cancellation records the completion-unknown boundary. | Inspect worker state before an explicit manual retry. |
 | ERR-010 | A declared `[project].executables` entry is unresolvable on the worker | Fail during convergence, before the workspace lock and synchronization, with `25`; `doctor` reports the `required executables` check as `[fail]` and the verdict as `not ready`. | Convergence phase, every missing name, and the setup-unsatisfied reason recorded. | Declare the tool in `[tools]`, add its package to `[provision.debian].packages`, or extend the SPEC-8T82 worker baseline, then retry. |
-| ERR-011 | Synchronization cannot converge because the mirror refuses a change: a path re-sent on consecutive passes while unchanged locally, or a directory the worker cannot delete | Attempt the single bounded recovery removal when at most 50 paths are stuck, then continue the remaining passes; on continued failure, on a failed removal, or on more than 50 stuck paths, fail before command start with exit `22` and a mirror-divergence diagnostic naming the paths, counting any it did not name, and advising `rexec clean`. | Convergence attempts, the stuck and undeletable paths, whether the recovery ran and whether it succeeded, and a failure classification distinct from local churn. | Run `rexec clean` for the workspace and retry; the local checkout is already correct and needs no change. |
+| ERR-011 | Synchronization cannot converge because the mirror refuses a change: a path re-sent on consecutive passes while unchanged locally, or a directory the worker cannot delete | Attempt the single bounded recovery removal when at most 50 paths are stuck, then continue over any remaining ordinary passes plus the one granted post-recovery pass FR-027 defines; on more than 50 stuck paths, on a failed removal, or when no post-recovery pass itemizes nothing before that budget is exhausted, fail before command start with exit `22` and a mirror-divergence diagnostic naming the paths, counting any it did not name, and advising `rexec clean`. | Convergence attempts including the granted pass, the stuck and undeletable paths, whether the recovery ran and whether it succeeded, and a failure classification distinct from local churn. | Run `rexec clean` for the workspace and retry; the local checkout is already correct and needs no change. |
 
 ### 12.2 Retry and Idempotency
 
-Repository snapshot convergence retries up to the schema-compatible `max_sync_passes` default shown by `config show`. The cold-install lock waits visibly without a time limit but all waits and pre-command phases honor caller cancellation. A failed tool convergence is not automatically retried within the same invocation; a later invocation may retry idempotently. At most one mirror-side recovery removal is attempted per invocation under FR-027; it is never repeated within that invocation, and a later invocation retries convergence from a mirror that the removal already changed. Configuration errors, command failures, and completion-unknown outcomes are never automatically retried. The user command has no assumed idempotency.
+Repository snapshot convergence retries up to `[sync].max_passes` ordinary passes — the schema-1 key that replaced v0.1's `max_sync_passes`, compiled default `3`, minimum `1`, effective value shown by `config show`. The cold-install lock waits visibly without a time limit but all waits and pre-command phases honor caller cancellation. A failed tool convergence is not automatically retried within the same invocation; a later invocation may retry idempotently.
+
+FR-027 recovery has its own bounded pass accounting, which is deliberately not a second retry budget:
+
+- At most one mirror-side recovery removal is attempted per invocation, on the first pass identifying between one and 50 stuck paths, including when that is the final ordinary pass.
+- A removal that succeeds grants exactly one additional synchronization pass. That pass does not count against `[sync].max_passes`, is granted once, and is never granted for a removal that did not run or failed.
+- After the removal, convergence uses any remaining ordinary passes and then the granted pass. No second recovery is permitted in that invocation, whatever those passes itemize.
+- Success requires observing a post-recovery pass that itemizes nothing. An exhausted budget is a failure (ERR-011, exit `22`), never an inferred success. At the default `3`, the worst case is four passes and one removal.
+- A later invocation retries convergence from the mirror the removal already changed, which is why a divergence identified too late to converge within the granted pass is reported rather than escalated to a second removal.
+
+Configuration errors, command failures, and completion-unknown outcomes are never automatically retried. The user command has no assumed idempotency.
 
 ### 12.3 Rollback / Recovery
 
-The coordinated migration preserves the prior binary and the prior bytes of each repository configuration until validation completes. Rollback restores those together; mixing a target binary with legacy configuration, or a legacy binary with target configuration, is unsupported. Worker mirror and cache corruption is recovered by contained deletion and reconstruction from the local checkout and declared environment. Two mirror states are recovered this way rather than by synchronization: a divergence that survives the single FR-027 recovery removal, and the FR-025 residue — content matching an exclusion whose containing directories all still exist locally, typically mirrored before that exclusion was declared, which synchronization deliberately preserves because it cannot be told apart from worker-generated cache. `rexec clean` for the affected workspace is the remedy for both, and no local change is required for either.
+Client rollback for v0.4.0 is a binary restore: schema `1` is unchanged, so reinstalling the previously released binary is sufficient _for a repository whose configuration has not taken on a post-0.3.0 shape_. Where a repository has taken on a post-0.3.0 configuration shape — declaring `[routing]` or `[project].executables`, or omitting `[remote].host` or `[provision.debian].packages` under the FR-019 defaults — that configuration must be reverted in the same rollback: an older client rejects the new keys as unknown schema-1 fields and rejects a configuration with no `[remote].host`, so every gate then fails at configuration load. That coupling is observed, not hypothetical: `docs/handoff/deployed.md` records the incident where declaring `[routing]` broke the installed binary. Rollback assets are the retained released binaries and Git-recoverable configuration bytes.
+
+Historical: the v0.1 → v0.2.0 hard cut preserved the prior binary and the prior bytes of each repository configuration until validation completed, and its rollback restored those together because neither generation could read the other's configuration. That coupled contract applied to the 2026-08-10 cutover and is retained here only as the record of a completed migration.
+
+Worker mirror and cache corruption is recovered by contained deletion and reconstruction from the local checkout and declared environment. Two mirror states are recovered this way rather than by synchronization: a divergence that survives the single FR-027 recovery removal, and the FR-025 residue — content matching an exclusion whose containing directories all still exist locally, typically mirrored before that exclusion was declared, which synchronization deliberately preserves because it cannot be told apart from worker-generated cache. `rexec clean` for the affected workspace is the remedy for both, and no local change is required for either.
 
 ## 13. Security and Privacy
 
@@ -420,11 +444,15 @@ No secret values are part of `.rexec.toml`. SSH credentials remain owned by Open
 
 ### 17.1 Definition of Done
 
-- [ ] All Must requirements have passing automated or live verification.
-- [ ] The v0.1 behavior intentionally retained by this specification has regression coverage.
-- [ ] The hard-cut parser rejects legacy configuration and flags.
-- [ ] CLI help, usage documentation, generated examples, and adopting repository configs match the released schema.
+This is the Definition of Done for the next release, v0.4.0. Behavior released through v0.3.0 is already done and is held by regression coverage rather than re-proved; §17.3 records which classification each item below refers to.
+
+- [ ] Every requirement §17.3 classifies as target scope — FR-025, FR-026, FR-027, ERR-011, and the FR-008, FR-021, and DR-002 clauses they change — has passing automated verification and live proof on the reference worker, including the pass-count boundaries in EC-016 through EC-018.
+- [ ] Every requirement §17.3 classifies as shipped after v0.3.0 — FR-019 through FR-024, DR-005, IR-006, and the FR-001, FR-016, and IR-001 additions — has requirement-level verification named in §17.3 rather than release-suite coverage alone before it is published.
+- [ ] The baseline released through v0.3.0 still passes its regression coverage, including the hard-cut parser's rejection of legacy configuration and flags.
+- [ ] CLI help, usage documentation, generated examples, and adopting repository configurations match the released schema-1 surface, including the optional keys added after v0.3.0.
+- [ ] The §3.2 rollout order holds: the v0.4.0 client is installed for every caller of a repository before that repository adopts a post-0.3.0 configuration shape, and the coupled rollback in §12.3 is proven.
 - [ ] SPEC-8T82 acceptance is complete for the worker baseline used by live tests.
+- [ ] Runtime release acceptance runs only on supported Linux targets, with the Darwin/arm64 artifact verified as a build and a recorded hash only (NFR-005).
 - [ ] The Deviations Log contains no unapproved release-blocking entry.
 
 ### 17.2 Test Strategy
@@ -434,61 +462,77 @@ No secret values are part of `.rexec.toml`. SSH credentials remain owned by Open
 | Unit/domain | Config, path safety, workspace identity, status mapping, parallel policy | Valid, invalid, hostile, and boundary cases | Yes |
 | Adapter | SSH, rsync, mise command construction, package provider | Exact argv, output classification, cancellation, and malformed responses | Yes |
 | Contract | CLI help, TOML fixtures, history records, worker receipts | Schema and compatibility snapshots reviewed intentionally | Yes |
-| End-to-end | Dirty-tree remote execution on the reference worker | Warm/cold success plus offline, convergence, transport-loss, and pull failures, and the mirror-state cases: a locally removed directory holding excluded content, a pre-seeded nested worktree path, and a divergence that survives recovery | Yes |
+| End-to-end | Dirty-tree remote execution on the reference worker | Warm/cold success plus offline, convergence, transport-loss, and pull failures, and the mirror-state cases: a locally removed directory holding excluded content, a pre-seeded nested worktree path, a divergence that survives recovery, and the recovery-pass boundaries where the stuck path is first identifiable on the penultimate and on the final ordinary pass | Yes |
 | Security | Quoting, containment, secret-carrier redaction, remedy non-execution, and exclusion migration | Critical misuse cases, including argv, shell source, environment values, and `.rexecignore` fail-closed behavior | Yes |
 | Regression | Legacy criteria owned below plus SPEC-8T82 §17.3 | Criteria 01 through 35 are covered exactly once across the two specifications | Yes |
 
 ### 17.3 Requirement-to-Test Traceability
 
-| Requirement ID | Test / Verification Method | Status |
-| --- | --- | --- |
-| FR-001 | Repository-dependent non-worktree, no-SSH contract case, plus a repository-independent form matrix run from a temporary directory outside any Git worktree (`rexec --help`, `rexec <subcommand> --help`, `rexec help [topic]`, `rexec --version`, `rexec version`) asserting exit `0`, the documented output, no created file or directory, and no spawned subprocess | Not Started |
-| FR-002 | Root regular-file and dirty/untracked config cases | Not Started |
-| FR-003 | Invalid/legacy config, `.rexecignore`, and inactive user-config cases | Not Started |
-| FR-004 | Exact backend/runtime resolution fixtures | Not Started |
-| FR-005 | Cold/warm compatibility and convergence integration | Not Started |
-| FR-006 | Local-start canary across every fault class | Not Started |
-| FR-007 | Canonical root/source-host identity and containment properties | Not Started |
-| FR-008 | Dirty/untracked/deletion/exclusion/unstable-tree synchronization, including a locally removed directory whose mirror copy holds only excluded content | Not Started |
-| FR-009 | Nested working-directory integration | Not Started |
-| FR-010 | stdin/output/status/TTY and phase-cancellation integration | Not Started |
-| FR-011 | Killed-transport completion-unknown integration | Not Started |
-| FR-012 | Pull file/directory/traversal/symlink contract | Not Started |
-| FR-013 | Command-plus-pull and pull-only status/reason contract | Not Started |
-| FR-014 | Project requirement/remedy non-execution contract (`TestDoctorDisplaysRemediesWithoutExecutingThem`, `TestSetupCheckReportsRequirementDrift`, `TestSetupAppliesWithMissingRequirementNeverExecutesRemedy` in `cmd/rexec/manage_test.go`); requirement roots outside the mirror (`TestDoctorProbesRequirementsRootedOutsideTheMirror`, `TestSetupCheckReportsDriftForARequirementOutsideTheMirror`, `TestCleanConsequencesForRequirementsOutsideTheMirror` in `cmd/rexec/manage_test.go`) | Complete |
-| FR-015 | Help/doctor/direct-Git warning contract plus the disposable-context matrix: transferred-path allow-list inventory, a remote command mutating HEAD/refs/index/objects that leaves local `.git` byte-identical while the next invocation re-materializes a context proven consistent, an unprovable context failing before command start, and `--pull .git` refusal in both opt-in states | Not Started |
-| FR-016 | Complete management CLI inventory and mutation boundaries | Not Started |
-| FR-017 | Cleanup impact/remedy reporting | Not Started |
-| FR-018 | CPU environment and caller-authoritative rewrite matrix | Not Started |
-| FR-019 | Compiled-default source labelling and declared-replacement fixtures (unit: config defaults) | Not Started |
-| FR-020 | Routing parse/reject fixtures plus `rexec routing` ordering and empty-state contract | Not Started |
-| FR-021 | Nested linked-worktree hide-rule integration, the non-waivable case, and a pre-seeded mirror proving an already-mirrored copy is deleted rather than protected | Not Started |
-| FR-022 | Holder sidecar lifecycle; `rexec status` output limited to workspace ID, lock path, and holder line; the named lock-wait notice for run and sync; and the unidentified-holder attribution matrix (stale sidecar plus a non-publishing live holder => unidentified; dead recorded pid => unidentified; live matching holder with an unchanged sidecar => attributed) | Not Started |
-| FR-023 | Declared-executable doctor verdict, pre-lock exit-`25` gate, and the single-warning undeclared `argv[0]` probe matrix | Not Started |
-| FR-024 | History selection, rotation reach, `--json` verbatim output, and empty-state contract | Not Started |
-| FR-025 | Perishable-exclusion deletion matrix: a locally removed directory whose mirror copy holds only excluded content is deleted in full and the pass converges; excluded worker-generated content under a still-present local directory survives synchronization and is removed only by `rexec clean`; mandatory, compiled-default, and configured exclusions behave identically | Not Started |
-| FR-026 | Nested-worktree purge integration against a pre-seeded mirror, with the parent visible to the transfer and with the parent withheld by `[sync].exclude`; a worker-side traversal finding no path under a registered worktree; the no-removal case when no nested worktree is registered; containment rejection of a target outside the workspace root | Not Started |
-| FR-027 | Mirror-divergence classification and recovery matrix: an undeletable directory converges after exactly one removal; a permanently re-itemizing path exits `22` with the naming diagnostic and the `rexec clean` advice; local churn keeps the working-tree-changed diagnostic and issues no removal; 51 stuck paths attempt no removal; a failed removal is reported rather than retried; Git-context and rexec-record prefixes are never removal targets | Not Started |
-| NFR-001 | Hostile argv/path containment properties and integration | Not Started |
-| NFR-002 | Phase fault/cancellation matrix and duplicate-start canary | Not Started |
-| NFR-003 | Deterministic workspace/warm-activation concurrency and race gate | Not Started |
-| NFR-004 | Correlation and persistent secret-marker redaction matrix | Not Started |
-| NFR-005 | Supported release build and smoke matrix | Not Started |
-| NFR-006 | Warm store and rsync-delta external inspection | Not Started |
-| IR-001 | Generated help/parser exact inventory comparison | Not Started |
-| IR-002 | Schema-1 round-trip/default contract fixtures | Not Started |
-| IR-003 | Supported backend and invalid declaration fixtures | Not Started |
-| IR-004 | Fake-process argv plus live alias smoke | Not Started |
-| IR-005 | Every rexec status/reason and colliding command-status fixture | Not Started |
-| IR-006 | Read-only reporting output snapshots plus a no-mutation and no-retained-lock canary | Not Started |
-| ERR-008 | Pre-command phase-cancellation matrix asserts `21`/`pre_command_cancelled` and zero command starts | Not Started |
-| ERR-009 | Possible-start cancellation asserts `23`/`completion_unknown_cancelled`, no pull, and no retry | Not Started |
-| ERR-011 | Exit `22` mirror-divergence contract: the diagnostic names the offending paths, counts any it did not name, advises `rexec clean`, and records a classification distinct from local churn | Not Started |
-| DR-001 | Configuration authority and `.rexecignore` rejection fixture | Not Started |
-| DR-002 | Workspace schema/containment/cleanup inspection | Not Started |
-| DR-003 | Record schema, history rotation, diagnostic retention, and redaction | Not Started |
-| DR-004 | Worker receipt identity/schema validation | Not Started |
-| DR-005 | Sidecar schema, redaction, and removal-on-release fixture | Not Started |
+Two independent facts are tracked per requirement, because conflating them is what made the previous single status column unreadable once the hard cut had shipped.
+
+**Baseline** states where the behavior stands against the release lineage in §3:
+
+- `Baseline v0.2.0` / `Baseline v0.3.0` — released, installed, and part of the deployed contract; a v0.4.0 plan must treat it as existing behavior to preserve, not work to do.
+- `Shipped post-0.3.0, unreleased` — implemented in the development build (`v0.3.0-44-grev-356`), not in any published release, and therefore absent from every fleet client until v0.4.0 is installed.
+- `Target scope` — not implemented in any build; this is the work v0.4.0 adds.
+
+A requirement whose clauses span classifications names each one, because the split matters to whoever plans the work.
+
+**Verification** states what proof this specification can point to:
+
+- `Recorded` — column 2 names passing tests or evidence for the requirement itself.
+- `Mapping pending` — the behavior is exercised by the release acceptance evidence under `docs/evidence/rexec-v0.2/` and the repository's green suite, but no requirement-level case is named here yet. It is not a claim that the requirement is unverified, and not a claim that it is individually proven.
+- `Not Started` — no verification exists, which is the expected value for target scope.
+
+| Requirement ID | Test / Verification Method | Baseline | Verification |
+| --- | --- | --- | --- |
+| FR-001 | Repository-dependent non-worktree, no-SSH contract case, plus a repository-independent form matrix run from a temporary directory outside any Git worktree (`rexec --help`, `rexec <subcommand> --help`, `rexec help [topic]`, `rexec --version`, `rexec version`) asserting exit `0`, the documented output, no created file or directory, and no spawned subprocess | Baseline v0.2.0; the `rexec version` alias shipped post-0.3.0 | Mapping pending |
+| FR-002 | Root regular-file and dirty/untracked config cases | Baseline v0.2.0 | Mapping pending |
+| FR-003 | Invalid/legacy config, `.rexecignore`, and inactive user-config cases | Baseline v0.2.0 | Mapping pending |
+| FR-004 | Exact backend/runtime resolution fixtures | Baseline v0.2.0 | Mapping pending |
+| FR-005 | Cold/warm compatibility and convergence integration | Baseline v0.2.0 | Mapping pending |
+| FR-006 | Local-start canary across every fault class | Baseline v0.2.0 | Mapping pending |
+| FR-007 | Canonical root/source-host identity and containment properties | Baseline v0.2.0 | Mapping pending |
+| FR-008 | Dirty/untracked/deletion/exclusion/unstable-tree synchronization, including a locally removed directory whose mirror copy holds only excluded content | Baseline v0.2.0; the perishable-exclusion and worktree-hiding clauses are target scope (FR-025, FR-026) | Mapping pending; Not Started for the target-scope clauses |
+| FR-009 | Nested working-directory integration | Baseline v0.2.0 | Mapping pending |
+| FR-010 | stdin/output/status/TTY and phase-cancellation integration | Baseline v0.2.0 | Mapping pending |
+| FR-011 | Killed-transport completion-unknown integration | Baseline v0.2.0 | Mapping pending |
+| FR-012 | Pull file/directory/traversal/symlink contract | Baseline v0.2.0 | Mapping pending |
+| FR-013 | Command-plus-pull and pull-only status/reason contract | Baseline v0.2.0 | Mapping pending |
+| FR-014 | Project requirement/remedy non-execution contract (`TestDoctorDisplaysRemediesWithoutExecutingThem`, `TestSetupCheckReportsRequirementDrift`, `TestSetupAppliesWithMissingRequirementNeverExecutesRemedy` in `cmd/rexec/manage_test.go`); requirement roots outside the mirror (`TestDoctorProbesRequirementsRootedOutsideTheMirror`, `TestSetupCheckReportsDriftForARequirementOutsideTheMirror`, `TestCleanConsequencesForRequirementsOutsideTheMirror` in `cmd/rexec/manage_test.go`) | Baseline v0.3.0 | Recorded |
+| FR-015 | Help/doctor/direct-Git warning contract plus the disposable-context matrix: transferred-path allow-list inventory, a remote command mutating HEAD/refs/index/objects that leaves local `.git` byte-identical while the next invocation re-materializes a context proven consistent, an unprovable context failing before command start, and `--pull .git` refusal in both opt-in states | Baseline v0.3.0; post-0.3.0 fix to the context transfer | Mapping pending |
+| FR-016 | Complete management CLI inventory and mutation boundaries | Baseline v0.2.0; `status`, `routing`, `history`, and `version` shipped post-0.3.0 | Mapping pending |
+| FR-017 | Cleanup impact/remedy reporting | Baseline v0.2.0 | Mapping pending |
+| FR-018 | CPU environment and caller-authoritative rewrite matrix | Baseline v0.2.0; post-0.3.0 pytest-form refinement | Mapping pending |
+| FR-019 | Compiled-default source labelling and declared-replacement fixtures (unit: config defaults) | Shipped post-0.3.0, unreleased | Mapping pending |
+| FR-020 | Routing parse/reject fixtures plus `rexec routing` ordering and empty-state contract | Shipped post-0.3.0, unreleased | Mapping pending |
+| FR-021 | Nested linked-worktree hide-rule integration, the non-waivable case, and a pre-seeded mirror proving an already-mirrored copy is deleted rather than protected | Shipped post-0.3.0 as an ordinary rsync exclusion; the hide semantics that deletes an already-mirrored copy is target scope | Mapping pending for the withholding behavior; Not Started for the hide semantics |
+| FR-022 | Holder sidecar lifecycle; `rexec status` output limited to workspace ID, lock path, and holder line; the named lock-wait notice for run and sync; and the unidentified-holder attribution matrix (stale sidecar plus a non-publishing live holder => unidentified; dead recorded pid => unidentified; live matching holder with an unchanged sidecar => attributed) | Shipped post-0.3.0, unreleased | Mapping pending |
+| FR-023 | Declared-executable doctor verdict, pre-lock exit-`25` gate, and the single-warning undeclared `argv[0]` probe matrix | Shipped post-0.3.0, unreleased | Mapping pending |
+| FR-024 | History selection, rotation reach, `--json` verbatim output, and empty-state contract | Shipped post-0.3.0, unreleased | Mapping pending |
+| FR-025 | Perishable-exclusion deletion matrix: a locally removed directory whose mirror copy holds only excluded content is deleted in full and the pass converges; excluded worker-generated content under a still-present local directory survives synchronization and is removed only by `rexec clean`; mandatory, compiled-default, and configured exclusions behave identically | Target scope | Not Started |
+| FR-026 | Nested-worktree purge integration against a pre-seeded mirror, with the parent visible to the transfer and with the parent withheld by `[sync].exclude`; a worker-side traversal finding no path under a registered worktree; the no-removal case when no nested worktree is registered; containment rejection of a target outside the workspace root | Target scope | Not Started |
+| FR-027 | Mirror-divergence classification and recovery matrix: an undeletable directory converges after exactly one removal; a permanently re-itemizing path exits `22` with the naming diagnostic and the `rexec clean` advice; local churn keeps the working-tree-changed diagnostic and issues no removal; 51 stuck paths attempt no removal; a failed removal is reported rather than retried and grants no extra pass; Git-context and rexec-record prefixes are never removal targets. Plus the pass-accounting boundary matrix at `[sync].max_passes = 3`, asserting exact totals: identification on the penultimate ordinary pass (EC-016), on the final ordinary pass (EC-017), and at `max_passes = 1` (EC-018), each asserting the pass count, exactly one removal, that the granted pass is not charged to the budget, and that success is reported only from a pass that itemized nothing | Target scope | Not Started |
+| NFR-001 | Hostile argv/path containment properties and integration | Baseline v0.2.0 | Mapping pending |
+| NFR-002 | Phase fault/cancellation matrix and duplicate-start canary | Baseline v0.2.0 | Mapping pending |
+| NFR-003 | Deterministic workspace/warm-activation concurrency and race gate | Baseline v0.2.0 | Mapping pending |
+| NFR-004 | Correlation and persistent secret-marker redaction matrix | Baseline v0.2.0; the holder-sidecar clause shipped post-0.3.0 | Mapping pending |
+| NFR-005 | Supported Linux release build and smoke matrix; the Darwin/arm64 artifact is verified as a reproducible build with a recorded hash only, and no test asserts its runtime behavior | Baseline v0.2.0; the build-only Darwin/arm64 tier is this revision's applied DEV-002 decision | Mapping pending |
+| NFR-006 | Warm store and rsync-delta external inspection | Baseline v0.2.0 | Mapping pending |
+| IR-001 | Generated help/parser exact inventory comparison | Baseline v0.2.0; `status`, `routing`, `history`, and `version` shipped post-0.3.0 | Mapping pending |
+| IR-002 | Schema-1 round-trip/default contract fixtures | Baseline v0.2.0; the optional post-0.3.0 keys extend it | Mapping pending |
+| IR-003 | Supported backend and invalid declaration fixtures | Baseline v0.2.0 | Mapping pending |
+| IR-004 | Fake-process argv plus live alias smoke | Baseline v0.2.0 | Mapping pending |
+| IR-005 | Every rexec status/reason and colliding command-status fixture | Baseline v0.2.0; exit `25` extended post-0.3.0 to declared executables | Mapping pending |
+| IR-006 | Read-only reporting output snapshots plus a no-mutation and no-retained-lock canary | Shipped post-0.3.0, unreleased | Mapping pending |
+| ERR-008 | Pre-command phase-cancellation matrix asserts `21`/`pre_command_cancelled` and zero command starts | Baseline v0.2.0 | Mapping pending |
+| ERR-009 | Possible-start cancellation asserts `23`/`completion_unknown_cancelled`, no pull, and no retry | Baseline v0.2.0 | Mapping pending |
+| ERR-011 | Exit `22` mirror-divergence contract: the diagnostic names the offending paths, counts any it did not name, advises `rexec clean`, and records a classification distinct from local churn; the exhausted-budget case is asserted after the granted post-recovery pass, not before it | Target scope | Not Started |
+| DR-001 | Configuration authority and `.rexecignore` rejection fixture | Baseline v0.2.0 | Mapping pending |
+| DR-002 | Workspace schema/containment/cleanup inspection | Baseline v0.2.0; the deletion semantics FR-025 through FR-027 add are target scope | Mapping pending; Not Started for the target-scope clauses |
+| DR-003 | Record schema, history rotation, diagnostic retention, and redaction | Baseline v0.2.0 | Mapping pending |
+| DR-004 | Worker receipt identity/schema validation | Baseline v0.2.0 | Mapping pending |
+| DR-005 | Sidecar schema, redaction, and removal-on-release fixture | Shipped post-0.3.0, unreleased | Mapping pending |
 
 Legacy acceptance criteria are retained as traceable historical identifiers. “Replaced” means the approved target deliberately changes the old expectation.
 
@@ -512,14 +556,15 @@ SPEC-8T82 §17.3 owns legacy criterion 07 plus criteria 24–29, 32, 33, and 35;
 
 ### 18.1 Runtime Environment
 
-| Item              | Value                                                  |
-| ----------------- | ------------------------------------------------------ |
-| Runtime           | Compiled Go CLI using the module/toolchain in `go.mod` |
-| Client platforms  | Supported Linux and macOS release architectures        |
-| Worker platform   | POSIX/Linux worker satisfying SPEC-8T82                |
-| External programs | System `git`, `ssh`, and `rsync`                       |
-| Datastore         | Filesystem only                                        |
-| Scheduling        | None; explicit invocation                              |
+| Item | Value |
+| --- | --- |
+| Runtime | Compiled Go CLI using the module/toolchain in `go.mod` |
+| Supported client platforms | Linux release architectures only; `linux/amd64` is the released, live-verified target |
+| Build-only distribution tier | `darwin/arm64`: built and hash-recorded by the release channel, never executed, never smoke-tested, and not a supported runtime (NFR-005, DEV-002) |
+| Worker platform | POSIX/Linux worker satisfying SPEC-8T82 |
+| External programs | System `git`, `ssh`, and `rsync` |
+| Datastore | Filesystem only |
+| Scheduling | None; explicit invocation |
 
 No resident rexec client or worker service is introduced.
 
@@ -527,7 +572,7 @@ No resident rexec client or worker service is introduced.
 
 | Setting | Required? | Default | Description |
 | --- | --- | --- | --- |
-| `schema` | Yes | None | Root configuration schema version; target initial value is `1`. |
+| `schema` | Yes | None | Root configuration schema version; `1` is the released value and v0.4.0 does not change it. |
 | `remote.host` | No | `"rexec"` | OpenSSH alias; a declared value replaces the compiled default. |
 | `ssh.batch_mode` | No | `true` | Pass `BatchMode=yes` so unattended authentication never prompts. |
 | `ssh.connect_timeout_seconds` | No | `5` | Bound SSH connection establishment; valid range `1..600`. |
@@ -543,6 +588,17 @@ No resident rexec client or worker service is introduced.
 | Other operational sections | No | Schema defaults | Environment, synchronization, and logging controls exposed by `config show`. |
 
 ### 18.3 Deployment Flow
+
+**Next release (v0.4.0).**
+
+1. Implement the target-scope requirements and prove them against a candidate worker baseline, including the live mirror-state and pass-accounting cases §17.2 requires.
+2. Build and verify the candidate binary, then validate every adopting repository's existing configuration against it. Schema `1` is unchanged, so no configuration migration is staged.
+3. Run cold, warm, failure, cleanup, and rollback tests on the reference worker.
+4. Publish through the existing release channel; the Darwin/arm64 artifact is built and hash-recorded but not executed (NFR-005).
+5. Install the client for every caller of a repository _before_ that repository adopts a post-0.3.0 configuration shape, in either form §3.2 names. The reverse order fails every gate at configuration load, which is the recorded `[routing]` incident.
+6. On failed post-install acceptance, restore the previously released binary together with the prior configuration bytes of any repository that had already adopted a post-0.3.0 shape (§12.3).
+
+**Historical: the completed v0.1 → v0.2.0 hard cut of 2026-08-10.** These steps are the record of that migration and do not describe the v0.4.0 rollout.
 
 1. Implement and validate both specifications against a candidate worker baseline.
 2. Provision the pinned mise baseline and validate worker health.
@@ -565,7 +621,7 @@ Not applicable: the client owns no irreplaceable runtime data; local source rema
 - [ ] Update README and CLI usage/help for the hard-cut surface.
 - [ ] Publish the schema and every compiled default.
 - [ ] Document what an exclusion does and does not remove from the mirror, and name `rexec clean` as the only remedy for the FR-025 residue and for a divergence that survives recovery.
-- [ ] Document coordinated migration and rollback.
+- [ ] Document coordinated migration and rollback, including the v0.4.0 rule that the client is installed before any repository adopts a post-0.3.0 configuration shape.
 - [ ] Update worker and operations runbooks for SPEC-8T82.
 - [ ] Update maintainer handoff after implementation and deployment.
 
@@ -573,31 +629,33 @@ Not applicable: the client owns no irreplaceable runtime data; local source rema
 
 ## 19. Implementation Plan
 
-### MS-0 — Contract and migration foundation
+MS-0 through MS-4 are complete. They sequenced the v0.1 → v0.2.0 hard cut delivered on 2026-08-10 and extended by v0.3.0, and are retained as the historical sequence rather than as remaining work; MS-5 remains not applicable. MS-6 and MS-7 carry the v0.4.0 scope. Milestone IDs are never reused, and the requirements shipped after v0.3.0 (FR-019 through FR-024) landed outside this sequence, so MS-7 is where they are released.
+
+### MS-0 — Contract and migration foundation (complete; delivered in v0.2.0)
 
 1. Freeze the schema `1` model, exact mise subset, error classes, and coordinated fleet inventory.
 2. Add correct-reason failing tests for mandatory root config, removed fallback/flags, and tool declarations.
 3. Establish a SPEC-8T82-compatible candidate worker baseline and rollback capture.
 
-### MS-1 — Configuration and lifecycle cutover
+### MS-1 — Configuration and lifecycle cutover (complete; delivered in v0.2.0)
 
 1. Replace layered config with root-only schema validation and effective config display.
 2. Remove local execution and legacy policy flags.
 3. Implement the pre-command phase model and worker compatibility check.
 
-### MS-2 — Tool and readiness orchestration
+### MS-2 — Tool and readiness orchestration (complete; delivered in v0.2.0, requirement drift completed in v0.3.0)
 
 1. Implement typed exact tool declarations, convergence, receipts, and activation.
 2. Add diagnostic project requirements and Git-context warnings.
 3. Restrict setup and cleanup to their specified ownership boundaries.
 
-### MS-3 — Retained execution behavior
+### MS-3 — Retained execution behavior (complete; delivered in v0.2.0)
 
 1. Reconcile synchronization, locking, CPU policy, command execution, artifact pulls, and records with the new lifecycle.
 2. Preserve required v0.1 regression behavior and remove obsolete branches.
 3. Synchronize help, usage, and config examples.
 
-### MS-4 — Fleet release and rollback proof
+### MS-4 — Fleet release and rollback proof (complete; the 2026-08-10 cutover, evidence under `docs/evidence/rexec-v0.2/`)
 
 1. Validate every adopting repository configuration against the candidate.
 2. Run the full local and live worker gates, including cold/warm concurrency and failure injection.
@@ -607,15 +665,30 @@ Not applicable: the client owns no irreplaceable runtime data; local source rema
 
 Not applicable: release readiness is completed by MS-4; no additional service, backup, or monitoring deployment exists.
 
+### MS-6 — Mirror deletion governance (target scope, v0.4.0)
+
+1. Implement perishable exclusions (FR-025) and prove the locally removed directory holding only excluded content converges in one pass.
+2. Implement the nested linked-worktree hide rule and the pre-transfer purge (FR-021 hide semantics, FR-026), including the case where `[sync].exclude` withholds the parent, replacing today's ordinary exclusion.
+3. Implement mirror-divergence classification, the single bounded recovery, and the pass accounting (FR-027, ERR-011, §12.2) against the EC-011 through EC-018 matrix.
+4. Answer OQ-003 and OQ-005 before the code they gate lands.
+
+### MS-7 — v0.4.0 release and fleet rollout
+
+1. Record requirement-level verification in §17.3 for the post-0.3.0 requirements (FR-019 through FR-024, DR-005, IR-006) before publishing them.
+2. Release and install the client fleet-wide, installing before any repository adopts a post-0.3.0 configuration shape.
+3. Prove the §12.3 rollback for the coupled binary-plus-configuration case, and run release acceptance on supported Linux targets only (NFR-005).
+
 ### Milestone Summary
 
-| Milestone | Deliverable | Exit Criteria |
-| --- | --- | --- |
-| MS-0 | Frozen contracts and RED evidence | Schema and worker boundaries are executable and rollback material exists. |
-| MS-1 | Remote-only client lifecycle | Legacy surfaces fail and pre-command boundaries pass. |
-| MS-2 | Exact environment orchestration | Cold/warm tools and readiness diagnostics pass. |
-| MS-3 | Complete CLI behavior | Retained and replacement criteria pass with synchronized docs. |
-| MS-4 | Coordinated release | Fleet and live worker acceptance pass; rollback is demonstrated. |
+| Milestone | Deliverable | Exit Criteria | Status |
+| --- | --- | --- | --- |
+| MS-0 | Frozen contracts and RED evidence | Schema and worker boundaries are executable and rollback material exists. | Complete (v0.2.0) |
+| MS-1 | Remote-only client lifecycle | Legacy surfaces fail and pre-command boundaries pass. | Complete (v0.2.0) |
+| MS-2 | Exact environment orchestration | Cold/warm tools and readiness diagnostics pass. | Complete (v0.2.0; FR-014 drift reporting in v0.3.0) |
+| MS-3 | Complete CLI behavior | Retained and replacement criteria pass with synchronized docs. | Complete (v0.2.0) |
+| MS-4 | Coordinated release | Fleet and live worker acceptance pass; rollback is demonstrated. | Complete (2026-08-10 cutover) |
+| MS-6 | Mirror deletion governance | FR-025, FR-026, FR-027, and ERR-011 pass their automated and live matrices, pass accounting included. | Not started |
+| MS-7 | v0.4.0 release and fleet rollout | Post-0.3.0 requirements carry named verification, the client is installed ahead of any post-0.3.0 configuration shape, and coupled rollback is proven. | Not started |
 
 ## 21. Open Questions and Decisions
 
@@ -623,8 +696,8 @@ Not applicable: release readiness is completed by MS-4; no additional service, b
 | --- | --- | --- | --- | --- | --- | --- |
 | OQ-001 | Which exact mise release is the initial worker compatibility pin? | Pin immutable mise v2026.8.3 and its bundled registry/core grammar. | No | Owner | MS-0 | Answered |
 | OQ-002 | Which existing reserved client exit codes map to new configuration and convergence failures? | Configuration uses `21`; compatibility/convergence/setup unsatisfied uses `25`; colliding completed command statuses pass through and are disambiguated by `command_exit`. | No | Owner | MS-0 | Answered |
-| OQ-003 | What should happen when `git worktree list --porcelain` cannot be enumerated locally before synchronization? | Fail before command start as a client failure (`21`), because the FR-021 hide set and the FR-026 purge list would otherwise both be unknown: a nested checkout could reach the mirror and an already-mirrored copy would never be purged. | No | Owner | Before FR-021 and FR-026 implementation lands | Open |
-| OQ-004 | How should `rexec history` treat a malformed or truncated record line? | Skip it, count it against neither `--last N` nor the `--json` output, and report the number of skipped lines on stderr. | No | Owner | Before FR-024 implementation lands | Open |
+| OQ-003 | What should happen when `git worktree list --porcelain` cannot be enumerated locally before synchronization? | Fail before command start as a client failure (`21`), because the FR-021 hide set and the FR-026 purge list would otherwise both be unknown: a nested checkout could reach the mirror and an already-mirrored copy would never be purged. The post-0.3.0 build already implements exactly this (`rev-352`), so the question is open only as owner confirmation of shipped behavior. | No | Owner | Before the FR-026 purge lands; the FR-021 half already behaves this way | Open |
+| OQ-004 | How should `rexec history` treat a malformed or truncated record line? | Skip it, count it against neither `--last N` nor the `--json` output, and report the number of skipped lines on stderr. The post-0.3.0 build already implements this, so the question is open only as owner confirmation of shipped behavior. | No | Owner | Confirmation only; the behavior ships in the development build | Open |
 | OQ-005 | Which recorded failure classification distinguishes an FR-027 mirror divergence from local churn in `history.jsonl` and the correlated diagnostic? | A `failure_kind` value distinct from the local-churn one, fixed when the CLI mapping lands; FR-027 requires only that the two be distinguishable, and `rexec history` readers must already tolerate an unfamiliar value. | No | Owner | Before the mirror-divergence CLI mapping lands | Open |
 
 ## Deviations Log
@@ -632,7 +705,7 @@ Not applicable: release readiness is completed by MS-4; no additional service, b
 | ID | Spec Reference | Deviation | Reason | Approved? |
 | --- | --- | --- | --- | --- |
 | DEV-001 | None | No deviations recorded. | Initial authoring. | Yes |
-| DEV-002 | NFR-005 | The Darwin/arm64 artifact is built and hash-recorded but never executed; the smoke contract runs on Linux/amd64 only. Permanent: the owner will never operate Apple hardware, so the next spec revision removes Darwin/arm64 from the supported matrix. | Owner decision at the v0.2.0 release (2026-08-10); recorded in `docs/evidence/rexec-v0.2/release-acceptance.md`. | Yes |
+| DEV-002 | NFR-005 | Closed — applied in revision 0.7, no longer an open deviation. The recorded decision is now the specification: NFR-005 and §18.1 define Darwin/arm64 as a build-only distribution tier and restrict runtime acceptance and the smoke contract to supported Linux targets, so nothing here diverges from the specification any more. | Owner decision at the v0.2.0 release (2026-08-10), permanent because the owner will not operate Apple hardware; recorded in `docs/evidence/rexec-v0.2/release-acceptance.md`. | Yes; closed by application |
 | DEV-003 | FR-011, ERR-005 | Post-start cancellation additionally drives a bounded best-effort remote kill of the command's recorded process group over a fresh SSH control command (group id reported in a stdout preamble consumed before streaming); classification remains completion-unknown. | sshd without a PTY does not signal the remote command on channel close; discovered in live acceptance (T13), evidence in `docs/evidence/rexec-v0.2/live-acceptance.md`. | Yes |
 
 ## References
@@ -647,6 +720,7 @@ Not applicable: release readiness is completed by MS-4; no additional service, b
 
 - [Approved LXC toolchain design](../designs/2026-08-09-lxc-toolchain-environments-design.md)
 - [Rexec worker and LXC specification](rexec-worker-lxc.md)
-- [Current v0.1.3 usage reference](../usage.md)
+- [Current CLI usage reference, revised for v0.3.0](../usage.md)
+- [Project status snapshot](../STATUS.md)
 - [Deployment state](../handoff/deployed.md)
 - [Architecture handoff](../handoff/architecture.md)
