@@ -452,7 +452,22 @@ Print the newest N records from .rexec/history.jsonl, newest first.
   --json      Emit the records as JSON lines instead of the default rendering.
   -v, -vv     Diagnostics on stderr at info and debug level.
 
-Read-only: it changes nothing on either machine and always exits 0.
+The default rendering is one aligned row per record, under a header naming each column
+after the record field it shows: started_at (your local time zone), invocation_id, mode,
+exit_code, failure_kind ("-" when the invocation completed normally), duration_ms, sync_ms,
+lock_wait_ms and exec_ms. Correlate a row with diagnostics.log by its invocation_id, and
+read rexec help logging for the full record.
+
+--json emits every field of each selected record, one JSON object per line, in the same
+shape history.jsonl stores. It prints nothing at all when there is no history, so a
+consumer parsing stdout never meets a prose line; the default rendering says "no history
+recorded" instead.
+
+Records continue into the rotated history.jsonl.1 when the current generation holds fewer
+than N. Read-only and strictly local: it contacts no worker, takes no workspace lock, and
+writes nothing, so it answers while a run holds the lock. It exits 0 whenever the log is
+readable, including when there is none; a log that exists but cannot be read is a control
+failure and exits with that status (see rexec help exit-codes).
 `
 
 func helpHelp() string {

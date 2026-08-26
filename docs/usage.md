@@ -320,7 +320,13 @@ Prints the repository's declared `[routing]` classification of which commands ru
 
 ### `rexec history [--last N] [--json]`
 
-Prints the newest N records from `.rexec/history.jsonl`, newest first. `--last` selects how many records to print, must be greater than `0`, and defaults to `20`; `--json` emits the records as JSON lines instead of the default rendering. Read-only: it changes nothing on either machine and always exits `0`.
+Prints the newest N records from `.rexec/history.jsonl`, newest first, continuing into the rotated `history.jsonl.1` when the current generation holds fewer than N. `--last` selects how many records to print, must be greater than `0`, and defaults to `20`.
+
+The default rendering is one aligned row per record under a header naming each column after the record field it shows: `started_at` (rendered in your local time zone as `2006-01-02 15:04:05`), `invocation_id`, `mode`, `exit_code`, `failure_kind` (`-` when the invocation completed normally), `duration_ms`, `sync_ms`, `lock_wait_ms`, and `exec_ms`. With no records it prints `no history recorded`. Use `invocation_id` to find the matching lines in `diagnostics.log`.
+
+`--json` emits every field of each selected record instead, one JSON object per line, in the same shape `history.jsonl` stores; with no records it prints nothing, so a consumer parsing stdout never meets a prose line.
+
+Read-only and strictly local: it contacts no worker, takes no workspace lock, and writes nothing, so it answers even while a run holds the lock, and a repository with logging disabled keeps no `.rexec/` directory. It exits `0` whenever the log is readable, including when there is none; a log that exists but cannot be read exits `21`. A partially written final line — the shape a concurrent append leaves — is skipped with a warning on stderr rather than failing the command.
 
 ## ARTIFACT PULL
 
