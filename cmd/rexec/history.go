@@ -10,7 +10,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -51,42 +50,48 @@ func cmdHistory(_ context.Context, inv targetInvocation) (int, error) {
 		return statusClientOrCancelled, err
 	}
 
-	records, err := runlog.ReadLast(filepath.Join(ws.Root, runlog.DirName), inv.opts.historyLast)
+	entries, err := runlog.ReadLast(filepath.Join(ws.Root, runlog.DirName), inv.opts.historyLast)
 	if err != nil {
 		return statusClientOrCancelled, err
 	}
-	if err := writeHistory(os.Stdout, records, inv.opts.historyJSON); err != nil {
+	if err := writeHistory(os.Stdout, entries, inv.opts.historyJSON); err != nil {
 		return statusClientOrCancelled, err
 	}
 	return 0, nil
 }
 
-// writeHistory renders records that are already ordered newest first.
+// writeHistory renders entries that are already ordered newest first.
 //
 // In --json mode an empty history prints nothing at all rather than the
 // human-facing sentence: the mode's contract is that stdout is a stream of JSON
 // lines, and a prose line there would break the jq pipeline the flag exists to
 // feed.
-func writeHistory(w io.Writer, records []runlog.Record, asJSON bool) error {
+func writeHistory(w io.Writer, entries []runlog.Entry, asJSON bool) error {
 	if asJSON {
-		return writeHistoryJSON(w, records)
+		return writeHistoryJSON(w, entries)
 	}
-	if len(records) == 0 {
+	if len(entries) == 0 {
 		_, err := fmt.Fprintln(w, historyEmpty)
 		return err
 	}
-	return writeHistoryTable(w, records)
+	return writeHistoryTable(w, entries)
 }
 
-// writeHistoryJSON re-marshals each record, so the emitted field set is the
-// Record struct's and matches history.jsonl line for line. Copying the file's
-// bytes through instead would publish whatever an older rexec happened to
-// write, including fields this build no longer defines.
-func writeHistoryJSON(w io.Writer, records []runlog.Record) error {
-	enc := json.NewEncoder(w)
-	for _, rec := range records {
-		if err := enc.Encode(rec); err != nil {
-			return fmt.Errorf("encode history record %s: %w", rec.InvocationID, err)
+// writeHistoryJSON copies each selected source line through unchanged, as
+// FR-024 requires --json output to be byte-identical to the lines it selected.
+//
+// Re-marshalling runlog.Record instead would look equivalent and is the obvious
+// simplification to reach for, but it silently rewrites the payload: key order
+// and lexical number form become this build's, and any field written by another
+// rexec version disappears, which is precisely the evidence a reader running
+// `rexec history --json` after a version change needs to see.
+func writeHistoryJSON(w io.Writer, entries []runlog.Entry) error {
+	for _, entry := range entries {
+		if _, err := w.Write(entry.Raw); err != nil {
+			return fmt.Errorf("write history record %s: %w", entry.Record.InvocationID, err)
+		}
+		if _, err := io.WriteString(w, "\n"); err != nil {
+			return fmt.Errorf("write history record %s: %w", entry.Record.InvocationID, err)
 		}
 	}
 	return nil
@@ -100,10 +105,11 @@ var historyColumns = []string{
 	"duration_ms", "sync_ms", "lock_wait_ms", "exec_ms",
 }
 
-func writeHistoryTable(w io.Writer, records []runlog.Record) error {
+func writeHistoryTable(w io.Writer, entries []runlog.Entry) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, strings.Join(historyColumns, "\t"))
-	for _, rec := range records {
+	for _, entry := range entries {
+		rec := entry.Record
 		fmt.Fprintln(tw, strings.Join([]string{
 			historyStartedAt(rec.StartedAt),
 			orDash(rec.InvocationID),

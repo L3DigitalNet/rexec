@@ -21,7 +21,21 @@ import (
 	"path/filepath"
 )
 
-// ReadLast returns the n newest history records from the log directory dir,
+// Entry pairs a decoded record with the exact bytes it was decoded from.
+//
+// Raw is the source line with its separator removed and nothing else changed:
+// key order, spacing, number formatting, and any field this build does not
+// define are all preserved. FR-024 requires `rexec history --json` to be
+// byte-identical to the selected source lines, which re-marshalling Record
+// cannot deliver — it would normalize the lexical form and silently drop the
+// fields of a record written by another rexec version. Render Raw for machine
+// output and Record for anything that reads fields.
+type Entry struct {
+	Record Record
+	Raw    []byte
+}
+
+// ReadLast returns the n newest history entries from the log directory dir,
 // newest first.
 //
 // The two generations are read as one logical stream: history.jsonl first and,
@@ -37,21 +51,21 @@ import (
 // partial write would make the command useless exactly when a run is in
 // flight. An unreadable file (permissions, a directory in place of the log) is
 // still an error, because that is a real fault the caller must see.
-func ReadLast(dir string, n int) ([]Record, error) {
-	records, skipped, err := readLast(dir, n)
+func ReadLast(dir string, n int) ([]Entry, error) {
+	entries, skipped, err := readLast(dir, n)
 	if err != nil {
 		return nil, err
 	}
 	if skipped > 0 {
 		slog.Warn("skipped unparsable history lines", "count", skipped, "dir", dir)
 	}
-	return records, nil
+	return entries, nil
 }
 
 // readLast is ReadLast's testable body: it returns the skipped-line count
 // instead of logging it, so a test can assert that tolerance rather than
 // scraping stderr.
-func readLast(dir string, n int) (records []Record, skipped int, err error) {
+func readLast(dir string, n int) (entries []Entry, skipped int, err error) {
 	if n <= 0 {
 		return nil, 0, nil
 	}
@@ -68,18 +82,18 @@ func readLast(dir string, n int) (records []Record, skipped int, err error) {
 	// Newest generation first: rotation renames the full history aside, so
 	// history.jsonl always holds records strictly newer than history.jsonl.1.
 	for _, name := range []string{HistoryName, RotatedHistoryName} {
-		if len(records) >= n {
+		if len(entries) >= n {
 			break
 		}
 		data, err := readWhole(root, filepath.Join(dir, name), name)
 		if err != nil {
 			return nil, 0, err
 		}
-		got, bad := decodeLines(data, n-len(records))
-		records = append(records, got...)
+		got, bad := decodeLines(data, n-len(entries))
+		entries = append(entries, got...)
 		skipped += bad
 	}
-	return records, skipped, nil
+	return entries, skipped, nil
 }
 
 // readWhole reads one generation in full, answering nil for a generation that
@@ -108,7 +122,7 @@ func readWhole(root *os.Root, path, name string) ([]byte, error) {
 	return data, nil
 }
 
-// decodeLines walks one generation backwards and returns at most limit records,
+// decodeLines walks one generation backwards and returns at most limit entries,
 // newest first, plus the number of lines it could not decode.
 //
 // Only the tail is decoded, so `--last N` costs N unmarshals however long the
@@ -116,9 +130,15 @@ func readWhole(root *os.Root, path, name string) ([]byte, error) {
 // trailing newline is the normal shape of the file, and a final line without
 // one is the shape a torn append leaves behind — both are handled by splitting
 // on the separator and trimming.
-func decodeLines(data []byte, limit int) (records []Record, skipped int) {
+//
+// The trimmed form is what json.Unmarshal sees, but Entry.Raw keeps the split
+// element itself: dropping only the separator is what makes the --json stream
+// byte-identical to the source lines. Raw aliases the caller's data, which is
+// safe because readWhole hands over a private snapshot that nothing mutates
+// afterwards.
+func decodeLines(data []byte, limit int) (entries []Entry, skipped int) {
 	lines := bytes.Split(data, []byte("\n"))
-	for i := len(lines) - 1; i >= 0 && len(records) < limit; i-- {
+	for i := len(lines) - 1; i >= 0 && len(entries) < limit; i-- {
 		line := bytes.TrimSpace(lines[i])
 		if len(line) == 0 {
 			continue
@@ -128,7 +148,7 @@ func decodeLines(data []byte, limit int) (records []Record, skipped int) {
 			skipped++
 			continue
 		}
-		records = append(records, rec)
+		entries = append(entries, Entry{Record: rec, Raw: lines[i]})
 	}
-	return records, skipped
+	return entries, skipped
 }

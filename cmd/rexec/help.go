@@ -495,10 +495,10 @@ exit_code, failure_kind ("-" when the invocation completed normally), duration_m
 lock_wait_ms and exec_ms. Correlate a row with diagnostics.log by its invocation_id, and
 read rexec help logging for the full record.
 
---json emits every field of each selected record, one JSON object per line, in the same
-shape history.jsonl stores. It prints nothing at all when there is no history, so a
-consumer parsing stdout never meets a prose line; the default rendering says "no history
-recorded" instead.
+--json copies each selected record out verbatim, one JSON line per record, byte-identical
+to the line history.jsonl stores — including any field a different rexec version wrote.
+It prints nothing at all when there is no history, so a consumer parsing stdout never
+meets a prose line; the default rendering says "no history recorded" instead.
 
 Records continue into the rotated history.jsonl.1 when the current generation holds fewer
 than N. Read-only and strictly local: it contacts no worker, takes no workspace lock, and

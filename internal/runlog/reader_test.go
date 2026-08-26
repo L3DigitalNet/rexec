@@ -29,10 +29,10 @@ func writeGeneration(t *testing.T, dir, name string, ids ...string) {
 	}
 }
 
-func ids(records []Record) []string {
-	out := make([]string, 0, len(records))
-	for _, r := range records {
-		out = append(out, r.InvocationID)
+func ids(entries []Entry) []string {
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, e.Record.InvocationID)
 	}
 	return out
 }
@@ -199,7 +199,7 @@ func TestReadLastPreservesFields(t *testing.T) {
 	if len(records) != 1 {
 		t.Fatalf("ReadLast returned %d records, want 1", len(records))
 	}
-	got, err := json.Marshal(records[0])
+	got, err := json.Marshal(records[0].Record)
 	if err != nil {
 		t.Fatalf("re-marshal: %v", err)
 	}
@@ -209,5 +209,34 @@ func TestReadLastPreservesFields(t *testing.T) {
 	}
 	if string(got) != string(wantJSON) {
 		t.Errorf("round trip\n got %s\nwant %s", got, wantJSON)
+	}
+}
+
+// FR-024 makes the raw line, not the decoded record, the contract of
+// `rexec history --json`. This fixture is deliberately hostile to a
+// re-marshalling reader: the keys are out of struct order, the separators carry
+// extra spaces, and "operator" is a field this build does not define, so any
+// decode-then-encode path would visibly rewrite it.
+func TestReadLastRetainsRawLine(t *testing.T) {
+	t.Parallel()
+
+	dir := logDir(t)
+	line := `{ "invocation_id" : "odd" ,  "exit_code": 0, "mode":"remote", "operator":"future-rexec", "started_at":"2026-08-26T09:30:15-04:00" }`
+	if err := os.WriteFile(filepath.Join(dir, HistoryName), []byte(line+"\n"), 0o600); err != nil {
+		t.Fatalf("write history: %v", err)
+	}
+
+	entries, err := ReadLast(dir, 1)
+	if err != nil {
+		t.Fatalf("ReadLast: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("ReadLast returned %d entries, want 1", len(entries))
+	}
+	if got := string(entries[0].Raw); got != line {
+		t.Errorf("Raw =\n %s\nwant\n %s", got, line)
+	}
+	if entries[0].Record.InvocationID != "odd" {
+		t.Errorf("Record.InvocationID = %q, want odd", entries[0].Record.InvocationID)
 	}
 }

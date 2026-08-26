@@ -9,6 +9,17 @@ import (
 	"github.com/L3DigitalNet/remote-execution/internal/runlog"
 )
 
+// historyEntry pairs a record with the bytes the reader would have carried for
+// it, which is what the writer renders under --json.
+func historyEntry(t *testing.T, rec runlog.Record) runlog.Entry {
+	t.Helper()
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatalf("marshal record %s: %v", rec.InvocationID, err)
+	}
+	return runlog.Entry{Record: rec, Raw: raw}
+}
+
 func historyRecord(id string) runlog.Record {
 	return runlog.Record{
 		InvocationID: id,
@@ -30,7 +41,7 @@ func TestWriteHistoryTable(t *testing.T) {
 	rec.FailureKind = "worker_unavailable"
 
 	var out strings.Builder
-	if err := writeHistory(&out, []runlog.Record{rec, historyRecord("inv-2")}, false); err != nil {
+	if err := writeHistory(&out, []runlog.Entry{historyEntry(t, rec), historyEntry(t, historyRecord("inv-2"))}, false); err != nil {
 		t.Fatalf("writeHistory: %v", err)
 	}
 	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
@@ -64,7 +75,7 @@ func TestWriteHistoryPreservesOrder(t *testing.T) {
 	t.Parallel()
 
 	var out strings.Builder
-	if err := writeHistory(&out, []runlog.Record{historyRecord("newest"), historyRecord("older")}, false); err != nil {
+	if err := writeHistory(&out, []runlog.Entry{historyEntry(t, historyRecord("newest")), historyEntry(t, historyRecord("older"))}, false); err != nil {
 		t.Fatalf("writeHistory: %v", err)
 	}
 	if newest, older := strings.Index(out.String(), "newest"), strings.Index(out.String(), "older"); newest > older {
@@ -78,7 +89,7 @@ func TestWriteHistoryJSONLines(t *testing.T) {
 	t.Parallel()
 
 	var out strings.Builder
-	if err := writeHistory(&out, []runlog.Record{historyRecord("inv-1"), historyRecord("inv-2")}, true); err != nil {
+	if err := writeHistory(&out, []runlog.Entry{historyEntry(t, historyRecord("inv-1")), historyEntry(t, historyRecord("inv-2"))}, true); err != nil {
 		t.Fatalf("writeHistory: %v", err)
 	}
 	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
@@ -128,10 +139,42 @@ func TestWriteHistoryUnparsableTimestamp(t *testing.T) {
 	rec := historyRecord("inv-1")
 	rec.StartedAt = "not-a-timestamp"
 	var out strings.Builder
-	if err := writeHistory(&out, []runlog.Record{rec}, false); err != nil {
+	if err := writeHistory(&out, []runlog.Entry{historyEntry(t, rec)}, false); err != nil {
 		t.Fatalf("writeHistory: %v", err)
 	}
 	if !strings.Contains(out.String(), "not-a-timestamp") {
 		t.Errorf("unparsable started_at was not rendered verbatim:\n%s", out.String())
+	}
+}
+
+// FR-024 makes --json a byte-identical copy of the selected source lines. The
+// fixture line is shaped the way a re-marshalling writer could not reproduce —
+// keys out of struct order, padding around the separators, and "operator", a
+// field this build does not define — so the assertion fails the moment the
+// writer decodes and re-encodes instead of copying.
+func TestWriteHistoryJSONIsVerbatim(t *testing.T) {
+	t.Parallel()
+
+	raw := `{ "invocation_id" : "odd" ,  "mode":"remote", "operator":"future-rexec", "started_at":"2026-08-26T09:30:15-04:00", "exit_code": 0 }`
+	rec := historyRecord("odd")
+	rec.StartedAt = "2026-08-26T09:30:15-04:00"
+	entry := runlog.Entry{Record: rec, Raw: []byte(raw)}
+
+	var out strings.Builder
+	if err := writeHistory(&out, []runlog.Entry{entry}, true); err != nil {
+		t.Fatalf("writeHistory --json: %v", err)
+	}
+	if got, want := out.String(), raw+"\n"; got != want {
+		t.Errorf("--json output\n got %q\nwant %q", got, want)
+	}
+
+	// The same entry still renders as a row, because the table reads the
+	// decoded record rather than the raw line.
+	var table strings.Builder
+	if err := writeHistory(&table, []runlog.Entry{entry}, false); err != nil {
+		t.Fatalf("writeHistory: %v", err)
+	}
+	if !strings.Contains(table.String(), "odd") {
+		t.Errorf("table did not render the record:\n%s", table.String())
 	}
 }
