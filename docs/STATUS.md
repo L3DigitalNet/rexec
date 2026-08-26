@@ -23,12 +23,13 @@
 - A fleet usage review of 1,421 telemetry records and 4,468 agent invocations is published at `docs/reviews/2026-08-26-rexec-fleet-usage-review.md`.
 - The review's source defect (git-context aborting on rsync exit 24) and diagnostic gaps 1-5, 7 were fixed 2026-08-26.
 - Version-alias 8 was also fixed 2026-08-26; recs 6/13, 8's history reader, and 9-12 landed 2026-08-26 too (26 commits, `rev-285..rev-356`).
-- Spec `docs/specs/rexec-tool.md` revision 0.6 (FR-019 through FR-024) is now implemented and converged at cross-agent review.
-- Remaining owner-decision items (editorial spec passes, fleet rollout, a possible v0.4.0) are tracked in `docs/TODO.md`.
+- Spec `docs/specs/rexec-tool.md` reached revision 0.7, governing mirror deletion: perishable exclusions (FR-025), nested-worktree purge (FR-026), and bounded single-recovery divergence (FR-027, ERR-011). FR-019 through FR-027 are implemented in the development build, unreleased.
+- Issues #9 (transport-killed run wedges the mirror), #10 (excluded-content-only orphan misreported as local instability), and #11 (sibling worktree content leaking into the mirror) are resolved in code, pending the v0.4.0 release.
+- Remaining owner-decision items (fleet rollout of the new optional keys, a possible v0.4.0 cut) are tracked in `docs/TODO.md`.
 - Observed economics: 68.5% of completed invocations run under five seconds at a 4.7:1 transport-to-work ratio, while the top 1% consume 72.1% of remote execution time.
 - The worker runs the v0.2 worker baseline (pinned mise 2026.8.3, store-v1); rollback is the manifest-removal switch per the operations runbook.
 - `docs/usage.md` documents the CLI, migration, and coupled cutover/rollback; revised 2026-08-26 to name v0.3.0.
-- The installed `~/.local/bin/rexec` symlink now reports `v0.3.0-44-grev-356`, a dev build past the v0.3.0 tag.
+- The installed `~/.local/bin/rexec` symlink now reports `v0.3.0-53-grev-023`, a dev build past the v0.3.0 tag.
 - AC-32 Debian parity is live-verified (apt install of ccache on a Debian 13 target); all acceptance criteria now pass on live hardware.
 - Released review fixes harden SSH/config boundaries, canonical path containment, execution logs, cancellation, and concurrent logging.
 - A full-codebase Go style review closed twelve findings; the stuttering `remote.RemoteCommand` is now `remote.Command`.
@@ -37,6 +38,4 @@
 - `doctor` parses `/etc/os-release` instead of sourcing it, so no rexec path evaluates remote file content as shell.
 - The built-in host and generated config default to `rexec`; `docs/usage.md` and embedded help match the live-tested behavior.
 - The installed clean `v0.1.3` binary passed a final live `rexec` smoke and doctor check after the full dirty-tree E2E matrix.
-- `docs/designs/2026-08-09-lxc-toolchain-environments-design.md` is approved and formalized by the two target specifications.
-- The target selects mandatory root config, remote-only execution, pinned mise, shared exact tools, and diagnostic dependency/Git boundaries.
-- The target is not implemented; usage documentation, worker baseline, CLI, and adopting repository configs remain on the v0.1.3 contract.
+- `docs/designs/2026-08-09-lxc-toolchain-environments-design.md` is approved and formalized by the two target specifications; the target it describes is released as v0.3.0, with the post-0.3.0 mirror-deletion work above already implemented ahead of v0.4.0.
