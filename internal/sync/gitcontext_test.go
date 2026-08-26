@@ -1,6 +1,9 @@
 package sync
 
 import (
+	"context"
+	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	osexec "os/exec"
@@ -10,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/L3DigitalNet/remote-execution/internal/config"
+	"github.com/L3DigitalNet/remote-execution/internal/exec"
 )
 
 // These tests drive the real system rsync and the real system git between
@@ -444,5 +448,117 @@ func TestPushGitContextRefusesAnUnusableMirrorRoot(t *testing.T) {
 				t.Fatalf("PushGitContext accepted mirror root %q", root)
 			}
 		})
+	}
+}
+
+// gitContextPass scripts one rsync invocation for gitContextRunner, including
+// what that invocation writes to standard error.
+type gitContextPass struct {
+	code   int
+	stderr string
+}
+
+// gitContextRunner replays scripted rsync results for PushGitContext. It is
+// separate from converge_test.go's fakeRunner because these cases turn on what
+// rsync wrote to standard error, which the convergence tests never inspect.
+type gitContextRunner struct {
+	passes []gitContextPass
+	calls  int
+}
+
+func (r *gitContextRunner) run(_ context.Context, c exec.Cmd) (string, int, error) {
+	r.calls++
+	if r.calls > len(r.passes) {
+		return "", 0, fmt.Errorf("gitContextRunner: unexpected rsync invocation %d", r.calls)
+	}
+	p := r.passes[r.calls-1]
+	if p.stderr != "" && c.Stderr != nil {
+		if _, err := io.WriteString(c.Stderr, p.stderr); err != nil {
+			return "", 0, err
+		}
+	}
+	return "", p.code, nil
+}
+
+func gitContextSyncer(r *gitContextRunner) *Syncer {
+	return &Syncer{
+		Host:           "worker",
+		RemoteWorktree: "/wt",
+		Stderr:         io.Discard,
+		Run:            r.run,
+	}
+}
+
+// Regression (2026-08-26 fleet usage review, Finding 2): a ref deleted by an
+// ordinary concurrent Git operation makes the refs pass exit 24, which used to
+// fail the whole transfer and abort an unrelated remote gate.
+func TestPushGitContextAbsorbsVanishedRefs(t *testing.T) {
+	t.Parallel()
+
+	const vanished = "file has vanished: \"/repo/.git/refs/heads/topic\"\n"
+	// Three scripted results: the object pass churns, its single retry
+	// succeeds, and the state pass follows.
+	r := &gitContextRunner{passes: []gitContextPass{{code: 24, stderr: vanished}, {}, {}}}
+	if err := gitContextSyncer(r).PushGitContext(t.Context(), GitContext{CommonDir: "/repo/.git", GitDir: "/repo/.git"}); err != nil {
+		t.Fatalf("PushGitContext: %v", err)
+	}
+	if r.calls != 3 {
+		t.Errorf("rsync invocations = %d, want 3 (object pass, its retry, state pass)", r.calls)
+	}
+}
+
+// Churn that outlasts the retry is still not a failure: the vanished ref does
+// not exist locally either, so the materialized context is not wrong about it.
+func TestPushGitContextAbsorbsRepeatedVanishedRefs(t *testing.T) {
+	t.Parallel()
+
+	r := &gitContextRunner{passes: []gitContextPass{{code: 24}, {code: 24}, {}}}
+	if err := gitContextSyncer(r).PushGitContext(t.Context(), GitContext{CommonDir: "/repo/.git", GitDir: "/repo/.git"}); err != nil {
+		t.Fatalf("PushGitContext: %v", err)
+	}
+	if r.calls != 3 {
+		t.Errorf("rsync invocations = %d, want 3 (object pass, its retry, state pass)", r.calls)
+	}
+}
+
+func TestPushGitContextReportsRealFailures(t *testing.T) {
+	t.Parallel()
+
+	r := &gitContextRunner{passes: []gitContextPass{{
+		code:   23,
+		stderr: "rsync: [sender] send_files failed to open \"/repo/.git/objects/ab/cd\": Permission denied (13)\n",
+	}}}
+	err := gitContextSyncer(r).PushGitContext(t.Context(), GitContext{CommonDir: "/repo/.git", GitDir: "/repo/.git"})
+	if err == nil {
+		t.Fatal("PushGitContext accepted exit 23")
+	}
+	if code, ok := ExitCode(err); !ok || code != 23 {
+		t.Errorf("ExitCode = (%d, %v), want (23, true): callers classify on the wrapped *RsyncError", code, ok)
+	}
+	if !strings.Contains(err.Error(), "Permission denied") {
+		t.Errorf("error %q does not quote rsync's own diagnostic", err)
+	}
+	if r.calls != 1 {
+		t.Errorf("rsync invocations = %d, want 1: a non-24 failure is not retried", r.calls)
+	}
+}
+
+// The vanished-file line is what a genuine failure must surface, and it must
+// precede the argv so a `tail -n` of rexec output does not lose it.
+func TestPushGitContextErrorQuotesTheVanishedLineBeforeArgv(t *testing.T) {
+	t.Parallel()
+
+	const vanished = "file has vanished: \"/repo/.git/refs/heads/topic\""
+	r := &gitContextRunner{passes: []gitContextPass{{code: 12, stderr: vanished + "\nrsync: connection unexpectedly closed\n"}}}
+	err := gitContextSyncer(r).PushGitContext(t.Context(), GitContext{CommonDir: "/repo/.git", GitDir: "/repo/.git"})
+	if err == nil {
+		t.Fatal("PushGitContext accepted exit 12")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, vanished) {
+		t.Fatalf("error %q does not quote the vanished-file line", msg)
+	}
+	if strings.Index(msg, vanished) > strings.Index(msg, "--include=") {
+		t.Errorf("error %q places the diagnostic after the argv", msg)
 	}
 }

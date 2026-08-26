@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -279,6 +280,9 @@ func (s *Syncer) GitContextDest() string {
 // wrote; merging them is impossible, because the two sources are different
 // directories whenever the caller is in a `git worktree` checkout.
 //
+// A ref deleted while pass one runs is absorbed rather than reported: see the
+// exit-24 handling below for why that is consistent and not a swallowed error.
+//
 // The config is deliberately not written here: the caller writes it remotely in
 // the same round trip that proves consistency, because pass one has just
 // deleted it and a context without it must never be left behind as if it were
@@ -314,17 +318,118 @@ func (s *Syncer) PushGitContext(ctx context.Context, gc GitContext) error {
 			p.filters,
 			p.deleteExcluded,
 		)
-		_, code, err := s.run(ctx, exec.Cmd{Argv: argv, Stderr: s.Stderr})
-		if err != nil {
-			return fmt.Errorf("sync: git context transfer: %w", err)
-		}
-		// Unlike the mirror transfer there is no churn to absorb: the object
-		// store is append-only and HEAD and index are single small files, so a
-		// partial-transfer status here is a real failure rather than a signal
-		// to converge.
-		if code != 0 {
-			return &RsyncError{Argv: argv, Code: code}
+		// gitContextRetries bounds the churn retry to a single extra attempt:
+		// one retry is enough to rebuild a file list without the vanished ref,
+		// and looping further would let a repository under continuous ref
+		// activity stall the transfer instead of proceeding with a context that
+		// is already consistent.
+		const gitContextRetries = 1
+		for attempt := 0; ; attempt++ {
+			tail := &stderrTail{w: s.Stderr}
+			_, code, err := s.run(ctx, exec.Cmd{Argv: argv, Stderr: tail})
+			if err != nil {
+				return fmt.Errorf("sync: git context transfer: %w", err)
+			}
+			if code == 0 {
+				break
+			}
+			// Exit 24 is source-tree churn, not failure. `/refs/***` is part of
+			// pass one's allow-list and refs are mutable: `git branch -d`, a
+			// stash, `git worktree remove`, or a background fetch can delete one
+			// between rsync's file list and the transfer, which is precisely
+			// what 24 reports. Failing the pass on it killed unrelated remote
+			// gates at rexec exit 22 (Finding 2 of
+			// docs/reviews/2026-08-26-rexec-fleet-usage-review.md). One retry is
+			// attempted so the rebuilt file list can also --delete the now-absent ref from the worker; if the
+			// retry churns again the pass is accepted, because a ref that no
+			// longer exists locally cannot make the remote context wrong about
+			// any revision the caller can name.
+			//
+			// Exit 23 stays fatal here. The mirror's convergence loop can tell
+			// churn from a standing defect by re-running an itemized pass; this
+			// transfer has no such loop, and pass one carries
+			// --delete-excluded, so accepting an unexplained partial transfer
+			// would leave a half-deleted, half-rewritten Git directory behind
+			// and present it as usable.
+			if code == exitVanishedSource {
+				if attempt < gitContextRetries {
+					continue
+				}
+				break
+			}
+			rerr := &RsyncError{Argv: argv, Code: code}
+			if diag := tail.highlights(); diag != "" {
+				// The diagnostic precedes the argv-bearing RsyncError text on
+				// purpose: rexec output is commonly read through `tail -n`, and
+				// the argv of a git-context pass is long enough to push the one
+				// line that names the cause off the end.
+				return fmt.Errorf("sync: git context transfer failed (%s): %w", diag, rerr)
+			}
+			return rerr
 		}
 	}
 	return nil
+}
+
+// stderrTailLimit bounds the retained copy of rsync's diagnostics. rsync can
+// emit one line per unreadable file, and this buffer exists only to quote the
+// cause in an error message, so the tail is kept and the head discarded.
+const stderrTailLimit = 8192
+
+// stderrTailLines is how many diagnostic lines a failure quotes. More than a
+// few turns the error into a log dump and defeats the reason it is inlined.
+const stderrTailLines = 3
+
+// stderrTail relays rsync's standard error to the caller's writer while keeping
+// a bounded copy of the tail for [stderrTail.highlights].
+//
+// It exists because [exec.Cmd] never buffers output for replay: without this
+// tee the line naming the failed path is streamed past and the returned error
+// can only report an exit code. A nil w is written to os.Stderr, matching
+// exec.Cmd's own nil-Stderr contract — wrapping without that fallback would
+// silently swallow rsync's diagnostics for any caller that left Stderr unset.
+type stderrTail struct {
+	w   io.Writer
+	buf []byte
+}
+
+func (t *stderrTail) Write(p []byte) (int, error) {
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > stderrTailLimit {
+		t.buf = t.buf[len(t.buf)-stderrTailLimit:]
+	}
+	if t.w == nil {
+		return os.Stderr.Write(p)
+	}
+	return t.w.Write(p)
+}
+
+// highlights returns the diagnostic lines worth quoting in an error, joined by
+// "; ", or "" when rsync said nothing.
+//
+// rsync prefixes its own messages with "rsync:" (and the vanished-file notice
+// with "file has vanished:"), while progress and summary noise does not carry
+// that prefix, so those lines are preferred. When none match — an unfamiliar
+// rsync version, or a message from the remote shell — the last lines are
+// quoted rather than nothing, because an unexplained exit code is the failure
+// mode this whole mechanism exists to remove.
+func (t *stderrTail) highlights() string {
+	var lines, all []string
+	for line := range strings.SplitSeq(string(t.buf), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		all = append(all, line)
+		if strings.Contains(line, "rsync:") || strings.Contains(line, "file has vanished:") {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) == 0 {
+		lines = all
+	}
+	if len(lines) > stderrTailLines {
+		lines = lines[len(lines)-stderrTailLines:]
+	}
+	return strings.Join(lines, "; ")
 }
