@@ -31,7 +31,7 @@ related:
 | 0.3 | 2026-08-10 | Codex | Pin mise v2026.8.3, align core/backend declaration grammar, and close residual CLI, pull-cancellation, migration, and acceptance ambiguity. |
 | 0.4 | 2026-08-10 | Codex | Specify cancellation statuses, SSH schema/defaults, job precedence, and management mutation boundaries; align the worker-owned mise pin. |
 | 0.5 | 2026-08-10 | Codex | Bound SSH controls, align effective transport acceptance, and make cancellation state and verification explicit. |
-| 0.6 | 2026-08-26 | Claude Code | Add compiled fleet defaults, descriptive routing declarations, nested-worktree mirror exclusion, lock holder visibility with `rexec status`, declared worker executables, and the `rexec history` reader from the 2026-08-26 fleet usage review. Clarified in review: FR-001 and C-001 are scoped to repository-dependent operations with the repository-independent help and version forms enumerated, and the opt-in Git context is restated as sanitized, non-authoritative, and disposable rather than read-only. |
+| 0.6 | 2026-08-26 | Claude Code | Add compiled fleet defaults, descriptive routing declarations, nested-worktree mirror exclusion, lock holder visibility with `rexec status`, declared worker executables, and the `rexec history` reader from the 2026-08-26 fleet usage review. Clarified in review: FR-001 and C-001 are scoped to repository-dependent operations with the repository-independent help and version forms enumerated, the opt-in Git context is restated as sanitized, non-authoritative, and disposable rather than read-only, and the stale Git-metadata prohibitions in NG-005, WH-001, and Appendix B.2 are corrected now that FR-015 shipped in v0.3.0. |
 
 This specification is living until approved. Post-approval changes require a revision row and owner approval when they affect scope or behavior.
 
@@ -60,14 +60,14 @@ The target release makes remote intent and repository requirements unambiguous. 
 | NG-002 | Act as a general task runner or execute repository-authored bootstrap remedies. | Tool acquisition and command execution require bounded, typed contracts. |
 | NG-003 | Make the remote mirror authoritative or synchronize it bidirectionally. | The saved local checkout is the sole source authority. |
 | NG-004 | Require commit, push, or remote checkout before execution. | Dirty and untracked saved files are first-class inputs. |
-| NG-005 | Synthesize or synchronize remote Git metadata as part of this release. | Git object and worktree semantics require an independent design. |
+| NG-005 | Synchronize authoritative Git metadata — Git configuration, remotes, hooks, or credentials — to the worker, or pull any Git metadata back into the local repository. | Local Git authority and credential isolation must hold in every release; the sanitized disposable context FR-015 materializes is deliberately none of these. |
 | NG-006 | Provide runner-grade isolation, multi-worker scheduling, or CI replacement. | The target is one trusted interactive worker. |
 
 ### 2.3 Won't Have in v1 (deferred — not never)
 
 | ID | Deferred Capability | Why Deferred | Revisit When |
 | --- | --- | --- | --- |
-| WH-001 | Remote Git objects, references, and history. | Correct authority and worktree semantics are unresolved. | A separately approved Git-context design exists. |
+| WH-001 | Remote Git objects, references, and history. | Delivered: the capability was deferred only while authority and worktree semantics were unresolved, issue #6 supplied the approved design, and the `[sync].git_context` opt-in specified by FR-015 shipped in v0.3.0 (`rev-307`). | Delivered; the ID is retained as a historical identifier and no revisit is pending. |
 | WH-002 | Automatic project dependency bootstrap. | Display-only remedies close false readiness without creating a task engine. | A separately approved bootstrap design exists. |
 | WH-003 | OCI execution for system-library conflicts. | No repository has demonstrated the need. | A real project cannot run against the maintained LXC baseline. |
 | WH-004 | Multiple workers or automatic cost-based routing. | The current use case has one dedicated worker. | Measured queueing or availability requires scheduling. |
@@ -78,7 +78,7 @@ The target release makes remote intent and repository requirements unambiguous. 
 | --- | --- |
 | System owns | CLI behavior, `.rexec.toml` schema, local validation, workspace identity, synchronization orchestration, command lifecycle, artifact pull, diagnostics, and client records. |
 | System depends on | Git root discovery, system `ssh` and `rsync`, OpenSSH alias configuration, and the worker contract in SPEC-8T82. |
-| System does not own | Repository contents, SSH endpoint details beyond the alias, project dependency managers, remote Git metadata, or the Proxmox/LXC lifecycle. |
+| System does not own | Repository contents, SSH endpoint details beyond the alias, project dependency managers, Git object and worktree semantics beyond the disposable context FR-015 materializes, or the Proxmox/LXC lifecycle. |
 
 ## 3. Context
 
@@ -362,7 +362,7 @@ Authentication is delegated to system OpenSSH configuration and its existing key
 | Actor / Role | Allowed Actions | Denied Actions |
 | --- | --- | --- |
 | Local user or their coding agent | Execute declared repository commands and explicit management operations on the trusted worker. | Implicit local fallback, paths outside validated roots, and undeclared installer scripts. |
-| Rexec client | Orchestrate SSH/rsync, typed convergence, workspace mutation, and explicit pulls. | Manage SSH credentials, synthesize Git state, or execute display-only remedies. |
+| Rexec client | Orchestrate SSH/rsync, typed convergence, workspace mutation, explicit pulls, and the FR-015 disposable Git context. | Manage SSH credentials, transfer Git configuration/remotes/hooks/credentials, pull Git metadata back into the local repository, or execute display-only remedies. |
 
 ### 13.3 Secrets
 
