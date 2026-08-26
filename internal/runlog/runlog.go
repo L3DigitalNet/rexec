@@ -218,6 +218,12 @@ type Record struct {
 	PreflightMS int64 `json:"preflight_ms"`
 	LockWaitMS  int64 `json:"lock_wait_ms"`
 
+	// GitContextMS is the wall-clock time spent materializing the sanitized
+	// Git context, 0 when [sync].git_context is off and the phase never ran.
+	// Without it that work is charged to no phase at all, and a run whose
+	// overhead is dominated by it looks unexplained next to sync_ms.
+	GitContextMS int64 `json:"git_context_ms"`
+
 	// ExitCode is the status rexec returned to its caller.
 	ExitCode int `json:"exit_code"`
 

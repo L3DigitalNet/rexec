@@ -206,6 +206,14 @@ func (r *runRecorder) observeLockWait(d time.Duration) {
 	}
 }
 
+// observeGitContext records the sanitized-Git-context materialization, which
+// both the run path and `rexec sync` perform.
+func (r *runRecorder) observeGitContext(d time.Duration) {
+	if r != nil {
+		r.rec.GitContextMS = d.Milliseconds()
+	}
+}
+
 // observeParallel records the CPU detection and job-count outcome.
 func (r *runRecorder) observeParallel(detected, jobs int, injected bool) {
 	if r == nil {

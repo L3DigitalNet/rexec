@@ -929,6 +929,7 @@ Each history record carries:
   pull_outcome      artifact-retrieval reason, separate from outcome
   preflight_ms      worker availability-check duration
   lock_wait_ms      workspace-lock acquisition duration
+  git_context_ms    Git-context materialization duration, 0 when git_context is off
   exit_code         the status rexec returned
   failure_kind      rexec-level failure class; empty when only your command failed
   artifacts         the --pull paths requested

@@ -388,7 +388,12 @@ func cmdSyncTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		// pay for a materialization the sync was supposed to have done.
 		if rc.root.Sync.GitContext {
 			rec.enterPhase(phaseGitContext)
-			if err := rc.materializeGitContext(ctx, syncer, view.worktree); err != nil {
+			gitContextStart := time.Now()
+			err := rc.materializeGitContext(ctx, syncer, view.worktree)
+			// Timed on both the success and failure paths, so a sync that
+			// fails here still attributes the time it spent.
+			rec.observeGitContext(time.Since(gitContextStart))
+			if err != nil {
 				if cancelled := rc.cancellation(ctx, rec, phaseGitContext); cancelled != nil {
 					return rc.fail(rec, reasonPreCommandCancelled, cancelled)
 				}

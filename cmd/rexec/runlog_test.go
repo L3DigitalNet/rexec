@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/L3DigitalNet/remote-execution/internal/config"
 	"github.com/L3DigitalNet/remote-execution/internal/runlog"
@@ -370,5 +371,36 @@ func TestRunLogNeverReachesTheMirror(t *testing.T) {
 		if !strings.Contains(line, "--exclude=.rexec/") {
 			t.Errorf("push argv %q does not exclude the run log directory", line)
 		}
+	}
+}
+
+// Finding 3 of the 2026-08-26 fleet review: the git_context phase ran untimed,
+// so the seconds it costs were charged to no phase at all. The recorder side is
+// asserted directly because the phase's real duration is not reproducible.
+func TestRecorderTimesTheGitContextPhase(t *testing.T) {
+	r := &runRecorder{}
+	r.observeGitContext(7*time.Second + 100*time.Millisecond)
+	if r.rec.GitContextMS != 7100 {
+		t.Errorf("GitContextMS = %d, want 7100", r.rec.GitContextMS)
+	}
+
+	// The recorder is best-effort everywhere else, so this observer must also
+	// tolerate the disabled-logging nil receiver rather than panic mid-run.
+	var absent *runRecorder
+	absent.observeGitContext(time.Second)
+}
+
+// The phase is optional, and an invocation that never entered it must leave the
+// field zero rather than report a duration it did not spend.
+func TestGitContextDurationIsZeroWhenThePhaseDoesNotRun(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	installFakeWorker(t)
+
+	if code := run([]string{"--", "true"}); code != 0 {
+		t.Fatalf("exit status = %d, want 0", code)
+	}
+	if rec := onlyRecord(t, p); rec.GitContextMS != 0 {
+		t.Errorf("git_context_ms = %d with [sync].git_context off, want 0", rec.GitContextMS)
 	}
 }

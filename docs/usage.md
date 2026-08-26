@@ -377,6 +377,7 @@ Each `history.jsonl` record carries these fields:
 | `outcome` | The correlated reason that disambiguates `exit_code`. |
 | `pull_outcome` | Artifact-retrieval reason, separate from `outcome`. |
 | `preflight_ms`, `lock_wait_ms` | Availability-check and workspace-lock acquisition durations. |
+| `git_context_ms` | Sanitized Git-context materialization duration, `0` when `git_context` is off. |
 | `exit_code` | The status `rexec` returned. |
 | `failure_kind` | Classification of a `rexec`-level failure; empty when only the command failed. |
 | `artifacts`, `pull_ms` | Requested `--pull` paths and the retrieval duration. |

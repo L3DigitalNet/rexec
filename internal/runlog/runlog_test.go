@@ -43,6 +43,7 @@ func sample() Record {
 		ToolsInstalled:   0,
 		PreflightMS:      25,
 		LockWaitMS:       4,
+		GitContextMS:     7100,
 		ExitCode:         1,
 		FailureKind:      "",
 		Artifacts:        []string{"dist/", "reports/cov.xml"},
@@ -85,9 +86,11 @@ func TestAppendRoundTrip(t *testing.T) {
 		got.JobsEffective != want.JobsEffective || !got.ParallelInjected {
 		t.Errorf("parallelism fields = %+v, want %+v", got, want)
 	}
-	if got.SyncMS != want.SyncMS || got.ExecMS != want.ExecMS || got.PullMS != want.PullMS {
-		t.Errorf("durations = %d/%d/%d, want %d/%d/%d",
-			got.SyncMS, got.ExecMS, got.PullMS, want.SyncMS, want.ExecMS, want.PullMS)
+	if got.SyncMS != want.SyncMS || got.ExecMS != want.ExecMS || got.PullMS != want.PullMS ||
+		got.GitContextMS != want.GitContextMS {
+		t.Errorf("durations = %d/%d/%d/%d, want %d/%d/%d/%d",
+			got.SyncMS, got.ExecMS, got.PullMS, got.GitContextMS,
+			want.SyncMS, want.ExecMS, want.PullMS, want.GitContextMS)
 	}
 }
 
@@ -142,7 +145,7 @@ func TestRecordFieldNames(t *testing.T) {
 		"cpus_detected", "jobs_effective",
 		"parallel_injected", "exec_ms", "phase", "reason", "remote_execution",
 		"command_exit_code", "outcome", "pull_outcome", "preflight_ms", "lock_wait_ms",
-		"exit_code", "failure_kind", "artifacts", "pull_ms",
+		"git_context_ms", "exit_code", "failure_kind", "artifacts", "pull_ms",
 	}
 	for _, key := range want {
 		if _, ok := decoded[key]; !ok {
