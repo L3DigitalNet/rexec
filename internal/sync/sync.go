@@ -458,30 +458,40 @@ func (s *Syncer) Converge(ctx context.Context) (int, error) {
 		// leave the mirror holding it with nothing left to notice it again.
 		if len(held) > 0 && !recovered && s.canRepairMirror() {
 			recovered = true
-			targets, withinBound := removableTargets(held)
-			if !withinBound {
-				// Too much of the mirror is diverged to repair in place, and a
-				// truncated `rm -rf` list would be a large destructive operation
-				// that still left the mirror broken (FR-026, D-012).
+			// EC-015 bounds the *stuck* set, so the count is taken before
+			// eligibility filtering. Too much of the mirror is diverged to
+			// repair in place, and a truncated `rm -rf` list would be a large
+			// destructive operation that still left the mirror broken
+			// (FR-026, D-012).
+			if len(held) > maxRecoveryRemovals {
 				return passes, &MirrorError{Passes: itemized, Paths: dedupePaths(diverged, held)}
 			}
-			if len(targets) > 0 {
-				if rmErr := s.removeFromMirror(ctx, targets); rmErr != nil {
-					// Recovery is the only tool for this condition, so a failed
-					// removal cannot become success on a later pass; spending
-					// the rest of the budget would only delay the same
-					// diagnosis.
-					return passes, &MirrorError{
-						Passes:     itemized,
-						Paths:      dedupePaths(diverged, held),
-						RemovalErr: rmErr,
-					}
-				}
-				diverged = dedupePaths(diverged, held)
-				attempts--
-				skipCompare = true
-				continue
+			targets := removableTargets(held)
+			if len(targets) == 0 {
+				// The mirror is holding paths recovery may not touch — a
+				// materialized `.git`, the record directory, or something the
+				// report mangled beyond use. There is no repair, and letting
+				// the loop fall through to the quiescence check below would
+				// report success for a mirror rexec knows is inconsistent
+				// (FR-027: an undeletable path is stuck, and inability to
+				// repair is divergence).
+				return passes, &MirrorError{Passes: itemized, Paths: dedupePaths(diverged, held)}
 			}
+			if rmErr := s.removeFromMirror(ctx, targets); rmErr != nil {
+				// Recovery is the only tool for this condition, so a failed
+				// removal cannot become success on a later pass; spending
+				// the rest of the budget would only delay the same
+				// diagnosis.
+				return passes, &MirrorError{
+					Passes:     itemized,
+					Paths:      dedupePaths(diverged, held),
+					RemovalErr: rmErr,
+				}
+			}
+			diverged = dedupePaths(diverged, held)
+			attempts--
+			skipCompare = true
+			continue
 		}
 		if !last.changed {
 			return passes, nil
@@ -610,13 +620,10 @@ func CountItemizedChanges(out string) int {
 // ItemizedPaths extracts the path from each entry of an rsync
 // --itemize-changes report, in report order.
 //
-// An entry is a flag field, a space, and the root-relative path: ">f.st......
-// src/main.go", "*deleting   src/old.go". The flag field is normally eleven
-// characters, but its width and vocabulary vary across rsync versions and
-// message kinds, so the parser splits on the first run of whitespace instead of
-// slicing a fixed offset — the same versioning caution [CountItemizedChanges]
-// documents. Paths therefore keep any interior spaces, which rsync does not
-// escape here.
+// An entry is a flag field, one separator space, and the root-relative path:
+// ">f.st...... src/main.go", "*deleting   src/old.go". [itemizeEntry] owns the
+// split; paths keep every byte after the separator, including leading, trailing
+// and interior spaces, which rsync does not escape here.
 //
 // Lines with no path at all are skipped rather than reported as an empty path:
 // they would name nothing excludable, and the count for the same report still
@@ -627,22 +634,11 @@ func CountItemizedChanges(out string) int {
 // delete non-empty directory: ...". Those are not itemize entries: treating
 // their leading word as a flag field would leak an unrelated directory name
 // into the churn path list and make convergence report a false change.
-// isItemizeField rejects them by shape before the path is extracted.
+// itemizeEntry rejects them by shape before the path is extracted.
 func ItemizedPaths(out string) []string {
 	var paths []string
 	for line := range strings.SplitSeq(out, "\n") {
-		line = strings.TrimRight(line, "\r")
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		field, rest, ok := strings.Cut(line, " ")
-		if !ok {
-			continue
-		}
-		if !isItemizeField(field) {
-			continue
-		}
-		if path := strings.TrimLeft(rest, " "); path != "" {
+		if _, path, ok := itemizeEntry(line); ok {
 			paths = append(paths, path)
 		}
 	}
@@ -652,16 +648,17 @@ func ItemizedPaths(out string) []string {
 // deletionPaths returns the set of paths reported with the `*deleting` prefix,
 // which is the one itemize entry whose local counterpart is expected to be
 // absent. Everything else in the report names a file rsync intends to send.
+//
+// It shares [itemizeEntry] with [ItemizedPaths] because the result is looked up
+// by the keys that parser produced: a second, differently-tolerant split would
+// silently stop matching for exactly the paths whose spacing is unusual, and a
+// deletion that is not recognized as one is read as a vanished source instead
+// of as evidence of a stuck mirror.
 func deletionPaths(out string) map[string]struct{} {
 	var deleted map[string]struct{}
 	for line := range strings.SplitSeq(out, "\n") {
-		line = strings.TrimRight(line, "\r")
-		field, rest, ok := strings.Cut(line, " ")
+		field, path, ok := itemizeEntry(line)
 		if !ok || !strings.HasPrefix(field, "*deleting") {
-			continue
-		}
-		path := strings.TrimLeft(rest, " ")
-		if path == "" {
 			continue
 		}
 		if deleted == nil {
@@ -671,6 +668,56 @@ func deletionPaths(out string) map[string]struct{} {
 	}
 	return deleted
 }
+
+// itemizeEntry splits one report line into its flag field and its path,
+// reporting whether the line is an itemize entry with a path at all.
+//
+// The separator is exactly one space and nothing after it is trimmed, because
+// the path this returns is lstat-ed by stuck detection and can end up as an
+// `rm -rf` target. Leading spaces are legal filename bytes: the previous parser
+// cut at the first space and then trimmed the remaining run, so a directory
+// literally named " dir" was reported as "dir" and recovery would have deleted
+// the wrong path.
+//
+// That forces the split to be decided without consulting whitespace, and rsync
+// gives two shapes to decide between:
+//
+//   - The canonical one, a flag field padded to itemizeFieldWidth followed by
+//     the separator. This covers `*deleting`, whose literal is shorter than the
+//     field and is padded out to it. The path then starts at a fixed offset and
+//     its own leading spaces survive.
+//   - A narrower field, which older and non-GNU rsync builds emit and which the
+//     tolerant width band in [isItemizeField] exists for. It is accepted only
+//     when the remainder does not itself start with a space, i.e. only when
+//     padding and a leading path byte cannot be confused.
+//
+// A canonical field containing an interior space is rejected rather than
+// accepted, even though isItemizeField tolerates one for the change *count*.
+// The alternative loses in the dangerous direction: prose lines such as
+// "cannot delete non-empty directory: x" have field-legal leading bytes, and
+// admitting one here would feed an unrelated directory name to recovery. The
+// cost of the strictness is a lost itemize path on a hypothetical rsync that
+// pads inside the field — weaker diagnosis, never a wrong deletion.
+func itemizeEntry(line string) (field, path string, ok bool) {
+	line = strings.TrimRight(line, "\r")
+	if len(line) > itemizeFieldWidth+1 && line[itemizeFieldWidth] == ' ' {
+		candidate := strings.TrimRight(line[:itemizeFieldWidth], " ")
+		if !strings.Contains(candidate, " ") && isItemizeField(candidate) {
+			return candidate, line[itemizeFieldWidth+1:], true
+		}
+	}
+	candidate, rest, cut := strings.Cut(line, " ")
+	if !cut || rest == "" || strings.HasPrefix(rest, " ") || !isItemizeField(candidate) {
+		return "", "", false
+	}
+	return candidate, rest, true
+}
+
+// itemizeFieldWidth is the width rsync pads the --itemize-changes flag field to
+// before the separator space of its "%i %n" output. It is the eleven attribute
+// positions "YXcstpoguax"; the `*deleting` literal is padded out to the same
+// width, which is why its lines carry three spaces before the path.
+const itemizeFieldWidth = 11
 
 // isItemizeField reports whether field has the shape of an rsync
 // --itemize-changes flag field, as opposed to the first word of an unrelated

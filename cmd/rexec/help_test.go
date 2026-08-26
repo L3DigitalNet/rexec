@@ -498,7 +498,14 @@ func TestExclusionsTopicExplainsMirrorConsequences(t *testing.T) {
 	}{
 		{"exclusions are perishable", []string{"delete a directory locally", "removed from the mirror"}},
 		{"nested worktrees are purged", []string{"purged from the mirror on every synchronization"}},
-		{"recovery retries once", []string{"sends it once more", "exit 22"}},
+		// The removal happens once; the passes that judge it are the ordinary
+		// ones max_passes has left plus one granted pass (FR-027, EC-016).
+		// "A single retry" was the wording that contradicted the model.
+		{"the removal happens once", []string{"exactly once per", "between one and 50"}},
+		// Phrases are kept short enough to survive the topic's own line
+		// wrapping, which splits longer claims across a newline and indent.
+		{"the pass accounting after it", []string{"one granted pass", "not charged", "reports no changes at all"}},
+		{"the failure modes", []string{"more than 50 paths are stuck", "exit 22"}},
 		{"the residual case needs rexec clean", []string{"still exists locally", "rexec clean"}},
 	} {
 		for _, phrase := range want.phrases {

@@ -812,10 +812,22 @@ MIRROR RECOVERY
 
   A mirror can still end up holding content the transfer cannot reconcile — a directory
   the worker refuses to delete, or a path re-reported by every pass while the local file
-  under it never changes. rexec removes that path from the worker and sends it once more.
-  If that single retry does not converge, the run fails with exit 22, names the paths,
-  and says they did not change locally, so the failure is never mistaken for something
-  your editor did. Rebuild the workspace with:
+  under it never changes. rexec removes those paths from the worker exactly once per
+  invocation, whenever the pass that finds them names between one and 50 of them.
+
+  The removal is not a single retry. Synchronization then continues over whatever
+  ordinary passes max_passes has left, followed by one granted pass that is not charged
+  to max_passes — so at the default of 3, a mirror diagnosed on pass 2 still gets passes
+  3 and 4, and one diagnosed on pass 3 gets pass 4 alone. The grant exists because the
+  evidence can appear on the last pass, and it is a proof rather than a reprieve: the run
+  succeeds only when one of those passes reports no changes at all, never because the
+  budget ran out. Expect the pass right after a removal to re-send whatever still exists
+  locally.
+
+  When more than 50 paths are stuck, when the removal itself fails, or when no pass after
+  it comes back clean, the run fails with exit 22, names the paths, and says they did not
+  change locally, so the failure is never mistaken for something your editor did. Rebuild
+  the workspace with:
 
   rexec clean
 

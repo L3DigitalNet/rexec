@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -36,14 +37,6 @@ import (
 // exclude-rule advice that error carries would be wrong here.
 var ErrMirrorDiverged = errors.New("the remote mirror kept content that could not be reconciled; remote execution was not started")
 
-// maxRecoveryProbePaths bounds how many itemized paths one pass records local
-// metadata for. Stuck detection is a diagnosis aid, not an audit: a genuinely
-// churning cache can itemize thousands of entries per pass, and lstat-ing all
-// of them would add a filesystem walk to every convergence pass to sharpen a
-// message. The first entries of the report are enough to recognize a repeating
-// path.
-const maxRecoveryProbePaths = 500
-
 // maxRecoveryRemovals bounds one recovery's removal list. Recovery hands paths
 // to `rm -rf` on the worker, so the list stays small enough to read in the
 // remote stderr transcript it prints.
@@ -53,6 +46,12 @@ const maxRecoveryProbePaths = 500
 // is a broken mirror, and deleting an arbitrary first 50 of it would be a large
 // destructive operation that still leaves the mirror broken. `rexec clean`
 // replaces the workspace wholesale, which is the honest remedy at that scale.
+//
+// EC-015 counts *stuck* paths, so the bound is applied to the deduplicated
+// stuck set before `.git`, `.rexec` and malformed entries are filtered out (see
+// Converge). Applying it after filtering would let a 200-path divergence order
+// a removal as long as enough of it happened to be protected — the opposite of
+// what the bound is for.
 const maxRecoveryRemovals = 50
 
 // MirrorError is the diagnostic form of [ErrMirrorDiverged]: it names the paths
@@ -121,18 +120,24 @@ const undeletableMarker = "delete non-empty directory: "
 // up as arguments to a removal. rsync writes the refusal as a whole line; a
 // tracked file whose *name* contains the phrase would otherwise be reported as
 // an itemize entry and hand recovery a path the developer still wants.
+//
+// Everything after the marker is the path, byte for byte: the marker's own
+// trailing space is the protocol separator and the only whitespace stripped.
+// Trimming further was a defect — a leading or trailing space is a legal
+// filename byte, so a refusal for " dir" or "dir " would have been answered by
+// removing the unrelated "dir" instead.
 func UndeletablePaths(out string) []string {
 	var paths []string
 	for line := range strings.SplitSeq(out, "\n") {
 		line = strings.TrimRight(line, "\r")
-		rest, ok := strings.CutPrefix(line, undeletableMarker)
+		rel, ok := strings.CutPrefix(line, undeletableMarker)
 		if !ok {
-			rest, ok = strings.CutPrefix(line, "cannot "+undeletableMarker)
+			rel, ok = strings.CutPrefix(line, "cannot "+undeletableMarker)
 		}
 		if !ok {
 			continue
 		}
-		if rel := strings.TrimSpace(rest); rel != "" {
+		if rel != "" {
 			paths = append(paths, rel)
 		}
 	}
@@ -170,12 +175,17 @@ type localRecord struct {
 // The paths come from rsync and are root-relative POSIX paths; anything that is
 // absolute or escapes the root is dropped rather than probed, so a malformed
 // report can never make rexec stat outside the repository.
+//
+// Every itemized path is probed, with no cap on the report size. A cap was
+// tried and rejected: it created a blind spot exactly where the diagnosis
+// matters, because a path stuck beyond the cutoff is never compared across
+// passes and the run is then misreported as local churn — the very confusion
+// issues #9 and #10 were about. The cost is one lstat per itemized entry, which
+// is negligible beside the rsync pass that produced the entry in the first
+// place: rsync already stat-ed the whole tree to write the report.
 func (s *Syncer) snapshotLocal(paths []string, deleting map[string]struct{}) map[string]localRecord {
 	if len(paths) == 0 {
 		return nil
-	}
-	if len(paths) > maxRecoveryProbePaths {
-		paths = paths[:maxRecoveryProbePaths]
 	}
 	snap := make(map[string]localRecord, len(paths))
 	for _, p := range paths {
@@ -241,9 +251,15 @@ func stuckPaths(prev, cur map[string]localRecord, curPaths []string) []string {
 // the transfer root. A path that is absolute, empty, "." or traverses upward is
 // rejected: it cannot have come from a well-formed report, and every consumer
 // here either stats or deletes what it is given.
+//
+// Whitespace is never trimmed. Leading and trailing spaces are legal filename
+// bytes, and this function's output is both an lstat target and an `rm -rf`
+// target: normalizing " dir" to "dir" would silently retarget recovery at a
+// different file. The parsers upstream ([UndeletablePaths] and the itemize
+// parser in sync.go) strip exactly their protocol separator and hand the rest
+// over unchanged, so anything left here is path bytes.
 func cleanMirrorRel(p string) (string, bool) {
-	rel := strings.TrimSpace(p)
-	rel = strings.TrimSuffix(rel, "/")
+	rel := strings.TrimSuffix(p, "/")
 	if rel == "" || path.IsAbs(rel) {
 		return "", false
 	}
@@ -255,10 +271,16 @@ func cleanMirrorRel(p string) (string, bool) {
 }
 
 // removableTargets filters candidate paths down to the ones recovery is allowed
-// to delete from the mirror, deduplicated in first-seen order. The second
-// result is false when there are more of them than [maxRecoveryRemovals]
-// permits, in which case the caller must remove *nothing* and report the
-// divergence: the list is deliberately not truncated (FR-026, D-012).
+// to delete from the mirror, deduplicated in first-seen order.
+//
+// It applies no size bound of its own. [maxRecoveryRemovals] documents why the
+// bound belongs to the caller's *unfiltered* candidate set instead; a caller
+// that hands over more candidates than the bound permits must never reach this
+// function.
+//
+// An empty result for a non-empty candidate list is not "nothing to do": it
+// means every reported path was protected or malformed, which the caller has to
+// report as an unrepairable divergence rather than as success (FR-027).
 //
 // `.git` and `.rexec` are refused at every depth even though the exclusion list
 // already means the mirror should not contain them: this is the last gate
@@ -266,7 +288,7 @@ func cleanMirrorRel(p string) (string, bool) {
 // `[sync] git_context` enabled the mirror's `.git` is a real materialized
 // directory the remote gates read. Removing it mid-run would break the
 // invocation in a way that looks like a Git failure on the worker.
-func removableTargets(candidates []string) ([]string, bool) {
+func removableTargets(candidates []string) []string {
 	var out []string
 	seen := make(map[string]struct{}, len(candidates))
 	for _, candidate := range candidates {
@@ -283,10 +305,7 @@ func removableTargets(candidates []string) ([]string, bool) {
 		seen[rel] = struct{}{}
 		out = append(out, rel)
 	}
-	if len(out) > maxRecoveryRemovals {
-		return nil, false
-	}
-	return out, true
+	return out
 }
 
 // protectedMirrorPaths are the mirror subtrees recovery never removes. They are
@@ -316,9 +335,22 @@ func (s *Syncer) canRepairMirror() bool {
 //
 // The hook is preferred whenever it is set, including in local mode, so a
 // caller can always observe or intercept what rexec removes. Local mode without
-// a hook removes directly, under the same containment check the remote path
+// a hook removes directly, under the same containment guarantee the remote path
 // performs, mirroring how Pull resolves a local-mode artifact itself instead of
 // requiring a remote resolver.
+//
+// Containment here is enforced by the kernel, not by string comparison. Removal
+// goes through an [os.Root] opened on the mirror, so every component of every
+// relative path is resolved inside it and a symlink at any component is refused
+// rather than followed. safety.ValidateUnderRoot is retained ahead of it for
+// the rejections it owns — an absolute path, traversal, a blank component, the
+// mirror root itself — but it is lexical by construction and documents that it
+// cannot see a symlink: with only that check, a reported "link/subdir" where
+// <mirror>/link points outside the mirror would have deleted the external
+// target. This is `rm -rf` on a path parsed out of rsync's output, so the
+// filesystem must enforce the boundary. The remote half of this contract is the
+// realpath check in internal/remote/ops.go (removeUnderRootTarget); both ends
+// must keep refusing an escape, and neither may be relaxed alone.
 func (s *Syncer) removeFromMirror(ctx context.Context, rels []string) error {
 	if len(rels) == 0 {
 		return nil
@@ -329,12 +361,25 @@ func (s *Syncer) removeFromMirror(ctx context.Context, rels []string) error {
 	if s.Host != "" {
 		return errors.New("sync: no mirror removal hook for a hosted worker")
 	}
+	root, err := os.OpenRoot(s.RemoteWorktree)
+	if err != nil {
+		// A mirror that does not exist holds nothing to remove: the nested
+		// worktree purge runs before the first transfer has created it. The
+		// remote script makes the same judgement in removeUnderRootPrelude,
+		// and treating it as an error there would fail every cold run.
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("sync: open the mirror root %q: %w", s.RemoteWorktree, err)
+	}
+	// Closing the root only releases the directory handle; the removals below
+	// report their own failures, so there is no outcome left for it to carry.
+	defer func() { _ = root.Close() }()
 	for _, rel := range rels {
-		target, err := safety.ValidateUnderRoot(s.RemoteWorktree, rel)
-		if err != nil {
+		if _, err := safety.ValidateUnderRoot(s.RemoteWorktree, rel); err != nil {
 			return fmt.Errorf("sync: remove %q from the mirror: %w", rel, err)
 		}
-		if err := os.RemoveAll(filepath.FromSlash(target)); err != nil {
+		if err := root.RemoveAll(filepath.FromSlash(rel)); err != nil {
 			return fmt.Errorf("sync: remove %q from the mirror: %w", rel, err)
 		}
 	}
@@ -359,12 +404,17 @@ func (s *Syncer) purgeNestedWorktrees(ctx context.Context) error {
 	if len(s.NestedWorktrees) == 0 || !s.canRepairMirror() {
 		return nil
 	}
-	targets, ok := removableTargets(nestedWorktreeRels(s.NestedWorktrees))
-	if !ok {
+	rels := nestedWorktreeRels(s.NestedWorktrees)
+	// Bound the registered set, not the filtered one, for the same reason
+	// Converge does: the limit is on how much of the mirror one operation may
+	// delete, and filtering first would let an arbitrarily large registration
+	// through whenever enough of it was discarded.
+	if len(rels) > maxRecoveryRemovals {
 		return fmt.Errorf(
 			"sync: purge nested worktrees from the mirror: more than %d nested worktrees are registered;"+
 				" run `rexec clean` and synchronize again", maxRecoveryRemovals)
 	}
+	targets := removableTargets(rels)
 	if len(targets) == 0 {
 		return nil
 	}

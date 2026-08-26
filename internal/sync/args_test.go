@@ -257,3 +257,31 @@ func TestBuildArgsCarriesTheRemoteShellInBothDirections(t *testing.T) {
 		}
 	}
 }
+
+// A configured pattern may legitimately begin with a byte rsync's filter
+// language also uses — `+`, `-`, and `!` are the merge-file rule prefixes and
+// the list-clearing token — and it may contain spaces. Each rule must reach
+// rsync as exactly one argv element, with the pattern intact after the "-p "
+// or "H " prefix rexec adds: rexec never builds a shell command line for the
+// transfer, so nothing re-splits these, and a pattern that arrived split or
+// re-quoted would silently withhold the wrong paths.
+func TestFilterArgsKeepMetacharacterPatternsInOneElement(t *testing.T) {
+	t.Parallel()
+
+	excludes := []string{"+dir/", "-dir/", "!", "- with space/", "+ /anchored"}
+	got := BuildArgs("rsync", "/s/", "/d/", nil, FilterRules(excludes, nil), false)
+
+	var seen []string
+	for _, arg := range got {
+		if rule, ok := strings.CutPrefix(arg, "--filter="); ok {
+			seen = append(seen, rule)
+		}
+	}
+	want := []string{"-p +dir/", "-p -dir/", "-p !", "-p - with space/", "-p + /anchored"}
+	if !slices.Equal(seen, want) {
+		t.Errorf("filter rules\n got %q\nwant %q", seen, want)
+	}
+	if len(seen) != len(excludes) {
+		t.Errorf("got %d filter arguments for %d patterns: each pattern must be one element", len(seen), len(excludes))
+	}
+}
