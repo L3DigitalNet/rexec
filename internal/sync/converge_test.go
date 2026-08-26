@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -88,16 +89,18 @@ func TestConvergeStabilizesAfterChurn(t *testing.T) {
 	}
 }
 
-// AC-17: continuous churn must fail with the spec's message and must not be
-// reported as a transport failure.
+// AC-17: continuous churn must fail as instability, not as a transport
+// failure, and the message must name the paths that were still moving. The
+// scripted reports mix a settled path (a) with paths that churn through the
+// final passes, which is what the retained-paths rule has to distinguish.
 func TestConvergeUnstableTree(t *testing.T) {
 	t.Parallel()
 
 	f := &fakeRunner{passes: []pass{
 		{},
 		{stdout: ">f.st...... a\n"},
-		{stdout: ">f.st...... b\n"},
-		{stdout: ">f.st...... c\n"},
+		{stdout: ">f.st...... .cache/b\n"},
+		{stdout: ">f.st...... .cache/b\n>f.st...... c\n"},
 	}}
 	got, err := newSyncer(f, 3).Converge(t.Context())
 	if !errors.Is(err, ErrUnstableTree) {
@@ -106,12 +109,84 @@ func TestConvergeUnstableTree(t *testing.T) {
 	if got != 4 {
 		t.Errorf("passes = %d, want 4 (initial + MaxPasses)", got)
 	}
-	const wantMsg = "local source tree changed continuously during synchronization; remote execution was not started"
-	if err.Error() != wantMsg {
-		t.Errorf("error text = %q, want %q", err.Error(), wantMsg)
+
+	var ute *UnstableTreeError
+	if !errors.As(err, &ute) {
+		t.Fatalf("Converge error = %v, want *UnstableTreeError", err)
 	}
+	if ute.Passes != 3 {
+		t.Errorf("Passes = %d, want 3", ute.Passes)
+	}
+	wantPaths := []string{".cache/b", "c"}
+	if !slices.Equal(ute.Paths, wantPaths) {
+		t.Errorf("Paths = %q, want %q (final passes only, deduplicated)", ute.Paths, wantPaths)
+	}
+
+	msg := err.Error()
+	for _, want := range []string{
+		"the working tree kept changing under synchronization across 3 passes",
+		"paths: .cache/b, c",
+		"remote execution was not started",
+		"[sync] exclude",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error text = %q, want it to contain %q", msg, want)
+		}
+	}
+	// The old wording sent readers to `git status`, which reports clean when the
+	// churn is untracked (fleet usage review 2026-08-26, rec 4).
+	if strings.Contains(msg, "source tree") {
+		t.Errorf("error text must not call the condition a source-tree change: %q", msg)
+	}
+
 	if _, ok := ExitCode(err); ok {
 		t.Error("instability must not be reported as an rsync exit failure")
+	}
+}
+
+// Churn reported only through a vanished-source exit status itemizes nothing,
+// so the message must degrade to the pathless form rather than printing an
+// empty path list.
+func TestConvergeUnstableTreeWithoutItemizedPaths(t *testing.T) {
+	t.Parallel()
+
+	vanished := pass{code: exitVanishedSource}
+	f := &fakeRunner{passes: []pass{{}, vanished, vanished, vanished}}
+	_, err := newSyncer(f, 3).Converge(t.Context())
+	if !errors.Is(err, ErrUnstableTree) {
+		t.Fatalf("Converge error = %v, want ErrUnstableTree", err)
+	}
+	if strings.Contains(err.Error(), "paths:") {
+		t.Errorf("error text = %q, want no paths clause when nothing was itemized", err.Error())
+	}
+}
+
+// The path list is a lead for an exclude rule, so a cache directory churning
+// thousands of entries must not scroll the diagnostic off the screen.
+func TestConvergeUnstableTreeBoundsPathList(t *testing.T) {
+	t.Parallel()
+
+	var report strings.Builder
+	for i := range 25 {
+		fmt.Fprintf(&report, ">f.st...... .cache/f%02d\n", i)
+	}
+	churn := pass{stdout: report.String()}
+	f := &fakeRunner{passes: []pass{{}, churn, churn, churn}}
+	_, err := newSyncer(f, 3).Converge(t.Context())
+
+	var ute *UnstableTreeError
+	if !errors.As(err, &ute) {
+		t.Fatalf("Converge error = %v, want *UnstableTreeError", err)
+	}
+	if len(ute.Paths) != 25 {
+		t.Errorf("Paths retained = %d, want 25 (bounding happens at format time)", len(ute.Paths))
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, ".cache/f09") || strings.Contains(msg, ".cache/f10") {
+		t.Errorf("error text = %q, want exactly the first %d paths", msg, maxReportedChurnPaths)
+	}
+	if !strings.Contains(msg, "and 15 more") {
+		t.Errorf("error text = %q, want an \"and N more\" tail", msg)
 	}
 }
 
@@ -330,6 +405,37 @@ func TestCountItemizedChanges(t *testing.T) {
 			t.Parallel()
 			if got := CountItemizedChanges(tc.out); got != tc.want {
 				t.Errorf("CountItemizedChanges(%q) = %d, want %d", tc.out, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestItemizedPaths(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		out  string
+		want []string
+	}{
+		{name: "empty", out: ""},
+		{name: "blank lines", out: "\n \n\t\n"},
+		{name: "standard eleven-flag entry", out: ">f.st...... src/main.go\n", want: []string{"src/main.go"}},
+		{name: "deletion", out: "*deleting   src/old.go\n", want: []string{"src/old.go"}},
+		{name: "directory keeps its trailing slash", out: "cd+++++++++ .cache/\n", want: []string{".cache/"}},
+		// The flag field's width varies across rsync versions, so the parser
+		// must not slice a fixed offset.
+		{name: "short flag field", out: ">f a\n", want: []string{"a"}},
+		{name: "path with spaces", out: ">f+++++++++ my file.txt\n", want: []string{"my file.txt"}},
+		{name: "no trailing newline", out: ">f+++++++++ a.txt", want: []string{"a.txt"}},
+		{name: "flags without a path are skipped", out: ">f+++++++++\n", want: nil},
+		{name: "several in report order", out: ">f a\ncd b/\n*deleting c\n", want: []string{"a", "b/", "c"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := ItemizedPaths(tc.out); !slices.Equal(got, tc.want) {
+				t.Errorf("ItemizedPaths(%q) = %q, want %q", tc.out, got, tc.want)
 			}
 		})
 	}

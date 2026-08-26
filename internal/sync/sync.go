@@ -50,9 +50,66 @@ const DefaultMaxPasses = 3
 // permitted convergence pass, so the remote command was not started
 // (spec §9.7, §18.3, AC-17).
 //
-// The message is the spec's wording verbatim, minus the "rexec: " prefix that
-// cmd/rexec adds when it prints a diagnostic; callers must not reword it.
-var ErrUnstableTree = errors.New("local source tree changed continuously during synchronization; remote execution was not started")
+// It is the sentinel only. Converge returns an *UnstableTreeError wrapping it,
+// so the diagnostic a user sees names the churning paths; match with
+// errors.Is, never by comparing message text.
+//
+// The wording deliberately departs from the spec's original "local source tree
+// changed continuously": "source tree" sent readers to `git status`, which
+// reports clean because the churn is nearly always untracked caches, generated
+// files, or editor metadata rather than tracked source (fleet usage review
+// 2026-08-26, rec 4; issues #9 and #10).
+var ErrUnstableTree = errors.New("the working tree kept changing under synchronization; remote execution was not started")
+
+// maxReportedChurnPaths bounds the paths named in an UnstableTreeError message.
+// The list is a lead for an exclude rule, not an inventory: a churning cache
+// directory can itemize thousands of entries, and a diagnostic that scrolls the
+// terminal is read less carefully than one that fits on a couple of lines.
+const maxReportedChurnPaths = 10
+
+// UnstableTreeError is the diagnostic form of [ErrUnstableTree]: it carries the
+// paths rsync itemized on the passes it gave up on, so the reader has something
+// concrete to exclude.
+//
+// Paths come from the last two convergence passes rather than all of them. A
+// path that moved on the final passes is still moving; one that moved only at
+// the start of the run has already settled and would be a false lead.
+type UnstableTreeError struct {
+	// Passes is the number of convergence passes that all reported changes,
+	// i.e. the exhausted budget.
+	Passes int
+
+	// Paths are the itemized paths retained from the final passes, deduplicated
+	// in first-seen order. It may be empty: a pass can report churn through a
+	// vanished-source exit status alone, with nothing itemized.
+	Paths []string
+}
+
+func (e *UnstableTreeError) Error() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "the working tree kept changing under synchronization across %d passes", e.Passes)
+	if len(e.Paths) > 0 {
+		shown := e.Paths
+		extra := 0
+		if len(shown) > maxReportedChurnPaths {
+			extra = len(shown) - maxReportedChurnPaths
+			shown = shown[:maxReportedChurnPaths]
+		}
+		fmt.Fprintf(&b, " (paths: %s", strings.Join(shown, ", "))
+		if extra > 0 {
+			fmt.Fprintf(&b, ", and %d more", extra)
+		}
+		b.WriteString(")")
+	}
+	b.WriteString("; remote execution was not started." +
+		" Untracked caches, build output, or editor metadata are the usual cause;" +
+		" filter them with [sync] exclude in .rexec.toml")
+	return b.String()
+}
+
+// Unwrap keeps errors.Is(err, ErrUnstableTree) true for the classification in
+// cmd/rexec/policy.go, which maps tree instability to its own exit status.
+func (e *UnstableTreeError) Unwrap() error { return ErrUnstableTree }
 
 // RunFunc executes one rsync invocation and returns its captured standard
 // output, its exit code, and an error that is non-nil only when the process
@@ -259,8 +316,9 @@ func isPersistentPartial(itemize bool, code, itemized int) bool {
 // changed and rexec would never start a remote command at all.
 //
 // It returns the total number of rsync invocations performed. The returned
-// error is [ErrUnstableTree] when the budget was exhausted while the tree kept
-// changing, an *RsyncError for a genuine rsync failure — including a
+// error is an *UnstableTreeError (matching [ErrUnstableTree], and naming the
+// paths that were still moving) when the budget was exhausted while the tree
+// kept changing, an *RsyncError for a genuine rsync failure — including a
 // partial-transfer status that never cleared, reported with Persistent set so
 // the diagnostic does not blame a nonexistent editor race — or an error from
 // internal/exec when rsync could not be started or was cancelled: cases callers
@@ -287,8 +345,9 @@ func (s *Syncer) Converge(ctx context.Context) (int, error) {
 	// that way has an error that outlives the churn, and reporting it as tree
 	// instability would hide the defect (spec §18.2).
 	partials := 0
-	var last passResult
+	var last, prev passResult
 	for range budget {
+		prev = last
 		last, err = s.push(ctx, true /* itemize */)
 		passes++
 		if err != nil {
@@ -304,7 +363,24 @@ func (s *Syncer) Converge(ctx context.Context) (int, error) {
 	if partials == budget {
 		return passes, &RsyncError{Argv: last.argv, Code: last.code, Persistent: true}
 	}
-	return passes, ErrUnstableTree
+	return passes, &UnstableTreeError{Passes: budget, Paths: dedupePaths(last.paths, prev.paths)}
+}
+
+// dedupePaths merges itemized path lists newest-first, keeping first-seen order
+// so the most recently churning paths lead the diagnostic.
+func dedupePaths(lists ...[]string) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	for _, list := range lists {
+		for _, p := range list {
+			if _, dup := seen[p]; dup {
+				continue
+			}
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // passResult reports what one rsync pass observed. code and argv are carried
@@ -318,6 +394,9 @@ type passResult struct {
 
 	// argv is the invocation that produced it.
 	argv []string
+
+	// paths are the entries the pass itemized, empty for an unitemized pass.
+	paths []string
 }
 
 // push performs a single rsync pass and reports whether it observed changes.
@@ -337,6 +416,7 @@ func (s *Syncer) push(ctx context.Context, itemize bool) (passResult, error) {
 	res := passResult{code: code, argv: argv}
 	itemized := 0
 	if itemize {
+		res.paths = ItemizedPaths(out)
 		itemized = CountItemizedChanges(out)
 	}
 	switch {
@@ -369,6 +449,38 @@ func CountItemizedChanges(out string) int {
 		}
 	}
 	return n
+}
+
+// ItemizedPaths extracts the path from each entry of an rsync
+// --itemize-changes report, in report order.
+//
+// An entry is a flag field, a space, and the root-relative path: ">f.st......
+// src/main.go", "*deleting   src/old.go". The flag field is normally eleven
+// characters, but its width and vocabulary vary across rsync versions and
+// message kinds, so the parser splits on the first run of whitespace instead of
+// slicing a fixed offset — the same versioning caution [CountItemizedChanges]
+// documents. Paths therefore keep any interior spaces, which rsync does not
+// escape here.
+//
+// Lines with no path at all are skipped rather than reported as an empty path:
+// they would name nothing excludable, and the count for the same report still
+// comes from CountItemizedChanges.
+func ItemizedPaths(out string) []string {
+	var paths []string
+	for line := range strings.SplitSeq(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		_, rest, ok := strings.Cut(line, " ")
+		if !ok {
+			continue
+		}
+		if path := strings.TrimLeft(rest, " "); path != "" {
+			paths = append(paths, path)
+		}
+	}
+	return paths
 }
 
 func (s *Syncer) rsyncPath() string {
