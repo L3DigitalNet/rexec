@@ -2,9 +2,22 @@
 
 ## Current environments
 
-- `laptop`: `rexec` v0.3.0 via clone+symlink — `~/.local/bin/rexec` → this repo's `bin/rexec`, installed 2026-08-13.
-- Installed sha256: 8705ce67a234d8f7f39c533db6ec8a1facd51d548ff93a872254696a1acaec98.
-- `bin/rexec` is byte-identical to the verified GitHub release asset `rexec-v0.3.0-linux-amd64`; `rexec --version` reports v0.3.0.
+- `laptop`: `rexec` v0.4.0, installed 2026-08-26; `bin/rexec` = the `rexec-v0.4.0-linux-amd64` release asset bytes.
+- Installed sha256: 26ecbe457a41a2ffd8414abaca07217402fc1bf295243747a8e0bad88a1139e2.
+- `~/.local/bin/rexec` symlink target is unchanged; `rexec version` reports v0.4.0; `sha256sum -c` against SHA256SUMS was OK.
+- Tag v0.4.0 = `rev-318`; release run 33002673900 (self-hosted, `make go-check` green), not draft.
+- Release also published `rexec-v0.4.0-darwin-arm64` (sha d7b079109acae3a61d429001861e69038deee853dcb575e48db03e51f077ad01), build-only per NFR-005.
+- Local Go 1.26.6 candidate (sha 6c56ccd3…) differs byte-wise from the runner's Go 1.26.5 build; installed bytes are the release asset.
+- `rexec doctor` ready from this repo and from sample-config, example-wiki, operations, and example-cli checkouts.
+- Fleet: all 30 adopting repos' `.rexec.toml` load under v0.4.0 (`config show` 30/30, both candidate and installed binaries).
+  - Configs intentionally unchanged (binary-before-config rollout order per spec §3.2/§18.3); config simplification remains a TODO.
+- `example-cli` mirror was previously poisoned by a held sync lock; cleaned and rebuilt with v0.4.0 once the lock freed.
+- Worker unchanged by this release.
+- Rollback: `bin/rexec-v0.3.0.rollback` = the v0.3.0 release asset (sha 8705ce67…, matches the prior installed sha).
+  - Proven live: `rexec doctor` ready plus a real run against a scratch repo, after copying it over `bin/rexec`.
+  - Restoring is a single copy of `bin/rexec-v0.3.0.rollback` over `bin/rexec`; `bin/rexec-v0.2.0.rollback` is still present.
+- Evidence: `docs/evidence/rexec-v0.4/release-acceptance.md` (timings, clean/rollback proof, fleet validation, hashes).
+- Prior state (superseded): `laptop` ran v0.3.0 via clone+symlink, installed 2026-08-13, sha256 8705ce67a234d8f7f39c533db6ec8a1facd51d548ff93a872254696a1acaec98.
 - 2026-08-26: `make build` rebuilt `bin/rexec` past the tag; `~/.local/bin/rexec` now reports `v0.3.0-44-grev-356`.
 - That build carries the 34 fleet-review fixes/features landed above `rev-285` through `rev-356`; no new tag or release was cut.
 - 2026-08-26 (phase 3): `make build` rebuilt again; `~/.local/bin/rexec` now reports `v0.3.0-57-grev-216`.
@@ -13,8 +26,7 @@
 - Incident: declaring `[routing]` in this repo's `.rexec.toml` made the previously installed binary reject the config.
   - The old binary rejected the new keys as unknown schema-1 fields; every rexec gate failed at configuration.
   - Fixed by `make build`; see `conventions.md` for the resulting rebuild-before-gate rule.
-- Rollback: prior v0.2.0 binary preserved at `bin/rexec-v0.2.0.rollback` (sha256 54cc18995df1534467384948eeab05d70f44deffc70eba484b99b5ed7e4f14cf, matches EV-002).
-- Restoring v0.2.0 is a single copy of `bin/rexec-v0.2.0.rollback` over `bin/rexec`.
+- History: prior v0.2.0 binary preserved at `bin/rexec-v0.2.0.rollback` (sha256 54cc18995df1534467384948eeab05d70f44deffc70eba484b99b5ed7e4f14cf, matches EV-002).
 - Post-install live smoke: `rexec doctor` from this repo against worker reports `ready`.
 - The v0.3.0 conditional git-metadata doctor line correctly reports absence (opt-in not enabled here).
 - Fleet: intentionally unchanged — all 28 adopting repos carry committed schema-1 `.rexec.toml` files reproducing their effective v0.1.3 values (deltas in EV-002).
@@ -31,6 +43,7 @@
   - Ensures files created by remoted commands carry workstation-identical modes.
   - Debian's UPG relaxation to 0002 had broken mode-asserting suites (664 vs 644).
 - Release channel: self-hosted release workflow (`.github/workflows/release.yml`), through tag `v0.3.0` (run 31726939222).
+- Release channel (cont.): through tag `v0.4.0` (run 33002673900).
 - Rollback: prior v0.1.3 binary bytes and release sums captured; prior fleet configs Git-recoverable.
 - Worker rollback is the manifest-removal switch, proven live (EV-001).
 - Historical Fedora verification remains recorded against `worker`; it is no longer the built-in or scaffolded host.
