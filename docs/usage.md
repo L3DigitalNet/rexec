@@ -98,6 +98,9 @@ history_max_bytes = 5242880
 [provision.debian]
 packages = ["cmake", "ninja-build"]
 
+[project]
+executables = ["bats", "npm"]
+
 [project.requirements]
 "{remote_state}/python-env" = "rexec -- uv sync"
 
@@ -133,6 +136,7 @@ reason = "mutates authoritative Git state"
 | `[logging] enabled` | no | `true` | Write the repository-local history and diagnostics. |
 | `[logging] history_max_bytes` | no | `5242880` | Rotate history to one `.1` generation past this size. |
 | `[provision.debian] packages` | no | the worker baseline | Debian packages `rexec setup` may install with typed non-interactive apt. The compiled default is the 38-package worker baseline; a declared list replaces it outright rather than extending it, so a repository can deliberately narrow its worker. When the list is defaulted and the worker is not Debian, `doctor` skips it and `setup` converges nothing; when it is declared, a non-Debian worker is a failure. |
+| `[project] executables` | no | empty | Bare command names the worker must already provide. Checked by `doctor` and before every run; never installed. See below. |
 | `[project.requirements] "<path>"` | no | empty | Readiness paths with a display-only remedy. A path is relative to the mirror, or begins with `{remote_state}/` or `{remote_cache}/` to name a dependency root outside it. |
 | `[[routing.remote]]` / `[[routing.local]]` | no | empty | Declared commands and their reason, echoed back by `rexec routing`. Descriptive only — nothing is matched or enforced. Both `command` and `reason` are required on every entry; an entry with either missing fails to load. |
 
@@ -176,6 +180,23 @@ checksum = "sha256:0000000000000000000000000000000000000000000000000000000000000
 ```
 
 Each exact identity is installed once into the worker's shared immutable store under a worker-wide mutation lock, validated, and published with a receipt; the receipt's existence is what makes it usable. Later invocations, in any repository, reuse those bytes without taking that lock. Changing any field of a declaration produces a different identity and therefore different bytes: nothing is ever installed over anything.
+
+### Required executables — `[project] executables`
+
+`[tools]` says what rexec installs. `[project] executables` says what must be there, whatever provides it — a converged tool, a Debian package, or the worker baseline image:
+
+```toml
+[project]
+executables = ["bats", "npm"]
+```
+
+Each entry is resolved with `command -v` on the worker, under the same PATH a command runs with, so a name a `[tools]` entry provides counts as present. rexec never installs one: the list is a statement about the worker, and the remedy for a missing name is to declare it in `[tools]`, add it to `[provision.debian] packages`, or add it to the worker baseline.
+
+The check runs in two places. `rexec doctor` reports `[ok] required executables: <names>` or `[fail] required executables missing on <host>: <names>`, and a missing name makes the verdict `not ready`. Every run repeats it during convergence — before the workspace lock and before anything is synchronized — and exits `25` naming every missing name. That is the point of the key: a missing tool becomes a verdict you can act on instead of an exit `127` partway through a build.
+
+Entries are validated when the configuration loads. Each must be one bare command name: a path separator, a leading `-`, whitespace, or a duplicate is rejected rather than normalized.
+
+Related, and separate: in argv mode, when `argv[0]` is a bare name that neither `[tools]` nor `[project] executables` declares and the worker cannot resolve it, rexec prints one warning line to stderr and runs the command anyway. It is a warning, not a refusal — a wrapper or shell function may still resolve the name — and declaring the name is what turns it into a checked contract. Shell mode is exempt, because `argv[0]` is then rexec's own `sh` wrapper.
 
 ## SYNCHRONIZATION AND WORKSPACE LAYOUT
 
@@ -293,7 +314,7 @@ Converge the worker to what this repository declares: `[provision.debian] packag
 
 ### `rexec doctor`
 
-Checks local `git`/`rsync`/`ssh`, the root configuration, reachability and noninteractive authentication, the worker's baseline/store/layout schemas, mise release and platform, the reported worker roots, storage categories and free space, declared tools, the effective Debian package list, declared project requirements, and whether the mirror carries Git metadata — absent by default, present when `[sync] git_context` is enabled. It prints one `[ok]`, `[fail]`, or `[skip]` line per check and ends with `ready`/exit `0` or `not ready`/exit `21`. Nothing it does mutates either machine. A failed SSH or baseline check skips the checks that depend on it. A surviving v0.1 user-level file is reported as present but inactive, with none of its values read. When `[provision.debian] packages` is left at the compiled baseline and the worker is not Debian, the package check is skipped rather than failed: the baseline is rexec's own expectation, not something the repository declared.
+Checks local `git`/`rsync`/`ssh`, the root configuration, reachability and noninteractive authentication, the worker's baseline/store/layout schemas, mise release and platform, the reported worker roots, storage categories and free space, declared tools, required executables, the effective Debian package list, declared project requirements, and whether the mirror carries Git metadata — absent by default, present when `[sync] git_context` is enabled. It prints one `[ok]`, `[fail]`, or `[skip]` line per check and ends with `ready`/exit `0` or `not ready`/exit `21`. Nothing it does mutates either machine. A failed SSH or baseline check skips the checks that depend on it. A surviving v0.1 user-level file is reported as present but inactive, with none of its values read. When `[provision.debian] packages` is left at the compiled baseline and the worker is not Debian, the package check is skipped rather than failed: the baseline is rexec's own expectation, not something the repository declared.
 
 ### `rexec sync`
 
@@ -367,7 +388,7 @@ A pull failure after command success exits `24`. If the command already exited n
 | `22` | Synchronization or Git-context failure; the command was not started. |
 | `23` | Transport failure after the command may have started; completion is unknown. |
 | `24` | Artifact pull failure after a successful command. |
-| `25` | Package convergence succeeded but declared tools or project requirements remain unresolved. |
+| `25` | Declared tools, project requirements, or required executables are still missing. |
 
 A completed command's status is always returned as it is, including when it collides with one of these numbers. The number alone therefore never identifies a `rexec` failure; the correlated `outcome` reason recorded with it does.
 
