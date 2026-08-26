@@ -16,7 +16,7 @@ import (
 func statusFields(t *testing.T, out string) map[string]string {
 	t.Helper()
 	fields := map[string]string{}
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
 		name, value, ok := strings.Cut(line, " ")
 		if !ok {
 			t.Fatalf("status line %q has no value", line)
@@ -139,7 +139,7 @@ func TestStatusLeavesAStaleHolderRecordInPlace(t *testing.T) {
 	if !strings.Contains(stdout, "holder free") {
 		t.Errorf("status output = %q, want a free lock despite the stale record", stdout)
 	}
-	after, err := os.ReadFile(sidecar)
+	after, err := os.ReadFile(sidecar) // #nosec G304 -- the path is the test's own t.TempDir() lock file.
 	if err != nil {
 		t.Fatalf("status removed the stale sidecar: %v", err)
 	}

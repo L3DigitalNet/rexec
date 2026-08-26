@@ -2,8 +2,10 @@ package lock
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -83,7 +85,7 @@ func TestReadHolder_StaleSidecarIsRejectedAndLeftUntouched(t *testing.T) {
 	if err := held.fl.Unlock(); err != nil {
 		t.Fatalf("Unlock() error: %v", err)
 	}
-	before, err := os.ReadFile(path + holderSuffix)
+	before, err := os.ReadFile(path + holderSuffix) // #nosec G304 -- the path is the test's own t.TempDir() lock file.
 	if err != nil {
 		t.Fatalf("read the stale sidecar the crash left behind: %v", err)
 	}
@@ -92,7 +94,7 @@ func TestReadHolder_StaleSidecarIsRejectedAndLeftUntouched(t *testing.T) {
 	if ok || err != nil {
 		t.Fatalf("ReadHolder() = (%+v, %t, %v), want the stale record rejected", got, ok, err)
 	}
-	after, err := os.ReadFile(path + holderSuffix)
+	after, err := os.ReadFile(path + holderSuffix) // #nosec G304 -- the path is the test's own t.TempDir() lock file.
 	if err != nil {
 		t.Fatalf("ReadHolder() removed the stale sidecar: %v", err)
 	}
@@ -172,5 +174,115 @@ func TestReadHolder_CorruptSidecarIsUnknown(t *testing.T) {
 	}
 	if _, ok, err := ReadHolder(path); ok || !errors.Is(err, ErrHolderUnknown) {
 		t.Errorf("ReadHolder() = (ok=%t, err=%v), want ErrHolderUnknown", ok, err)
+	}
+}
+
+// deadPID returns a pid that is certain not to be running: a child is started,
+// waited for, and its pid reused only after the kernel has reaped it. Picking
+// a large constant instead would be flaky, because the number can be live.
+func deadPID(t *testing.T) int {
+	t.Helper()
+	cmd := exec.Command("true")
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("run a throwaway process to retire its pid: %v", err)
+	}
+	return cmd.Process.Pid
+}
+
+// plantSidecar writes a holder record beside the lock without taking the lock,
+// which is how a test reproduces a record that outlived its writer.
+func plantSidecar(t *testing.T, path string, h Holder) []byte {
+	t.Helper()
+	data, err := json.Marshal(h)
+	if err != nil {
+		t.Fatalf("marshal holder: %v", err)
+	}
+	data = append(data, '\n')
+	if err := os.WriteFile(path+holderSuffix, data, 0o600); err != nil {
+		t.Fatalf("plant sidecar: %v", err)
+	}
+	return data
+}
+
+// The attribution defect this guards: a crashed run leaves a record, a new
+// holder takes the lock without publishing one (Acquire never publishes), and
+// a try-lock-only check confidently names the run that is already gone.
+func TestReadHolder_StaleRecordIsNotAttributedToANonPublishingHolder(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "workspace.lock")
+
+	held, err := Acquire(context.Background(), path, false)
+	if err != nil {
+		t.Fatalf("Acquire() error: %v", err)
+	}
+	defer func() { _ = held.Release() }()
+
+	stale := testHolder("crashed-predecessor")
+	stale.PID = deadPID(t)
+	planted := plantSidecar(t, path, stale)
+
+	got, ok, err := ReadHolder(path)
+	if ok || !errors.Is(err, ErrHolderUnknown) {
+		t.Errorf("ReadHolder() = (%+v, %t, %v), want ErrHolderUnknown", got, ok, err)
+	}
+	after, err := os.ReadFile(path + holderSuffix) // #nosec G304 -- the path is the test's own t.TempDir() lock file.
+	if err != nil || string(after) != string(planted) {
+		t.Errorf("sidecar after ReadHolder = (%q, %v), want it untouched", after, err)
+	}
+}
+
+// A record naming a process that no longer exists cannot describe whatever is
+// holding the lock now, whether or not the try-lock says the lock is busy.
+func TestReadHolder_DeadPIDIsUnidentified(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "workspace.lock")
+
+	held, err := AcquireNotify(context.Background(), path, false, testHolder("live"), nil)
+	if err != nil {
+		t.Fatalf("AcquireNotify() error: %v", err)
+	}
+	defer func() { _ = held.Release() }()
+
+	dead := testHolder("retired")
+	dead.PID = deadPID(t)
+	plantSidecar(t, path, dead)
+
+	if got, ok, err := ReadHolder(path); ok || !errors.Is(err, ErrHolderUnknown) {
+		t.Errorf("ReadHolder() = (%+v, %t, %v), want ErrHolderUnknown", got, ok, err)
+	}
+}
+
+// The turnover guard: run A releases and run B acquires between the two
+// samples ReadHolder takes around its try-lock. The lock is busy both times
+// and both records name live processes, so nothing but the change in the
+// record itself can reveal that the observed lock and the observed record
+// belong to different runs.
+func TestReadHolder_RecordChangedDuringTheProbeIsUnidentified(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "workspace.lock")
+
+	held, err := AcquireNotify(context.Background(), path, false, testHolder("run-a"), nil)
+	if err != nil {
+		t.Fatalf("AcquireNotify() error: %v", err)
+	}
+	defer func() { _ = held.Release() }()
+
+	runB, err := json.Marshal(testHolder("run-b"))
+	if err != nil {
+		t.Fatalf("marshal holder: %v", err)
+	}
+	original := readSidecar
+	t.Cleanup(func() { readSidecar = original })
+	sample := 0
+	readSidecar = func(p string) ([]byte, error) {
+		sample++
+		if sample >= 2 {
+			// The second sample is the post-try-lock one: hand it a different
+			// generation, exactly as an A-to-B handover would.
+			return append(runB, '\n'), nil
+		}
+		return original(p)
+	}
+
+	got, ok, err := ReadHolder(path)
+	if ok || !errors.Is(err, ErrHolderUnknown) {
+		t.Errorf("ReadHolder() = (%+v, %t, %v), want ErrHolderUnknown after a handover", got, ok, err)
 	}
 }

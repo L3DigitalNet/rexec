@@ -8,10 +8,17 @@
 // against the lock with a non-blocking try-lock first, so the sidecar answers
 // only "who holds it", never "is it held". That split is the whole design, and
 // it is what makes a stale sidecar harmless rather than a false report.
+//
+// Because a busy lock still does not prove that the sidecar beside it belongs
+// to the current holder, ReadHolder adds two cheap corroborations — pid
+// liveness and an unchanged record across the probe — and reports the holder
+// as unidentified whenever either fails. See ReadHolder for why that is the
+// stopping point rather than a nonce handshake.
 
 package lock
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,12 +30,15 @@ import (
 )
 
 // ErrHolderUnknown reports a lock that is demonstrably held but whose holder
-// cannot be named: no sidecar, an unreadable one, or one that does not parse.
-// It is returned with ok=false, so a caller that ignores the error still never
-// mistakes it for a free lock — reporting a busy workspace as free would send
-// a reader looking for a bug that is really a queue. It arises legitimately
-// when a holder was interrupted between taking the lock and renaming its
-// sidecar into place, and when something other than rexec holds the path.
+// cannot be named or cannot be shown to be the one the sidecar describes: no
+// sidecar, one that does not parse, one naming a dead process, or one that
+// changed while the lock was being probed. It is returned with ok=false, so a
+// caller that ignores the error still never mistakes it for a free lock —
+// reporting a busy workspace as free would send a reader looking for a bug
+// that is really a queue. It arises legitimately when a holder was interrupted
+// between taking the lock and renaming its sidecar into place, when one run
+// hands the lock to the next mid-read, and when something other than rexec
+// holds the path.
 var ErrHolderUnknown = errors.New("lock: the lock is held but its holder is unidentified")
 
 // holderSuffix is appended to the lock path to name its sidecar. Both ends of
@@ -114,15 +124,34 @@ func writeHolder(lockFile string, h Holder) error {
 
 // ReadHolder reports who holds the workspace lock at path.
 //
-// ok is true only when the lock is provably held and the sidecar describes its
-// holder. It is false in three cases, distinguished by the error: the lock is
-// free (nil error — any sidecar found is stale and is ignored); the lock is
-// held but unidentifiable (ErrHolderUnknown); or the sidecar could not be read
-// for an unexpected reason (that error).
+// ok is true only when the lock is provably held AND the sidecar can be tied
+// to that specific holder. It is false in three cases, distinguished by the
+// error: the lock is free (nil error — any sidecar found is stale and is
+// ignored); the lock is held but its holder cannot be named or cannot be
+// proven to be the one described (ErrHolderUnknown); or the sidecar could not
+// be read for an unexpected reason (that error).
 //
-// Liveness is decided by a non-blocking try-lock and nothing else. A successful
-// try proves no process holds the lock, which is exactly the proof a sidecar
-// cannot provide about itself.
+// Attribution is best effort by design, and it is deliberately biased towards
+// saying "unidentified" rather than naming the wrong run. A busy try-lock
+// proves only that SOMETHING holds the lock — it says nothing about who wrote
+// the sidecar sitting next to it. Three real states produce a sidecar that
+// does not describe the current holder: a crashed run's leftover record beside
+// a new holder that published none (Acquire does not publish); a holder killed
+// between taking the lock and renaming its record into place; and a handover
+// from run A to run B in the window between this try-lock and the read. So a
+// holder is named only when all of these hold:
+//
+//	the try-lock fails, proving the lock is held;
+//	the recorded pid is alive, so the record cannot be a dead run's leftover;
+//	the record is byte-identical before and after the try-lock, so no handover
+//	  happened underneath the probe;
+//	the record parses and carries an invocation id.
+//
+// A nonce protocol — writing a token into the lock file and matching it — was
+// rejected: it would put content back into the lock file, which is exactly
+// what the package comment forbids, to buy certainty for a diagnostic. So was
+// recording a hostname: the lock lives under the invoking user's own cache
+// directory, so a pid from another machine is not a state this can reach.
 //
 // ReadHolder mutates nothing: it deletes no stale sidecar, writes no file, and
 // does not create a missing lock file (a workspace that has never been locked
@@ -138,6 +167,11 @@ func ReadHolder(path string) (Holder, bool, error) {
 		}
 		return Holder{}, false, fmt.Errorf("lock: stat %q: %w", path, err)
 	}
+
+	// Sampled BEFORE the try-lock so the pair brackets it: the second sample
+	// below is what turns "a sidecar exists" into "the sidecar did not change
+	// while we were proving the lock is held".
+	before, beforeErr := readSidecar(path)
 
 	fl := flock.New(path)
 	locked, err := fl.TryLock()
@@ -156,19 +190,45 @@ func ReadHolder(path string) (Holder, bool, error) {
 	// closing it releases nothing this process holds.
 	defer func() { _ = fl.Close() }()
 
-	data, err := os.ReadFile(holderPath(path))
+	after, err := readSidecar(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return Holder{}, false, ErrHolderUnknown
-		}
-		return Holder{}, false, fmt.Errorf("lock: read holder for %q: %w", path, err)
+		return Holder{}, false, err
 	}
-	var h Holder
-	if err := json.Unmarshal(data, &h); err != nil {
+	if after == nil {
 		return Holder{}, false, ErrHolderUnknown
 	}
-	if h.InvocationID == "" {
+	// A read error on the first sample only matters once the second sample
+	// succeeded: the two must be comparable for the turnover guard to mean
+	// anything, and a record that appeared mid-probe is a turnover.
+	if beforeErr != nil || !bytes.Equal(before, after) {
+		return Holder{}, false, ErrHolderUnknown
+	}
+
+	var h Holder
+	if err := json.Unmarshal(after, &h); err != nil {
+		return Holder{}, false, ErrHolderUnknown
+	}
+	if h.InvocationID == "" || !pidAlive(h.PID) {
 		return Holder{}, false, ErrHolderUnknown
 	}
 	return h, true, nil
+}
+
+// readSidecar returns the raw record beside the lock, with a missing file
+// reported as (nil, nil) rather than as an error: absence is an ordinary state
+// here (an Acquire holder publishes nothing), while an unreadable file is not.
+//
+// It is a variable rather than a plain function so a test can drive the
+// turnover guard deterministically: the guard fires on a difference between
+// two samples taken microseconds apart around a flock call, which no test can
+// schedule reliably from the outside. Production code never reassigns it.
+var readSidecar = func(path string) ([]byte, error) {
+	data, err := os.ReadFile(holderPath(path))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("lock: read holder for %q: %w", path, err)
+	}
+	return data, nil
 }
