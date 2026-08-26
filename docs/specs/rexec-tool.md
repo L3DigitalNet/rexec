@@ -449,8 +449,8 @@ This is the Definition of Done for the next release, v0.4.0. Behavior released t
 - [x] Every requirement §17.3 classified as target scope at revision 0.7 — FR-025, FR-026, FR-027, ERR-011 (now shipped post-0.3.0, see DEV-004 for the live-proof scope), and the FR-008, FR-021, and DR-002 clauses they change — has passing automated verification and live proof on the reference worker, including the pass-count boundaries in EC-016 through EC-018.
 - [x] Every requirement §17.3 classifies as shipped after v0.3.0 — FR-019 through FR-024, DR-005, IR-006, and the FR-001, FR-016, and IR-001 additions — has requirement-level verification named in §17.3 rather than release-suite coverage alone before it is published.
 - [x] The baseline released through v0.3.0 still passes its regression coverage, including the hard-cut parser's rejection of legacy configuration and flags.
-- [ ] CLI help, usage documentation, generated examples, and adopting repository configurations match the released schema-1 surface, including the optional keys added after v0.3.0.
-- [ ] The §3.2 rollout order holds: the v0.4.0 client is installed for every caller of a repository before that repository adopts a post-0.3.0 configuration shape, and the coupled rollback in §12.3 is proven.
+- [x] CLI help, usage documentation, generated examples, and adopting repository configurations match the released schema-1 surface, including the optional keys added after v0.3.0.
+- [x] The §3.2 rollout order holds: the v0.4.0 client is installed for every caller of a repository before that repository adopts a post-0.3.0 configuration shape, and the coupled rollback in §12.3 is proven.
 - [x] SPEC-8T82 acceptance is complete for the worker baseline used by live tests.
 - [x] Runtime release acceptance runs only on supported Linux targets, with the Darwin/arm64 artifact verified as a build and a recorded hash only (NFR-005).
 - [x] The Deviations Log contains no unapproved release-blocking entry.

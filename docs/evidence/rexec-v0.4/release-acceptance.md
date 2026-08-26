@@ -15,7 +15,7 @@ Fleet configs are intentionally unchanged for this release. The rollout order is
 | Candidate, linux-amd64 | sha256 `6c56ccd3705fb4418b715e31f51dcb62a7c6ab0465dd7377edc9cea32f861ca3` |
 | Candidate, darwin-arm64 (build-only, never executed) | sha256 `7a7767c88ea42f3c66c728c76b3a2cc33cf4a9cf34dc3387c1e93268e26a4657` |
 | Release channel | tag `v0.4.0` → `.github/workflows/release.yml` (self-hosted); published `SHA256SUMS` are the release channel's own authority |
-| Published artifact hashes | RELEASE_SHA_PENDING — recorded after publication |
+| Published artifact hashes | `rexec-v0.4.0-linux-amd64` 26ecbe457a41a2ffd8414abaca07217402fc1bf295243747a8e0bad88a1139e2; `rexec-v0.4.0-darwin-arm64` d7b079109acae3a61d429001861e69038deee853dcb575e48db03e51f077ad01 (from the release `SHA256SUMS`, `sha256sum -c` OK) |
 | Installed state | pending the orchestrator's install step; see `docs/handoff/deployed.md` |
 
 ## Live acceptance
@@ -47,7 +47,7 @@ Rollback was proven against the same scratch repository used for live acceptance
 
 Tag `v0.4.0` publishes through `.github/workflows/release.yml`, the self-hosted release workflow already used for v0.2.0 and v0.3.0. Release-artifact hashes are environment-sensitive (`GOEXPERIMENT`), so the published `SHA256SUMS` are authoritative for the release channel once the workflow completes:
 
-RELEASE_SHA_PENDING — recorded after publication.
+Published 2026-08-26 by release run 33002673900 (self-hosted, `make go-check` green): `rexec-v0.4.0-linux-amd64` sha256 26ecbe457a41a2ffd8414abaca07217402fc1bf295243747a8e0bad88a1139e2, `rexec-v0.4.0-darwin-arm64` sha256 d7b079109acae3a61d429001861e69038deee853dcb575e48db03e51f077ad01; `sha256sum -c SHA256SUMS` OK; the linux asset reports `rexec v0.4.0`. The runner's Go 1.26.5 build differs byte-wise from the local Go 1.26.6 candidate (sha256 6c56ccd3…), so the installed bytes are the release asset, not the candidate.
 
 ## NFR-005 Darwin build-only
 
