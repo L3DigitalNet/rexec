@@ -120,9 +120,22 @@ func matchAdapter(argv []string) (adapter, bool) {
 		if isDashMPytest(argv, 1) {
 			return pytestAdapter(3), true
 		}
+		// `python -m coverage run -m pytest ...`: the coverage wrapper adds four
+		// words (`-m coverage run -m` … minus the shared `-m`) ahead of `pytest`.
+		if isDashMCoverageRunPytest(argv, 1) {
+			return pytestAdapter(6), true
+		}
+	case "coverage":
+		// Bare `coverage run -m pytest ...`, resolved from whatever PATH finds —
+		// mirrored in cmd/rexec/policy.go's xdistProbeArgv as the bare-pytest form.
+		if isCoverageRunPytest(argv, 0) {
+			return pytestAdapter(4), true
+		}
 	case "uv":
-		// `uv run pytest ...` and `uv run python -m pytest ...`; other uv
-		// subcommands, and `uv run` with intervening options, are left alone.
+		// `uv run pytest ...`, `uv run python -m pytest ...`, and their coverage
+		// wrapped counterparts (`uv run coverage run -m pytest ...`, `uv run
+		// python -m coverage run -m pytest ...`); other uv subcommands, and `uv
+		// run` with intervening options, are left alone.
 		if len(argv) >= 3 && argv[1] == "run" {
 			switch base(argv[2]) {
 			case "pytest", "py.test":
@@ -130,6 +143,13 @@ func matchAdapter(argv []string) (adapter, bool) {
 			case "python", "python3":
 				if isDashMPytest(argv, 3) {
 					return pytestAdapter(5), true
+				}
+				if isDashMCoverageRunPytest(argv, 3) {
+					return pytestAdapter(8), true
+				}
+			case "coverage":
+				if isCoverageRunPytest(argv, 2) {
+					return pytestAdapter(6), true
 				}
 			}
 		}
@@ -178,6 +198,29 @@ func pytestAdapter(prefixLen int) adapter {
 // the interpreter at i-1 is being used to launch pytest as a module.
 func isDashMPytest(argv []string, i int) bool {
 	return len(argv) > i+1 && argv[i] == "-m" && argv[i+1] == "pytest"
+}
+
+// isCoverageRunPytest reports whether argv holds the fixed `coverage run -m
+// pytest` sequence starting at i. Any coverage option between `run` and `-m
+// pytest` (e.g. `--branch`, `--source=x`) fails this exact match and so is
+// deliberately left unrecognized, matching the conservative stance the other
+// adapters already take toward intervening options.
+func isCoverageRunPytest(argv []string, i int) bool {
+	return len(argv) > i+3 &&
+		argv[i] == "coverage" && argv[i+1] == "run" &&
+		argv[i+2] == "-m" && argv[i+3] == "pytest"
+}
+
+// isDashMCoverageRunPytest reports whether argv holds `-m coverage run -m
+// pytest` at index i, i.e. whether the interpreter at i-1 is being used to
+// launch coverage as a module, which in turn launches pytest as a module.
+// `coverage` is the module name here rather than the leading word of the
+// sequence isCoverageRunPytest matches, so the remaining `run -m pytest` is
+// checked directly instead of delegating to it.
+func isDashMCoverageRunPytest(argv []string, i int) bool {
+	return len(argv) > i+4 &&
+		argv[i] == "-m" && argv[i+1] == "coverage" &&
+		argv[i+2] == "run" && argv[i+3] == "-m" && argv[i+4] == "pytest"
 }
 
 // explicitMakeJobs covers every spelling make and ninja accept for a job count:

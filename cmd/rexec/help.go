@@ -782,8 +782,11 @@ Automatic rewriting, on by default, adds a concurrency option to recognized comm
   cmake --build ...   --parallel <jobs>    (configure/generate runs are left alone)
   pytest              -n <jobs>, only when pytest-xdist can be imported in the same worker
                       environment the command would use; otherwise pytest runs unchanged.
-                      Recognized forms: pytest, python -m pytest, uv run pytest and
-                      uv run python -m pytest. rexec never installs xdist itself.
+                      Recognized forms: pytest, py.test, python -m pytest,
+                      uv run pytest, uv run python -m pytest, coverage run -m pytest,
+                      python -m coverage run -m pytest, uv run coverage run -m pytest
+                      and uv run python -m coverage run -m pytest. rexec never installs
+                      xdist itself.
   cargo, go           never rewritten: both already parallelize internally, and a blanket
                       setting would be wrong as often as right. REXEC_JOBS is still there.
   anything else       never rewritten.

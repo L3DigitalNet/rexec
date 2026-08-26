@@ -333,6 +333,21 @@ func xdistProbeArgv(argv []string) ([]string, bool) {
 		if isDashMPytest(argv, 1) {
 			return []string{argv[0], "-c", "import xdist"}, true
 		}
+		// `python -m coverage run -m pytest ...`: coverage is only a wrapper
+		// around this same interpreter, so the probe answers for argv[0] exactly
+		// as the plain `-m pytest` case above does.
+		if isDashMCoverageRunPytest(argv, 1) {
+			return []string{argv[0], "-c", "import xdist"}, true
+		}
+	case "coverage":
+		// Bare `coverage run -m pytest ...` resolves from PATH just like bare
+		// `pytest`, and for the same reason its interpreter is not knowable from
+		// argv. Run the exact command coverage would use, swapped to --help, so
+		// the probe answers for whichever pytest coverage actually reaches.
+		if isCoverageRunPytest(argv, 0) {
+			return shellArgv(shell.Quote(argv[0]) +
+				" run -m pytest -p no:cacheprovider --help 2>/dev/null | grep -q -- --numprocesses"), true
+		}
 	case "uv":
 		if len(argv) >= 3 && argv[1] == "run" {
 			switch commandBase(argv[2]) {
@@ -342,6 +357,19 @@ func xdistProbeArgv(argv []string) ([]string, bool) {
 				if isDashMPytest(argv, 3) {
 					return []string{argv[0], "run", argv[2], "-c", "import xdist"}, true
 				}
+				// `uv run python -m coverage run -m pytest ...`: same uv-managed
+				// interpreter as the `-m pytest` case, coverage is transparent to
+				// which environment answers the probe.
+				if isDashMCoverageRunPytest(argv, 3) {
+					return []string{argv[0], "run", argv[2], "-c", "import xdist"}, true
+				}
+			case "coverage":
+				// `uv run coverage run -m pytest ...`: uv's own environment is
+				// what matters, same as `uv run pytest` — the coverage wrapper
+				// runs inside it rather than selecting a different interpreter.
+				if isCoverageRunPytest(argv, 2) {
+					return []string{argv[0], "run", "python", "-c", "import xdist"}, true
+				}
 			}
 		}
 	}
@@ -350,6 +378,26 @@ func xdistProbeArgv(argv []string) ([]string, bool) {
 
 func isDashMPytest(argv []string, i int) bool {
 	return len(argv) > i+1 && argv[i] == "-m" && argv[i+1] == "pytest"
+}
+
+// isCoverageRunPytest reports whether argv holds the fixed `coverage run -m
+// pytest` sequence starting at i. Kept in exact lockstep with
+// internal/parallel/transform.go's isCoverageRunPytest per the cross-file
+// contract noted above xdistProbeArgv.
+func isCoverageRunPytest(argv []string, i int) bool {
+	return len(argv) > i+3 &&
+		argv[i] == "coverage" && argv[i+1] == "run" &&
+		argv[i+2] == "-m" && argv[i+3] == "pytest"
+}
+
+// isDashMCoverageRunPytest reports whether argv holds `-m coverage run -m
+// pytest` at index i. Kept in exact lockstep with
+// internal/parallel/transform.go's isDashMCoverageRunPytest per the
+// cross-file contract noted above xdistProbeArgv.
+func isDashMCoverageRunPytest(argv []string, i int) bool {
+	return len(argv) > i+4 &&
+		argv[i] == "-m" && argv[i+1] == "coverage" &&
+		argv[i+2] == "run" && argv[i+3] == "-m" && argv[i+4] == "pytest"
 }
 
 // commandBase strips any directory prefix so /usr/bin/python3 is recognized.

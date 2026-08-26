@@ -228,6 +228,10 @@ The positive result is exported as `REXEC_JOBS` for every remote command. With a
 | `python[3] -m pytest` | `-n N` under the same xdist check |
 | `uv run pytest`, `uv run py.test` | `-n N` under the same xdist check |
 | `uv run python[3] -m pytest` | `-n N` under the same xdist check |
+| `coverage run -m pytest` | `-n N` under the same xdist check |
+| `python[3] -m coverage run -m pytest` | `-n N` under the same xdist check |
+| `uv run coverage run -m pytest` | `-n N` under the same xdist check |
+| `uv run python[3] -m coverage run -m pytest` | `-n N` under the same xdist check |
 | `go`, `cargo`, shell mode, other commands | Never rewritten; `REXEC_JOBS` remains available on the worker |
 
 An explicit `-j`, `--jobs`, `--parallel`, `-n`, or `--numprocesses` form always wins. `--no-auto-parallel` and `auto_parallel = false` suppress rewriting but still export jobs. Failed CPU detection degrades the optimization rather than the invocation: the run continues with no `REXEC_JOBS` and no rewriting, and `-v` explains why.
