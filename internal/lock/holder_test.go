@@ -66,7 +66,11 @@ func TestReadHolder_ReleaseRemovesTheSidecar(t *testing.T) {
 
 // The reason the sidecar is never trusted on its own: a crashed holder leaves
 // its record behind, and only the try-lock can tell that apart from a live one.
-func TestReadHolder_StaleSidecarIsRejectedAndDeleted(t *testing.T) {
+//
+// Canary for the read-only contract: ReadHolder must leave the stale record
+// byte-for-byte alone. `rexec status` is the main caller, and a reporting
+// command that deletes state is exactly the defect this pins (FR-022/IR-006).
+func TestReadHolder_StaleSidecarIsRejectedAndLeftUntouched(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "workspace.lock")
 
@@ -79,13 +83,46 @@ func TestReadHolder_StaleSidecarIsRejectedAndDeleted(t *testing.T) {
 	if err := held.fl.Unlock(); err != nil {
 		t.Fatalf("Unlock() error: %v", err)
 	}
+	before, err := os.ReadFile(path + holderSuffix)
+	if err != nil {
+		t.Fatalf("read the stale sidecar the crash left behind: %v", err)
+	}
 
 	got, ok, err := ReadHolder(path)
 	if ok || err != nil {
 		t.Fatalf("ReadHolder() = (%+v, %t, %v), want the stale record rejected", got, ok, err)
 	}
-	if _, err := os.Stat(path + holderSuffix); !os.IsNotExist(err) {
-		t.Errorf("stat stale sidecar = %v, want it deleted", err)
+	after, err := os.ReadFile(path + holderSuffix)
+	if err != nil {
+		t.Fatalf("ReadHolder() removed the stale sidecar: %v", err)
+	}
+	if string(after) != string(before) {
+		t.Errorf("sidecar after ReadHolder = %q, want it unchanged at %q", after, before)
+	}
+}
+
+// The counterpart to the canary above: the cleanup ReadHolder gave up belongs
+// to the next acquisition, which does it under the lock.
+func TestAcquireNotify_EvictsAStaleSidecar(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "workspace.lock")
+
+	crashed, err := AcquireNotify(context.Background(), path, false, testHolder("crashed"), nil)
+	if err != nil {
+		t.Fatalf("AcquireNotify() error: %v", err)
+	}
+	if err := crashed.fl.Unlock(); err != nil {
+		t.Fatalf("Unlock() error: %v", err)
+	}
+
+	next, err := AcquireNotify(context.Background(), path, false, testHolder("successor"), nil)
+	if err != nil {
+		t.Fatalf("successor AcquireNotify() error: %v", err)
+	}
+	defer func() { _ = next.Release() }()
+
+	got, ok, err := ReadHolder(path)
+	if err != nil || !ok || got.InvocationID != "successor" {
+		t.Fatalf("ReadHolder() = (%+v, %t, %v), want the successor", got, ok, err)
 	}
 }
 

@@ -140,6 +140,13 @@ func acquire(ctx context.Context, path string, wait bool, holder Holder, publish
 // Release still cleans up a partially published generation.
 func held(fl *flock.Flock, path string, holder Holder, publish bool) *Lock {
 	if publish {
+		// Acquisition is the only safe moment to evict a stale sidecar: the
+		// lock is held here, so no other holder can be mid-publish. ReadHolder
+		// deliberately does not do it (see holder.go), which leaves this as
+		// the sole cleanup point. The removal is not redundant with the
+		// rename below — if writeHolder fails, a leftover record from a
+		// crashed predecessor would otherwise be read as describing us.
+		_ = os.Remove(holderPath(path))
 		if err := writeHolder(path, holder); err != nil {
 			slog.Debug("publishing lock holder", "path", path, "error", err)
 		}
@@ -158,8 +165,8 @@ func (l *Lock) Release() error {
 		// Removed BEFORE the unlock: after it, a queued invocation can take
 		// the lock and publish its own sidecar within microseconds, and this
 		// cleanup would delete the new holder's record instead of ours.
-		// A failure here is survivable — the next ReadHolder finds the lock
-		// free and deletes the leftover itself.
+		// A failure here is survivable — readers never attribute a sidecar
+		// to a free lock, and the next AcquireNotify removes the leftover.
 		_ = os.Remove(holderPath(l.fl.Path()))
 	}
 	if err := l.fl.Unlock(); err != nil {

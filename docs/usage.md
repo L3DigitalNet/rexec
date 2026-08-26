@@ -344,11 +344,11 @@ Prints the version and exits; a subcommand alias of the `--version` flag with by
 
 ### `rexec status`
 
-Reports who holds this repository's workspace and where its mirror is, one field per line in a fixed order: `workspace <id>`, `lock <path>`, the holder, then `mirror <worker path>`. The holder line is `holder free` when the workspace is idle, and otherwise `holder <invocation> pid <pid> since <time> <subcommand> <argv>` — the invocation id correlates with `.rexec/history.jsonl`, and the argv is the redacted form recorded there, never the literal command line.
+Reports who holds this repository's workspace, one field per line in a fixed order: `workspace <id>`, `lock <path>`, then the holder. The holder line is `holder free` when the workspace is idle, and otherwise `holder <invocation> pid <pid> since <time> <subcommand> <argv>` — the invocation id correlates with `.rexec/history.jsonl`, and the argv is the redacted form recorded there, never the literal command line. The worker's mirror path is not reported here; use `rexec path` for it.
 
-The holder is validated against the live lock rather than trusted from a file, so a record left behind by a crashed invocation reports `free`; a lock held by an invocation that published no record reports as held by an unidentified invocation.
+Attribution is best effort, and deliberately silent rather than confident when it cannot be proven. An invocation is named only when the lock is genuinely held, the process recorded alongside it is still alive, and the record is unchanged across the check. A record left behind by a crashed invocation, a lock held by something that published no record, and a handover from one run to the next while status is reading all report as held by an unidentified invocation — or as `free` when the lock itself is free.
 
-Read-only: it changes nothing on either machine and never waits for the lock, so it answers while the workspace is busy — which is when it is worth asking. An unreachable worker prints `mirror unavailable: <reason>` and still exits `0`; only a repository or configuration error fails.
+Strictly local and read-only: it contacts no worker, starts no SSH process, and writes nothing — not even to clean up a stale holder record — so it answers while the worker is unreachable and leaves no trace of having been asked. It never waits for the lock either, so it answers while the workspace is busy, which is when it is worth asking. Only a repository or configuration error fails.
 
 ### `rexec routing`
 

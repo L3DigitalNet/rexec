@@ -435,27 +435,28 @@ either way.
 // has no flags of its own, so it stays a plain const.
 const helpStatus = `usage: rexec status
 
-Report who holds this repository's workspace and where its mirror is, one field per
-line in a fixed order:
+Report who holds this repository's workspace, one field per line in a fixed order:
 
   workspace <id>
   lock <path>
   holder free
   holder <invocation> pid <pid> since <time> <subcommand> <argv>
-  mirror <worker path>
 
-Only one of the two holder forms is printed. The holder is validated against the live
-lock, so a record left behind by a crashed invocation reports "free" rather than a
-phantom; a lock held by an invocation that published no record reports it as held by
-an unidentified invocation. The argv shown is the redacted form the history file
-records, never the literal command line.
+Only one of the two holder forms is printed. Attribution is best effort: an
+invocation is named only when the lock is genuinely held, the recorded process is
+still alive, and the record does not change while it is being read. Anything else --
+a record left behind by a crashed invocation, a holder that published none, or one
+run handing the lock to the next mid-read -- reports the lock as held by an
+unidentified invocation, or as free when the lock itself is free. The argv shown is
+the redacted form the history file records, never the literal command line.
 
   -v, -vv     Diagnostics on stderr at info and debug level.
 
-Read-only: it changes nothing on either machine and never waits for the lock, so it
-answers while the workspace is busy — which is when it is worth asking. An unreachable
-worker prints "mirror unavailable: <reason>" and still exits 0; only a repository or
-configuration error fails.
+Strictly local and read-only: it contacts no worker, starts no ssh, and writes
+nothing, so it answers while the worker is down. It never waits for the lock either,
+so it answers while the workspace is busy -- which is when it is worth asking. Use
+rexec path for the worker's mirror path. Only a repository or configuration error
+fails.
 `
 
 // helpRouting documents `rexec routing --help`.

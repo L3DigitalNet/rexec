@@ -9,28 +9,33 @@ import (
 	"github.com/L3DigitalNet/remote-execution/internal/lock"
 )
 
-// `rexec status`: who holds this workspace, and where its mirror is.
+// `rexec status`: who holds this workspace, answered entirely from local state.
 //
 // It exists because the queue was previously observable only by reading
 // process tables: one invocation holds a workspace at a time, and a waiting
 // caller had no way to ask who it was behind (2026-08-26 fleet usage review,
 // Finding 3 and recommendation 12).
 //
-// Two properties are contractual. It never blocks on the lock — the holder
-// probe is internal/lock's non-blocking try and nothing else, so `rexec status`
-// stays answerable precisely when the workspace is busy, which is the only time
-// anyone asks. And it exits 0 even when the worker is unreachable: a status
-// report that fails because the machine it reports on is down inverts its own
-// purpose, so the mirror line degrades to a stated reason and the local facts
-// are still printed.
-
-// cmdStatus prints the workspace identity, lock path, lock holder and worker
-// mirror path, one field per line in a fixed order.
+// Two properties are contractual (FR-022, IR-006). It contacts no worker and
+// starts no SSH process, so it stays answerable when the worker is down, adds
+// no connection latency to a question about a local lock file, and cannot be
+// the command that wakes a sleeping host. And it never blocks on the lock —
+// the holder probe is internal/lock's non-blocking try and nothing else, so it
+// stays answerable precisely when the workspace is busy, which is the only
+// time anyone asks.
 //
-// The field order is stable for scripting: workspace, lock, holder, mirror.
-// Only a repository or configuration failure exits non-zero, because that is
-// the one failure that leaves nothing true to print.
-func cmdStatus(ctx context.Context, _ targetInvocation) (int, error) {
+// The worker's mirror path is deliberately NOT reported here: `rexec path`
+// already prints it and is the command that pays the round trip for it.
+// Printing it from status would either duplicate that round trip or force a
+// locally derived guess that can disagree with the worker's own answer.
+
+// cmdStatus prints the workspace identity, lock path and lock holder, one
+// field per line in a fixed order.
+//
+// The field order is stable for scripting: workspace, lock, holder. Only a
+// repository or configuration failure exits non-zero, because that is the one
+// failure that leaves nothing true to print.
+func cmdStatus(_ context.Context, _ targetInvocation) (int, error) {
 	rc, err := newRunContext()
 	if err != nil {
 		return statusClientOrCancelled, err
@@ -44,16 +49,6 @@ func cmdStatus(ctx context.Context, _ targetInvocation) (int, error) {
 	}
 	fmt.Printf("lock %s\n", lockFile)
 	fmt.Printf("holder %s\n", holderLine(lockFile))
-
-	// Resolved through openWorker, the same round trip `rexec path` pays, so
-	// both commands report one worker-owned value rather than two locally
-	// derived guesses that can disagree (IR-004).
-	view, err := rc.openWorker(ctx)
-	if err != nil {
-		fmt.Printf("mirror unavailable: %s\n", singleLine(err.Error()))
-		return 0, nil
-	}
-	fmt.Printf("mirror %s\n", view.worktree)
 	return 0, nil
 }
 

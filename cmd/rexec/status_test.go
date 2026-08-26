@@ -3,12 +3,11 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/L3DigitalNet/remote-execution/internal/lock"
-	"github.com/L3DigitalNet/remote-execution/internal/remote"
-	"github.com/L3DigitalNet/remote-execution/internal/worker"
 )
 
 // statusFields parses `rexec status` output into its one-field-per-line form.
@@ -27,25 +26,9 @@ func statusFields(t *testing.T, out string) map[string]string {
 	return fields
 }
 
-// deadTransport stands in for a worker that cannot be reached at all, which is
-// the case `rexec status` must survive rather than report as a failure.
-type deadTransport struct{}
-
-func (deadTransport) Run(context.Context, worker.Op) (int, error) {
-	return 0, fmt.Errorf("ssh: connect to host %s port 22: Connection refused", fakeHost)
-}
-
-func unreachableWorker(t *testing.T) {
-	t.Helper()
-	previous := newWorkerTransport
-	newWorkerTransport = func(*remote.Client) worker.Transport { return deadTransport{} }
-	t.Cleanup(func() { newWorkerTransport = previous })
-}
-
 func TestStatusReportsAFreeWorkspace(t *testing.T) {
 	p := newInproc(t)
 	p.rootConfig(t, "")
-	w := installFakeWorker(t)
 
 	if code := run([]string{"status"}); code != 0 {
 		_, stderr := p.output()
@@ -59,10 +42,27 @@ func TestStatusReportsAFreeWorkspace(t *testing.T) {
 	if fields["workspace"] == "" || !strings.HasSuffix(fields["lock"], ".lock") {
 		t.Errorf("status output = %q, want a workspace id and a lock path", stdout)
 	}
-	// The mirror must be the worker-reported path, the same value `rexec path`
-	// prints, not a locally derived guess.
-	if want := w.layout.Workspaces; !strings.HasPrefix(fields["mirror"], want) {
-		t.Errorf("mirror = %q, want a path under the worker's %q", fields["mirror"], want)
+	// The mirror path belongs to `rexec path`, which pays the round trip for
+	// it; status reports local state only (FR-022).
+	if _, ok := fields["mirror"]; ok {
+		t.Errorf("status output = %q, want no mirror field", stdout)
+	}
+}
+
+// FR-022/IR-006 as an executable contract: status is a local reporting surface,
+// so it must issue no remote command at all — not even a degraded or
+// best-effort one. Asserting on the ssh log rather than on the absence of a
+// printed field is what makes the property hold for any future field added.
+func TestStatusContactsNoWorker(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+
+	if code := run([]string{"status"}); code != 0 {
+		_, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0 (stderr: %s)", code, stderr)
+	}
+	if got := p.sshCommands(t); got != "" {
+		t.Errorf("ssh log = %q, want status to have contacted no worker", got)
 	}
 }
 
@@ -72,7 +72,6 @@ func TestStatusReportsAFreeWorkspace(t *testing.T) {
 func TestStatusNamesTheLiveHolder(t *testing.T) {
 	p := newInproc(t)
 	p.rootConfig(t, "")
-	installFakeWorker(t)
 
 	rc, err := newRunContext()
 	if err != nil {
@@ -103,22 +102,48 @@ func TestStatusNamesTheLiveHolder(t *testing.T) {
 	}
 }
 
-// A status report that fails because the machine it reports on is down inverts
-// its own purpose: the local facts are still true and still printed.
-func TestStatusSurvivesAnUnreachableWorker(t *testing.T) {
+// A stale sidecar left by a crashed invocation must not be cleaned up by a
+// reporting command: status reads local state and mutates nothing (IR-006).
+func TestStatusLeavesAStaleHolderRecordInPlace(t *testing.T) {
 	p := newInproc(t)
 	p.rootConfig(t, "")
-	unreachableWorker(t)
+
+	rc, err := newRunContext()
+	if err != nil {
+		t.Fatalf("newRunContext: %v", err)
+	}
+	lockFile, err := rc.lockPath()
+	if err != nil {
+		t.Fatalf("lockPath: %v", err)
+	}
+	// Take and release the lock so the lock file exists, then plant the record
+	// a killed holder would have left beside it.
+	held, err := lock.AcquireNotify(context.Background(), lockFile, false, lock.NewHolder("inv-crashed", "run", "argv", nil), nil)
+	if err != nil {
+		t.Fatalf("acquire workspace lock: %v", err)
+	}
+	if err := held.Release(); err != nil {
+		t.Fatalf("release workspace lock: %v", err)
+	}
+	sidecar := lockFile + ".holder"
+	stale := []byte(`{"invocation_id":"inv-crashed","pid":1,"started_at":"2026-08-26T00:00:00Z","subcommand":"run"}` + "\n")
+	if err := os.WriteFile(sidecar, stale, 0o600); err != nil {
+		t.Fatalf("plant stale sidecar: %v", err)
+	}
 
 	if code := run([]string{"status"}); code != 0 {
 		_, stderr := p.output()
-		t.Fatalf("exit status = %d, want 0 even with an unreachable worker (stderr: %s)", code, stderr)
+		t.Fatalf("exit status = %d, want 0 (stderr: %s)", code, stderr)
 	}
 	stdout, _ := p.output()
-	if !strings.Contains(stdout, "mirror unavailable: ") {
-		t.Errorf("status output = %q, want the mirror reported as unavailable", stdout)
-	}
 	if !strings.Contains(stdout, "holder free") {
-		t.Errorf("status output = %q, want the local lock facts still reported", stdout)
+		t.Errorf("status output = %q, want a free lock despite the stale record", stdout)
+	}
+	after, err := os.ReadFile(sidecar)
+	if err != nil {
+		t.Fatalf("status removed the stale sidecar: %v", err)
+	}
+	if string(after) != string(stale) {
+		t.Errorf("sidecar after status = %q, want it unchanged", after)
 	}
 }

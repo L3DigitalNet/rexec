@@ -116,19 +116,21 @@ func writeHolder(lockFile string, h Holder) error {
 //
 // ok is true only when the lock is provably held and the sidecar describes its
 // holder. It is false in three cases, distinguished by the error: the lock is
-// free (nil error — any sidecar found is stale and is deleted); the lock is
+// free (nil error — any sidecar found is stale and is ignored); the lock is
 // held but unidentifiable (ErrHolderUnknown); or the sidecar could not be read
 // for an unexpected reason (that error).
 //
 // Liveness is decided by a non-blocking try-lock and nothing else. A successful
 // try proves no process holds the lock, which is exactly the proof a sidecar
-// cannot provide about itself. The stale sidecar is removed while that try-lock
-// is still held: releasing first would open a window in which a new holder
-// publishes its sidecar and this cleanup deletes it.
+// cannot provide about itself.
 //
-// Read-only against a workspace that has never been locked: a missing lock file
-// reports free without creating one, so `rexec status` does not manufacture the
-// state it is reporting on.
+// ReadHolder mutates nothing: it deletes no stale sidecar, writes no file, and
+// does not create a missing lock file (a workspace that has never been locked
+// reports free). That is a contract, not an implementation detail — `rexec
+// status` is a read-only reporting surface (FR-022, IR-006), and the single
+// reader that also cleaned up would make every reader a writer. Removing a
+// stale sidecar is instead the job of AcquireNotify, which does it while
+// holding the lock, where no concurrent holder can be publishing one.
 func ReadHolder(path string) (Holder, bool, error) {
 	if _, err := os.Stat(path); err != nil {
 		if os.IsNotExist(err) {
@@ -143,7 +145,8 @@ func ReadHolder(path string) (Holder, bool, error) {
 		return Holder{}, false, fmt.Errorf("lock: try-lock %q: %w", path, err)
 	}
 	if locked {
-		_ = os.Remove(holderPath(path))
+		// Any sidecar present is stale by construction — nothing holds the
+		// lock — but it is left in place: see the read-only contract above.
 		if err := fl.Unlock(); err != nil {
 			return Holder{}, false, fmt.Errorf("lock: release probe on %q: %w", path, err)
 		}
