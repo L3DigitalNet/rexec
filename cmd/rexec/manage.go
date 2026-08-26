@@ -923,7 +923,8 @@ func doctorChecks(ctx context.Context, rc *runContext, c *checklist, rec *runRec
 		view.compat.Layout.Cache, view.compat.Layout.Temp)
 
 	doctorStorage(ctx, rc, c, view)
-	doctorTools(ctx, rc, c, view)
+	pathEntries := doctorTools(ctx, rc, c, view)
+	doctorExecutables(ctx, rc, c, pathEntries)
 	doctorPackages(ctx, rc, c)
 	doctorProject(ctx, rc, c, view)
 
@@ -996,20 +997,26 @@ func doctorStorage(ctx context.Context, rc *runContext, c *checklist, view worke
 // doctorTools reports the declared environment from published receipts only.
 // The lookup is the read-only warm path, so it takes no lock and installs
 // nothing (FR-008, NFR-003).
-func doctorTools(ctx context.Context, rc *runContext, c *checklist, view workerView) {
+// The returned PATH entries are what a command would actually run under, and
+// feed doctorExecutables: a [tools]-provided executable is on PATH only after
+// activation prepends the store, so probing without them would report a
+// satisfied contract as missing. An unconverged or unreadable environment
+// yields none, which narrows the following check to the worker's own PATH
+// rather than silencing it.
+func doctorTools(ctx context.Context, rc *runContext, c *checklist, view workerView) []string {
 	if len(rc.root.Tools) == 0 {
 		c.ok("declared tools: none")
-		return
+		return nil
 	}
 	req, err := rc.toolRequest(view)
 	if err != nil {
 		c.fail("declared tools: %v", err)
-		return
+		return nil
 	}
 	found, _, err := rc.converger(view).Warm(ctx, req)
 	if err != nil {
 		c.fail("declared tools: %v", err)
-		return
+		return nil
 	}
 	var missing []string
 	for _, id := range req.Identities {
@@ -1017,11 +1024,70 @@ func doctorTools(ctx context.Context, rc *runContext, c *checklist, view workerV
 			missing = append(missing, id.Canonical())
 		}
 	}
-	if len(missing) == 0 {
-		c.ok("declared tools converged (%d)", len(req.Identities))
+	if len(missing) > 0 {
+		c.fail("declared tools not converged: %s (run `rexec setup`)", strings.Join(missing, ", "))
+		return nil
+	}
+	c.ok("declared tools converged (%d)", len(req.Identities))
+	return warmPathEntries(view.compat.Layout, req, found)
+}
+
+// warmPathEntries rebuilds the activation PATH from warm receipts alone.
+//
+// Cross-file contract with internal/worker: the install root is
+// Layout.ToolPath(digest) joined with the receipt's InstallRelPath, and "bin" is
+// appended exactly when the receipt records HasBin — the same mapping
+// Converger.entryFor performs. doctor cannot call it: entryFor is unexported and
+// Converger.Activate refuses a Result the read-only warm path never builds.
+// Choosing between BinPath and InstallPath stays with activationPathEntries in
+// run.go, so the fallback rule keeps one owner. A change to either end of this
+// mapping has to be made here too, or doctor probes a PATH no run ever uses.
+func warmPathEntries(l worker.Layout, req worker.Request, found map[string]worker.Receipt) []string {
+	entries := make([]worker.Entry, 0, len(req.Identities))
+	for _, id := range req.Identities {
+		receipt, ok := found[id.Digest()]
+		if !ok {
+			continue
+		}
+		root, err := l.ToolPath(id.Digest())
+		if err != nil {
+			continue
+		}
+		entry := worker.Entry{InstallPath: path.Join(root, receipt.InstallRelPath)}
+		if receipt.HasBin {
+			entry.BinPath = path.Join(entry.InstallPath, "bin")
+		}
+		entries = append(entries, entry)
+	}
+	return activationPathEntries(worker.Result{Entries: entries})
+}
+
+// doctorExecutables reports whether every name in [project].executables
+// resolves on the worker under the PATH a command would run with.
+//
+// rexec never installs these: the list is a statement about what the worker must
+// already provide, which is why the remedy names the three places that could
+// provide it rather than offering to converge anything. The check is what turns
+// a mid-run exit 127 into a readiness verdict (review 2026-08-26, Finding 5).
+func doctorExecutables(ctx context.Context, rc *runContext, c *checklist, pathEntries []string) {
+	if len(rc.root.Executables) == 0 {
+		c.skip("required executables: none declared")
 		return
 	}
-	c.fail("declared tools not converged: %s (run `rexec setup`)", strings.Join(missing, ", "))
+	missing, err := rc.missingExecutables(ctx, pathEntries, rc.root.Executables)
+	if err != nil {
+		// An unanswered probe is not evidence of absence, but it is also not a
+		// clean bill of health: doctor's verdict must not claim readiness it
+		// could not establish.
+		c.fail("required executables: %v", err)
+		return
+	}
+	if len(missing) == 0 {
+		c.ok("required executables: %s", strings.Join(rc.root.Executables, ", "))
+		return
+	}
+	c.fail("required executables missing on %s: %s (%s)",
+		rc.root.Remote.Host, strings.Join(missing, ", "), requiredExecutablesRemedy)
 }
 
 // debianPackagesKey is the dotted [config.Root.Declared] key for the package

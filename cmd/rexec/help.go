@@ -46,7 +46,7 @@ var exitCodeRows = []exitCodeRow{
 	{statusSyncFailure, "synchronization failed; the command was not started"},
 	{statusCompletionUnknown, "the transport failed after the command may have started; completion unknown"},
 	{statusPullOnly, "the command succeeded but --pull retrieval failed"},
-	{statusSetupUnsatisfied, "packages converged but declared tools or project requirements are still missing"},
+	{statusSetupUnsatisfied, "declared tools, project requirements or required executables are still missing"},
 }
 
 // exitCodeTable renders the table shared by the overview and the exit-codes
@@ -325,14 +325,25 @@ Run the environment checklist and print one [ok], [fail] or [skip] line per chec
 git, rsync and ssh; the root configuration; connectivity and noninteractive authentication
 to the worker; the worker's baseline, store and layout schemas, its mise release and
 platform; the worker roots it reports; storage categories and free space; declared tools;
-declared packages; declared project requirements; and whether the mirror carries git
-metadata, which it does only when [sync] git_context is enabled.
+the executables [project] requires; the effective Debian package list; declared project
+requirements; and whether the mirror carries git metadata, which it does only when
+[sync] git_context is enabled.
 
   -v, -vv     Diagnostics on stderr at info and debug level.
 
 The report ends in "ready" and exit 0, or "not ready" and a non-zero exit. Nothing here
 mutates anything, on either machine. A failed ssh or baseline check skips the checks that
 depend on it rather than reporting each of them as a separate failure.
+
+Each name in [project] executables is resolved with "command -v" on the worker, under the
+same PATH a command would run with. rexec never installs one: the list states what the
+worker must already provide, so a missing name is reported with the places that could
+provide it. That check is what turns a mid-run exit 127 into a "not ready" verdict.
+
+When [provision.debian] packages is left at the compiled worker baseline and the worker is
+not Debian, the package check is skipped rather than failed: the baseline is rexec's own
+expectation, not a declaration the repository made. A declared list on a non-Debian worker
+stays a failure.
 
 A v0.1 user-level configuration file that is still on disk is reported as present but
 inactive: none of its values is read. Delete it when you are satisfied nothing needs it.

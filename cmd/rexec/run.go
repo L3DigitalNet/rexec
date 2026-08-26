@@ -131,6 +131,24 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 		return rc.failWorker(ctx, rec, phaseConvergence, err)
 	}
 
+	// Required executables are proven here: still inside convergence, before the
+	// workspace lock and before a single byte is synchronized. A repository
+	// whose worker is missing a declared command learns it without queueing
+	// behind another invocation and without pushing a tree the run will not use
+	// (review 2026-08-26, Finding 5).
+	missingExec, argv0Missing, err := rc.checkExecutables(ctx, activation.PathEntries, rc.undeclaredArgv0(inv, argv))
+	if err != nil {
+		return rc.failWorker(ctx, rec, phaseConvergence, err)
+	}
+	if len(missingExec) > 0 {
+		return rc.fail(rec, reasonSetupUnsatisfied, fmt.Errorf(
+			"[project] executables declared by this repository are missing on %s: %s; %s",
+			rc.root.Remote.Host, strings.Join(missingExec, ", "), requiredExecutablesRemedy))
+	}
+	if argv0Missing {
+		fmt.Fprintln(os.Stderr, undeclaredArgv0Warning(argv[0]))
+	}
+
 	paths, err := workerPaths(activation, rc.ws.RelDir)
 	if err != nil {
 		rec.enterPhase(phaseLayout)
@@ -855,6 +873,172 @@ const (
 	probeOnPathScript = `case "$1" in -*) exit 2 ;; esac
 command -v "$1" >/dev/null 2>&1`
 )
+
+// Required-executable resolution (review 2026-08-26 Finding 5, recommendations
+// 6 and 13).
+//
+// [config.Root.Executables] names commands this repository expects to find on
+// the worker. Unlike [tools], rexec does not install them: the check exists so a
+// missing one is a readiness verdict before synchronization rather than an
+// opaque exit 127 in the middle of a build, which the review found was the
+// single largest source of wasted agent judgement.
+//
+// The probe runs under the converged tool activation PATH, not the worker's
+// default login PATH. A name a [tools] entry provides is on PATH only once
+// activation has prepended the store's bin directories, so probing the default
+// PATH would report a satisfied contract as missing.
+const (
+	// executablesProbeTimeout bounds the round trip. The check is on the
+	// pre-command path, so an unresponsive worker must fail it rather than hold
+	// the invocation open indefinitely.
+	executablesProbeTimeout = 30 * time.Second
+
+	// executablesScript prints the operands it could not resolve, one per line,
+	// and always exits 0.
+	//
+	// Reporting through stdout rather than the exit status is what keeps the
+	// whole check to a single control round trip: `command -v a b c` answers
+	// only "all" or "not all", so a failing batch would have to be re-run once
+	// per name to say which one is absent.
+	//
+	// A name beginning with a dash is reported missing without being passed to
+	// `command -v`, which has no portable end-of-options marker and would read
+	// it as its own option — the answer would be about a flag, not the name.
+	// Configuration already refuses such an entry; argv[0] is not validated
+	// that way, and this is the shared path.
+	executablesScript = `for name; do
+	case "$name" in -*) printf '%s\n' "$name"; continue ;; esac
+	command -v "$name" >/dev/null 2>&1 || printf '%s\n' "$name"
+done`
+)
+
+// missingExecutables reports which of names cannot be resolved as commands on
+// the worker under pathEntries, preserving the caller's order.
+//
+// A non-nil error means the question went unanswered — the worker was
+// unreachable, the probe did not run — and is never a claim that anything is
+// absent. Callers on the pre-command path surface it as a worker failure rather
+// than converting it into a missing-executable verdict, because refusing a run
+// over an unanswered probe would be a false accusation against the repository's
+// configuration.
+func (rc *runContext) missingExecutables(ctx context.Context, pathEntries, names []string) ([]string, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	if rc.client == nil {
+		return nil, errors.New("no worker connection")
+	}
+	probe := append([]string{"sh", "-c", executablesScript, "rexec-executables"}, names...)
+	argv, err := activatedArgv(pathEntries, probe)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, executablesProbeTimeout)
+	defer cancel()
+	out, err := rc.control(ctx, "executables", argv)
+	if err != nil {
+		return nil, err
+	}
+
+	reported := make(map[string]bool, len(names))
+	for line := range strings.SplitSeq(out, "\n") {
+		if name := strings.TrimSpace(line); name != "" {
+			reported[name] = true
+		}
+	}
+	// Rebuilt from the caller's slice rather than from the worker's output, so
+	// the report follows declaration order and cannot be reshaped by anything
+	// the worker printed.
+	var missing []string
+	for _, name := range names {
+		if reported[name] {
+			missing = append(missing, name)
+		}
+	}
+	return missing, nil
+}
+
+// requiredExecutablesRemedy is the one actionable sentence both the doctor
+// failure and the run failure end with. It is shared because the two must not
+// drift into naming different remedies for the same condition.
+const requiredExecutablesRemedy = "declare it in [tools] or [provision.debian] packages, or add it to the worker baseline"
+
+// checkExecutables answers, in one worker round trip, both questions the
+// pre-command path has about names: which declared [project] executables are
+// missing, and whether a bare argv[0] the repository never declared can be
+// resolved at all.
+//
+// Batching them is deliberate. They ask the same question of the same PATH, and
+// the check sits before the workspace lock on every single run, so a second
+// round trip would be pure added latency on the hot path.
+//
+// argv0 is probed only when it is a bare name that neither [tools] nor
+// [project].executables declares: a declared name is already covered by the
+// checks above, and a path-form argv[0] is not a PATH lookup at all. It returns
+// "" for a name that needs no probe.
+func (rc *runContext) checkExecutables(ctx context.Context, pathEntries []string, argv0 string) (missing []string, argv0Missing bool, err error) {
+	names := append([]string(nil), rc.root.Executables...)
+	if argv0 != "" {
+		names = append(names, argv0)
+	}
+	absent, err := rc.missingExecutables(ctx, pathEntries, names)
+	if err != nil {
+		return nil, false, err
+	}
+	declared := make(map[string]bool, len(rc.root.Executables))
+	for _, name := range rc.root.Executables {
+		declared[name] = true
+	}
+	for _, name := range absent {
+		if declared[name] {
+			missing = append(missing, name)
+			continue
+		}
+		argv0Missing = true
+	}
+	return missing, argv0Missing, nil
+}
+
+// undeclaredArgv0 returns the bare command name worth probing for the exit-127
+// warning, or "" when the invocation needs no probe.
+//
+// Shell mode is exempt because argv[0] is then rexec's own `sh` wrapper, not
+// anything the caller named — the same reason [runContext.reportMissingTool]
+// suppresses its per-name diagnosis there. A path-form argv[0] is exempt because
+// it is a filesystem lookup, not a PATH lookup.
+func (rc *runContext) undeclaredArgv0(inv targetInvocation, argv []string) string {
+	if inv.opts.shellSet || len(argv) == 0 || argv[0] == "" {
+		return ""
+	}
+	name := argv[0]
+	if strings.ContainsRune(name, '/') {
+		return ""
+	}
+	for _, t := range rc.root.Tools {
+		if t.Name == name {
+			return ""
+		}
+	}
+	for _, declared := range rc.root.Executables {
+		if declared == name {
+			return ""
+		}
+	}
+	return name
+}
+
+// undeclaredArgv0Warning is the single stderr line an unresolvable, undeclared
+// argv[0] earns.
+//
+// It is a warning and never a refusal: rexec cannot prove the command will fail
+// — a wrapper, a shell function or a PATH the probe could not reconstruct may
+// still resolve it — and turning an unproven prediction into a blocked run
+// would break invocations that work today. Exactly one line, printed once,
+// because it precedes the command's own output stream.
+func undeclaredArgv0Warning(name string) string {
+	return fmt.Sprintf("rexec: warning: %q is neither declared in [tools] nor [project] executables "+
+		"and is not on the worker PATH; the command may exit 127", name)
+}
 
 // effectiveWorkerCPUs reduces the worker's three concurrency sources to the one
 // count a command may assume (FR-018, SPEC-8T82 NFR-005).

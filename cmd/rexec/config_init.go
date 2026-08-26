@@ -166,7 +166,22 @@ host = "rexec"
 # only packages any rexec mode will ever install, they are installed with typed
 # non-interactive apt, and no other command touches them. Upgrading mise, the baseline
 # commands or the container itself is an operator procedure, never a rexec one.
+#
+# Omitted, this is the compiled worker baseline. A declared list REPLACES that baseline
+# rather than extending it, so declaring one package converges exactly that package —
+# which is how a repository deliberately narrows its worker.
 #packages = ["cmake", "ninja-build"]
+
+[project]
+
+# executables: bare command names this repository expects to find on the worker's PATH.
+# "rexec doctor" resolves each one under the same PATH a command runs with, and a run
+# refuses to start when one is missing, so a missing tool is a readiness verdict instead
+# of an exit 127 partway through a build. rexec never installs them: name each entry in
+# [tools], in [provision.debian] packages, or in the worker baseline, and declare it here
+# so its absence is caught early. Each entry is one bare name — no path separator, no
+# leading "-", no whitespace, no duplicates.
+#executables = ["bats", "npm"]
 
 [project.requirements]
 
