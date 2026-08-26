@@ -212,3 +212,68 @@ func TestAcquire_WaitRespectsContextCancellation(t *testing.T) {
 		t.Fatalf("Acquire() took %v to respect context cancellation, want well under 5s", elapsed)
 	}
 }
+
+// AcquireNotify's hook is the only signal a caller has that it joined a queue,
+// so its firing must track contention exactly: once when the lock was held and
+// this call is about to block, never when the lock was free.
+func TestAcquireNotify_HookFiresOnceOnlyWhenContended(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "workspace.lock")
+
+	var uncontended int
+	free, err := AcquireNotify(context.Background(), path, true, func() { uncontended++ })
+	if err != nil {
+		t.Fatalf("uncontended AcquireNotify() error: %v", err)
+	}
+	if uncontended != 0 {
+		t.Errorf("hook fired %d time(s) for an uncontended acquisition, want 0", uncontended)
+	}
+
+	waits := make(chan struct{}, 8)
+	done := make(chan error, 1)
+	go func() {
+		l, err := AcquireNotify(context.Background(), path, true, func() { waits <- struct{}{} })
+		if l != nil {
+			_ = l.Release()
+		}
+		done <- err
+	}()
+
+	select {
+	case <-waits:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the waiting AcquireNotify() never reported that it was blocking")
+	}
+	if err := free.Release(); err != nil {
+		t.Fatalf("Release() error: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("waiting AcquireNotify() error: %v", err)
+	}
+	// The wait polls until the lock frees; the notification must not repeat
+	// per poll, or a long queue would flood the caller's stderr.
+	if extra := len(waits); extra != 0 {
+		t.Errorf("hook fired %d extra time(s) while waiting, want exactly one notification", extra)
+	}
+}
+
+// --no-wait must stay fail-fast: the hook describes waiting, and there is no
+// waiting to describe when the caller refused to queue.
+func TestAcquireNotify_HookIsSilentWithoutWait(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "workspace.lock")
+
+	held, err := Acquire(context.Background(), path, false)
+	if err != nil {
+		t.Fatalf("first Acquire() error: %v", err)
+	}
+	defer func() { _ = held.Release() }()
+
+	fired := false
+	if _, err := AcquireNotify(context.Background(), path, false, func() { fired = true }); !errors.Is(err, ErrBusy) {
+		t.Fatalf("AcquireNotify() error = %v, want ErrBusy", err)
+	}
+	if fired {
+		t.Error("the hook fired for a --no-wait acquisition, which never waits")
+	}
+}

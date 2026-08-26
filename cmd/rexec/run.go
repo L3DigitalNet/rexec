@@ -146,7 +146,15 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 		return rc.fail(rec, reasonClientConfig, err)
 	}
 	lockStart := time.Now()
-	held, err := lock.Acquire(ctx, lockFile, rc.root.Sync.LockWait && !inv.opts.noWait)
+	held, err := lock.AcquireNotify(ctx, lockFile, rc.root.Sync.LockWait && !inv.opts.noWait, func() {
+		// The queue is otherwise invisible: a waiting invocation produces no
+		// output at any verbosity until the holder finishes, so a caller
+		// wrapping rexec in `timeout` cannot tell a 45-minute queue from a
+		// hung command. One unconditional line, printed once, is the whole
+		// remedy — a spinner or repeated notice would corrupt the executed
+		// command's own output stream.
+		fmt.Fprintln(os.Stderr, lockWaitNotice(lockFile))
+	})
 	rec.observeLockWait(time.Since(lockStart))
 	if err != nil {
 		if cancelled := rc.cancellation(ctx, rec, phaseLock); cancelled != nil {
@@ -193,7 +201,12 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 	// foreign repository and report a clean result.
 	if rc.root.Sync.GitContext {
 		rec.enterPhase(phaseGitContext)
-		if err := rc.materializeGitContext(ctx, syncer, paths.worktree); err != nil {
+		gitContextStart := time.Now()
+		err := rc.materializeGitContext(ctx, syncer, paths.worktree)
+		// Timed on both the success and failure paths, so a run that fails
+		// here still attributes the time it spent (matching observeSync).
+		rec.observeGitContext(time.Since(gitContextStart))
+		if err != nil {
 			if cancelled := rc.cancellation(ctx, rec, phaseGitContext); cancelled != nil {
 				return rc.fail(rec, reasonPreCommandCancelled, cancelled)
 			}
@@ -203,6 +216,17 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 	}
 
 	return rc.execute(ctx, inv, argv, activation, paths, syncer, rec)
+}
+
+// lockWaitNotice is the single line a queued invocation prints before it
+// blocks on the workspace lock.
+//
+// It names the lock path but not the holder: the flock-backed lock file has
+// no content, and internal/lock.AcquireNotify documents why writing a holder
+// id into it was rejected. The --no-wait pointer is part of the line because
+// the alternative to waiting is the only action the reader can still take.
+func lockWaitNotice(lockFile string) string {
+	return fmt.Sprintf("rexec: waiting for the workspace lock %s held by another rexec invocation; pass --no-wait to fail immediately instead", lockFile)
 }
 
 // converge validates the declared environment on the compatible worker and

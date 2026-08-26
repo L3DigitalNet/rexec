@@ -1132,7 +1132,11 @@ func TestBusyWorkspaceFailsFastWithNoWait(t *testing.T) {
 // of the test, so the invocation under test observes a busy workspace. flock is
 // held per open file description, so a second acquisition from this same
 // process is refused exactly as another process's would be.
-func holdTargetWorkspaceLock(t *testing.T) {
+//
+// It returns the holder and the lock path for tests that release the lock early
+// to exercise the waiting path; Release is idempotent, so the cleanup below
+// stays correct after such a release.
+func holdTargetWorkspaceLock(t *testing.T) (*lock.Lock, string) {
 	t.Helper()
 
 	rc, err := newRunContext()
@@ -1152,6 +1156,53 @@ func holdTargetWorkspaceLock(t *testing.T) {
 			t.Errorf("release workspace lock: %v", err)
 		}
 	})
+	return held, path
+}
+
+// Finding 1 of the 2026-08-26 fleet review: a queued invocation used to wait in
+// complete silence, which under `timeout` is indistinguishable from a hung
+// command. The notice must appear once, on the contended path only.
+func TestWaitingForTheWorkspaceLockAnnouncesItselfOnce(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	installFakeWorker(t)
+	held, lockFile := holdTargetWorkspaceLock(t)
+
+	// The lock is released only after the invocation is already polling, so
+	// the notice is proven on the genuinely contended path rather than by an
+	// acquisition that never had to wait.
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		_ = held.Release()
+	}()
+
+	if code := run([]string{"--", "true"}); code != 0 {
+		_, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0 (stderr: %s)", code, stderr)
+	}
+	_, stderr := p.output()
+	notice := lockWaitNotice(lockFile)
+	if got := strings.Count(stderr, notice); got != 1 {
+		t.Errorf("stderr contained the lock-wait notice %d time(s), want exactly 1: %q", got, notice)
+	}
+	if !strings.Contains(stderr, lockFile) {
+		t.Errorf("stderr = %q, want the lock path named", stderr)
+	}
+}
+
+// The counterpart to the notice: an uncontended acquisition stays silent, so
+// ordinary runs gain no new output.
+func TestUncontendedLockAcquisitionIsSilent(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	installFakeWorker(t)
+
+	if code := run([]string{"--", "true"}); code != 0 {
+		t.Fatalf("exit status = %d, want 0", code)
+	}
+	if _, stderr := p.output(); strings.Contains(stderr, "waiting for the workspace lock") {
+		t.Errorf("stderr = %q, want no lock-wait notice for an uncontended run", stderr)
+	}
 }
 
 // FR-018: --jobs outranks [execution].jobs, which outranks the worker's
