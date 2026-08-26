@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/L3DigitalNet/remote-execution/internal/config"
+	"github.com/L3DigitalNet/remote-execution/internal/workspace"
 )
 
 // MandatoryExclude is the one pattern rexec never lets a caller drop.
@@ -52,10 +53,58 @@ const MandatoryExclude = ".git"
 // mandatory rather than a default so that no configuration can turn it off.
 const RunLogExclude = ".rexec/"
 
-// MandatoryExcludes returns the patterns rexec always applies first, in order.
-// They are not configurable and cannot be dropped.
+// MandatoryExcludes returns the fixed patterns rexec always applies first, in
+// order. They are not configurable and cannot be dropped.
+//
+// It deliberately omits the nested-worktree rules, which depend on the
+// repository being synchronized rather than on rexec's policy alone: this
+// function is also what `rexec help` renders as the invariant exclusion list,
+// and a per-repository rule has no place in that text. [mandatoryExcludes] is
+// the assembly both exclusion authorities actually use.
 func MandatoryExcludes() []string {
 	return []string{MandatoryExclude, RunLogExclude}
+}
+
+// NestedWorktreeExcludes returns anchored rsync patterns withholding every
+// linked `git worktree` checkout that lives strictly below repoRoot.
+//
+// A worktree nested inside the repository (this fleet uses
+// `.claude/worktrees/<leg>` and `.workflow/worktrees/<leg>`) is an ordinary
+// directory to rsync, so without these rules a sibling leg's entire checkout is
+// mirrored as content of the parent workspace: it churns under convergence and
+// strands directories the mirror can no longer reconcile (issue #11, fleet
+// usage review 2026-08-26 rec 11). Discovery is local and needs no
+// configuration; see [workspace.NestedWorktrees] for its degradation policy,
+// which is to withhold nothing rather than to fail the run.
+//
+// Each pattern carries a leading slash, which in rsync's filter syntax anchors
+// it to the transfer root. Without it rsync matches the pattern against the end
+// of every path, so a same-named directory deeper in the tree — a fixture
+// called `.claude/worktrees/leg-a` inside a test corpus, say — would be
+// withheld too, and the developer would see tracked content silently missing
+// from the mirror.
+func NestedWorktreeExcludes(repoRoot string) []string {
+	nested := workspace.NestedWorktrees(repoRoot)
+	if len(nested) == 0 {
+		return nil
+	}
+	patterns := make([]string, 0, len(nested))
+	for _, rel := range nested {
+		patterns = append(patterns, "/"+rel)
+	}
+	return patterns
+}
+
+// mandatoryExcludes is the single seam through which both [BuildExcludes] and
+// [BuildRootExcludes] obtain the non-overridable rules.
+//
+// The two authorities must produce identical mandatory sets: `rexec sync` still
+// builds its list through the v0.1 path while `rexec run` uses the schema-1
+// one, and a rule present in only one of them would make consecutive commands
+// disagree about the mirror's contents — each pass deleting or restoring what
+// the other wrote. Add a mandatory rule here, never in one caller.
+func mandatoryExcludes(repoRoot string) []string {
+	return append(MandatoryExcludes(), NestedWorktreeExcludes(repoRoot)...)
 }
 
 // IgnoreFileName is the optional repository-root file holding project-specific
@@ -87,12 +136,17 @@ func DefaultExcludes() []string {
 // BuildRootExcludes assembles the ordered schema-1 exclusion list.
 //
 // Order is the policy, because rsync applies the first matching rule: the
-// mandatory rules (`.git`, `.rexec/`) come first and can never be overridden,
-// then the built-in defaults, then `[sync].exclude` — most general to most
+// mandatory rules (`.git`, `.rexec/`, and the nested linked worktrees) come
+// first and can never be overridden, then the built-in defaults, then
+// `[sync].exclude` — most general to most
 // project-specific. `.rexecignore` deliberately contributes nothing: schema 1
 // rejects the file outright during configuration loading, so a repository that
 // still carries one fails before this point rather than having its patterns
 // silently dropped here.
+//
+// repoRoot is the repository being synchronized, needed only to discover the
+// linked worktrees nested inside it (see [mandatoryExcludes]); unlike
+// [BuildExcludes] this function never reads anything from that directory.
 //
 // The mandatory pair is what keeps `.rexec/history.jsonl` and
 // `.rexec/diagnostics.log` — the two correlated record files — out of every
@@ -105,10 +159,11 @@ func DefaultExcludes() []string {
 // [MandatoryExclude] now carries the slash-less form for every invocation, so
 // there is one rule rather than two variants that can drift apart. policy is
 // still the parameter because `[sync].exclude` comes from it.
-func BuildRootExcludes(policy config.SyncPolicy) []string {
+func BuildRootExcludes(repoRoot string, policy config.SyncPolicy) []string {
 	defaults := DefaultExcludes()
-	excludes := make([]string, 0, len(defaults)+len(policy.Exclude)+2)
-	excludes = append(excludes, MandatoryExcludes()...)
+	mandatory := mandatoryExcludes(repoRoot)
+	excludes := make([]string, 0, len(defaults)+len(policy.Exclude)+len(mandatory))
+	excludes = append(excludes, mandatory...)
 	excludes = append(excludes, defaults...)
 	for _, pattern := range policy.Exclude {
 		if trimmed := strings.TrimSpace(pattern); trimmed != "" {
@@ -121,10 +176,14 @@ func BuildRootExcludes(policy config.SyncPolicy) []string {
 // BuildExcludes assembles the full ordered exclude list for a repository.
 //
 // Order is the policy, because rsync applies the first matching rule: the
-// mandatory rules (`.git`, `.rexec/`) come first and can never be overridden,
-// then the
-// spec §9.3 defaults, then configured patterns, then `.rexecignore` from the
-// repository root — most general to most project-specific.
+// mandatory rules (`.git`, `.rexec/`, and the nested linked worktrees) come
+// first and can never be overridden, then the spec §9.3 defaults, then
+// configured patterns, then `.rexecignore` from the repository root — most
+// general to most project-specific.
+//
+// The mandatory group is shared with [BuildRootExcludes] through
+// [mandatoryExcludes] precisely so `rexec sync` and `rexec run` withhold the
+// same paths; see that function for what diverging would cost.
 //
 // A missing `.rexecignore` is normal and yields no error; any other read failure
 // does, because silently continuing would mean transferring files the developer
@@ -132,8 +191,9 @@ func BuildRootExcludes(policy config.SyncPolicy) []string {
 // synchronizes with the rest of the tree unless a rule excludes it (spec §9.4).
 func BuildExcludes(repoRoot string, cfgExcludes []string) ([]string, error) {
 	defaults := DefaultExcludes()
-	excludes := make([]string, 0, len(defaults)+len(cfgExcludes)+8)
-	excludes = append(excludes, MandatoryExcludes()...)
+	mandatory := mandatoryExcludes(repoRoot)
+	excludes := make([]string, 0, len(defaults)+len(cfgExcludes)+len(mandatory)+8)
+	excludes = append(excludes, mandatory...)
 	excludes = append(excludes, defaults...)
 
 	for _, pattern := range cfgExcludes {

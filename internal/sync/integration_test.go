@@ -411,3 +411,45 @@ func TestIntegrationRootSyncerMirrorsSavedEditsAndDeletions(t *testing.T) {
 	}
 	mustNotExist(t, filepath.Join(remote, "untracked.txt"))
 }
+
+// Issue #11: a linked worktree created inside the repository is an ordinary
+// directory to rsync, so before the implicit exclusion the whole sibling
+// checkout was mirrored as content of the parent workspace — where it churned
+// under convergence and stranded directories the mirror could not reconcile
+// (fleet usage review 2026-08-26, rec 11; the stale-directory exit 22 of that
+// day). Only real rsync can prove the anchored pattern actually withholds it.
+func TestIntegrationNestedWorktreeIsNotMirrored(t *testing.T) {
+	requireRsync(t)
+
+	local, home := gitFixture(t)
+	git(t, home, local, "worktree", "add", "--quiet", "-b", "leg-a", ".claude/worktrees/leg-a")
+	// A file only the nested worktree carries: its absence remotely cannot then
+	// be explained by the mandatory `.git` rule alone.
+	if err := os.WriteFile(filepath.Join(local, ".claude", "worktrees", "leg-a", "leg-only.txt"), []byte("leg\n"), 0o600); err != nil {
+		t.Fatalf("write nested worktree file: %v", err)
+	}
+
+	remote := t.TempDir()
+	s := &Syncer{
+		LocalRoot:      local,
+		RemoteWorktree: remote,
+		Excludes:       BuildRootExcludes(local, config.SyncPolicy{}),
+		MaxPasses:      3,
+		Stderr:         os.Stderr,
+	}
+	if _, err := s.Converge(t.Context()); err != nil {
+		t.Fatalf("Converge: %v", err)
+	}
+
+	mustNotExist(t, filepath.Join(remote, ".claude", "worktrees", "leg-a"))
+	// The control: the exclusion is scoped to the worktree directory, not to
+	// everything sharing its parent path.
+	if err := os.WriteFile(filepath.Join(local, ".claude", "settings.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("write sibling file: %v", err)
+	}
+	if _, err := s.Converge(t.Context()); err != nil {
+		t.Fatalf("second Converge: %v", err)
+	}
+	mustExist(t, filepath.Join(remote, ".claude", "settings.json"))
+	mustNotExist(t, filepath.Join(remote, ".claude", "worktrees", "leg-a"))
+}

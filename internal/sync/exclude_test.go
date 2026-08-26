@@ -187,11 +187,82 @@ func TestBuildExcludesAlwaysExcludesRunLog(t *testing.T) {
 func TestBuildRootExcludesIgnoresTheLegacyIgnoreFile(t *testing.T) {
 	t.Parallel()
 
-	got := BuildRootExcludes(config.SyncPolicy{Exclude: []string{"custom/", "  ", "reports/"}})
+	got := BuildRootExcludes(t.TempDir(), config.SyncPolicy{Exclude: []string{"custom/", "  ", "reports/"}})
 
 	want := append(MandatoryExcludes(), DefaultExcludes()...)
 	want = append(want, "custom/", "reports/")
 	if !slices.Equal(got, want) {
 		t.Errorf("BuildRootExcludes()\n got %q\nwant %q", got, want)
+	}
+}
+
+// nestedWorktreeFixture returns a repository root carrying one linked worktree
+// at rel, and the isolated HOME its Git invocations use.
+func nestedWorktreeFixture(t *testing.T, rel string) string {
+	t.Helper()
+	root, home := gitFixture(t)
+	git(t, home, root, "worktree", "add", "--quiet", "-b", "leg-a", rel)
+	return root
+}
+
+// Issue #11: the nested-worktree rules belong to the mandatory group, ahead of
+// the defaults and of `[sync].exclude`, so no configuration can reinstate the
+// leak by matching the same path first.
+func TestBuildRootExcludesPlacesNestedWorktreesInTheMandatoryGroup(t *testing.T) {
+	root := nestedWorktreeFixture(t, ".claude/worktrees/leg-a")
+
+	got := BuildRootExcludes(root, config.SyncPolicy{Exclude: []string{"reports/"}})
+
+	want := append(MandatoryExcludes(), "/.claude/worktrees/leg-a/")
+	if len(got) < len(want) || !slices.Equal(got[:len(want)], want) {
+		t.Fatalf("BuildRootExcludes prefix\n got %q\nwant %q", got, want)
+	}
+}
+
+// The leading slash anchors the rule at the transfer root. Without it rsync
+// matches the pattern against the end of every path, so a same-named directory
+// deeper in the tree would be withheld as well — tracked content silently
+// missing from the mirror.
+func TestNestedWorktreeExcludesAreAnchoredAtTheRoot(t *testing.T) {
+	root := nestedWorktreeFixture(t, ".claude/worktrees/leg-a")
+
+	got := NestedWorktreeExcludes(root)
+
+	want := []string{"/.claude/worktrees/leg-a/"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("NestedWorktreeExcludes(%q) = %q, want %q", root, got, want)
+	}
+}
+
+// `rexec sync` builds its list through BuildExcludes while `rexec run` uses
+// BuildRootExcludes. If only one of them withheld nested worktrees, consecutive
+// commands would disagree about the mirror's contents and each would delete or
+// restore what the other wrote.
+func TestBothExclusionAuthoritiesWithholdTheSameNestedWorktrees(t *testing.T) {
+	root := nestedWorktreeFixture(t, ".workflow/worktrees/leg-a")
+
+	legacy, err := BuildExcludes(root, nil)
+	if err != nil {
+		t.Fatalf("BuildExcludes: %v", err)
+	}
+	schema1 := BuildRootExcludes(root, config.SyncPolicy{})
+
+	const want = "/.workflow/worktrees/leg-a/"
+	if !slices.Contains(legacy, want) || !slices.Contains(schema1, want) {
+		t.Fatalf("nested worktree rule %q missing from an authority:\n BuildExcludes     %q\n BuildRootExcludes %q", want, legacy, schema1)
+	}
+}
+
+// A repository with no nested worktree must produce exactly the historical
+// list: the implicit rule may not add noise, or every exclusion assertion in
+// this package would be reasoning about a different filter than production.
+func TestBuildRootExcludesAddsNothingWithoutNestedWorktrees(t *testing.T) {
+	root, _ := gitFixture(t)
+
+	got := BuildRootExcludes(root, config.SyncPolicy{})
+
+	want := append(MandatoryExcludes(), DefaultExcludes()...)
+	if !slices.Equal(got, want) {
+		t.Errorf("BuildRootExcludes\n got %q\nwant %q", got, want)
 	}
 }

@@ -13,8 +13,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -127,4 +129,86 @@ func ID(sourceHostname, canonicalRoot string) string {
 	hash := hex.EncodeToString(sum[:])[:12]
 	base := filepath.Base(canonicalRoot)
 	return base + "-" + hash
+}
+
+// NestedWorktrees returns the linked `git worktree` checkouts that live
+// strictly below root, as root-relative slash-separated paths with a
+// trailing slash (e.g. ".claude/worktrees/leg-a/"), sorted for determinism.
+//
+// A linked worktree outside the repository root is already its own workspace:
+// it has its own canonical root, hence its own workspace ID, mirror and lock
+// (FR-007). One created *inside* the root is the inverse problem — it is an
+// ordinary directory to rsync, so a sibling worktree's entire checkout is
+// mirrored as content of the parent workspace, where it churns under
+// convergence and can strand stale directories in the mirror (issue #11, fleet
+// usage review 2026-08-26 rec 11). Callers use this list to withhold them.
+//
+// Never raises for a repository this cannot be enumerated in — degrades to nil
+// with a warning through slog, so a `git worktree list` failure (an old Git, a
+// broken administrative directory, a repository being reconfigured) cannot make
+// rexec unrunnable. The consequence of degrading is a fatter mirror, never a
+// disclosure: the mandatory `.git` exclusion is assembled separately and does
+// not depend on this call.
+//
+// The root is canonicalized here as well as in [Discover], even though callers
+// normally pass Discover's output: every reported worktree path is resolved
+// before the containment test, and comparing a resolved path against an
+// unresolved root would classify a nested worktree as external and silently
+// reinstate the leak.
+func NestedWorktrees(root string) []string {
+	canonicalRoot, err := canonicalize(root)
+	if err != nil {
+		slog.Warn("canonicalizing the repository root for worktree discovery failed; nested worktrees will be synchronized as ordinary directories",
+			"root", root, "error", err)
+		return nil
+	}
+
+	cmd := exec.Command("git", "-C", canonicalRoot, "worktree", "list", "--porcelain", "-z") // #nosec G204 -- canonicalRoot is a resolved local path, passed as an argument rather than through a shell.
+	out, err := cmd.Output()
+	if err != nil {
+		slog.Warn("listing linked worktrees failed; nested worktrees will be synchronized as ordinary directories",
+			"root", canonicalRoot, "error", err)
+		return nil
+	}
+
+	var nested []string
+	// With -z every attribute is its own NUL-terminated field, so a worktree
+	// path containing a newline or a quote arrives verbatim. The non-z
+	// porcelain form C-quotes such paths, which would need unquoting here and
+	// would silently mis-anchor an exclude if it were skipped.
+	for _, field := range strings.Split(string(out), "\x00") {
+		path, ok := strings.CutPrefix(field, "worktree ")
+		if !ok {
+			continue
+		}
+		rel, ok := relativeUnder(canonicalRoot, path)
+		if !ok {
+			continue
+		}
+		nested = append(nested, rel)
+	}
+	slices.Sort(nested)
+	return slices.Compact(nested)
+}
+
+// relativeUnder canonicalizes worktreePath and reports its path relative to
+// canonicalRoot, with a trailing slash, when it lies strictly below the root.
+//
+// The main checkout (equal to the root) and every worktree outside the root
+// return false, as does a path that no longer resolves: `git worktree list`
+// reports prunable entries whose directory has been deleted, and an exclude
+// for a directory that does not exist would be noise in the rsync filter.
+func relativeUnder(canonicalRoot, worktreePath string) (string, bool) {
+	canonical, err := canonicalize(worktreePath)
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(canonicalRoot, canonical)
+	if err != nil || rel == "." || rel == "" {
+		return "", false
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return filepath.ToSlash(rel) + "/", true
 }

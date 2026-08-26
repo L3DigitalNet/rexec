@@ -185,11 +185,13 @@ If files change during transfer, `rexec` repeats rsync until two snapshots agree
 
 Exclusions are ordered, because rsync applies the first matching rule:
 
-1. the mandatory rules `.git` and `.rexec/`, which no configuration can drop;
+1. the mandatory rules `.git`, `.rexec/`, and every linked `git worktree` checkout located inside the repository, none of which any configuration can drop;
 2. the built-in defaults `.venv/`, `__pycache__/`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `.tox/`, `.nox/`, `node_modules/`, `.DS_Store`;
 3. `[sync] exclude`, in the order written.
 
 `.git` is mandatory because the worker side is an execution mirror rather than a clone. The rule carries no trailing slash so that it matches both shapes a Git directory takes: in a `git worktree` checkout `.git` is a pointer file holding an absolute local path, not a directory, and a directory-only rule transferred it. No legitimate content is over-excluded, because Git refuses `.git` as a tracked path at any depth. A mirror created before that rule changed may still hold such a pointer file; it is inert, no later sync adds one, and `rexec clean` removes it with the rest of the mirror. The mandatory rule is also why direct Git commands that need history, branches, or the index fail there by default: the mirror carries no Git metadata. `rexec` prints a warning before running an argv whose executable is `git`, and `rexec doctor` states the same limitation, but neither blocks the command — a context-free `git --version` is legitimate.
+
+A worktree created inside the repository — `.claude/worktrees/<name>`, `.workflow/worktrees/<name>`, or any other path under the root — is withheld automatically, with no configuration. It is otherwise an ordinary directory to rsync, so its whole checkout would be mirrored as content of the parent workspace, churn under convergence, and strand directories the mirror cannot reconcile; a worktree outside the root needs no rule, because it is already its own workspace with its own mirror and lock. The pattern is anchored at the repository root, so a same-named directory deeper in the tree is still synchronized, and `rexec run` and `rexec sync` log the withheld paths. If `git worktree list` cannot answer, `rexec` warns and synchronizes normally rather than failing: the cost is a fatter mirror, never a disclosure.
 
 ### The opt-in Git context
 

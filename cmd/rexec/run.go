@@ -187,6 +187,7 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 	syncer := sync.NewRoot(rc.root, rc.ws.Root, paths.worktree, rc.remoteShell())
 	syncer.ResolveRemotePath = rc.client.ResolveUnderRoot
 	syncer.Stderr = os.Stderr
+	logNestedWorktrees(syncer)
 
 	rec.enterPhase(phaseSync)
 	syncStart := time.Now()
@@ -985,4 +986,20 @@ func runlogModeFor(inv targetInvocation) string {
 		return runlog.CommandModeShell
 	}
 	return runlog.CommandModeArgv
+}
+
+// logNestedWorktrees reports the linked worktrees rexec withheld from the
+// mirror, for both `rexec run` and the management path in manage.go.
+//
+// Silence would be the wrong default here: the exclusion is implicit and
+// unconfigurable, so a developer who looks for a sibling leg's checkout on the
+// worker and does not find it has no other way to tell a deliberate withholding
+// from a synchronization defect (issue #11). Nothing is logged when there are
+// none, because the ordinary single-worktree repository should not pay a line
+// for a rule that changed nothing.
+func logNestedWorktrees(syncer *sync.Syncer) {
+	if len(syncer.NestedWorktrees) == 0 {
+		return
+	}
+	slog.Info("excluding nested worktrees", "paths", syncer.NestedWorktrees)
 }

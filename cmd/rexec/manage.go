@@ -379,6 +379,7 @@ func cmdSyncTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		syncer := sync.NewRoot(rc.root, rc.ws.Root, view.worktree, rc.remoteShell())
 		syncer.ResolveRemotePath = rc.client.ResolveUnderRoot
 		syncer.Stderr = os.Stderr
+		logNestedWorktrees(syncer)
 
 		rec.enterPhase(phaseSync)
 		start := time.Now()

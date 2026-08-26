@@ -10,7 +10,9 @@
 //     bug. Two exclusion authorities exist during the v0.2 transition:
 //     [BuildRootExcludes] is the schema-1 authority and never reads
 //     `.rexecignore`, while [BuildExcludes] is the v0.1 assembly the management
-//     subcommands still use.
+//     subcommands still use. Both draw their non-overridable rules — including
+//     the linked worktrees nested inside the repository — from one seam, so
+//     `rexec run` and `rexec sync` cannot mirror different trees.
 //   - Deletion semantics keep the mirror a mirror. Without --delete a file
 //     removed locally survives remotely and silently participates in the remote
 //     build (spec §9.6, AC-02).
@@ -159,6 +161,13 @@ type Syncer struct {
 	// because rsync applies the first matching rule.
 	Excludes []string
 
+	// NestedWorktrees are the anchored patterns for the linked `git worktree`
+	// checkouts discovered under LocalRoot at construction, also present in
+	// Excludes. It is carried separately only so the command layer can report
+	// which nested worktrees were withheld; nothing in this package reads it,
+	// and Excludes remains the list rsync is built from.
+	NestedWorktrees []string
+
 	// MaxPasses bounds the convergence passes attempted after the initial
 	// transfer. Non-positive means DefaultMaxPasses.
 	MaxPasses int
@@ -196,11 +205,12 @@ func New(cfg config.Config, localRoot, remoteWorktree string) (*Syncer, error) {
 		return nil, err
 	}
 	return &Syncer{
-		Host:           cfg.Host,
-		LocalRoot:      localRoot,
-		RemoteWorktree: remoteWorktree,
-		Excludes:       excludes,
-		MaxPasses:      cfg.MaxSyncPasses,
+		Host:            cfg.Host,
+		LocalRoot:       localRoot,
+		RemoteWorktree:  remoteWorktree,
+		Excludes:        excludes,
+		NestedWorktrees: NestedWorktreeExcludes(localRoot),
+		MaxPasses:       cfg.MaxSyncPasses,
 	}, nil
 }
 
@@ -214,12 +224,13 @@ func New(cfg config.Config, localRoot, remoteWorktree string) (*Syncer, error) {
 // DR-001).
 func NewRoot(root config.Root, localRoot, remoteWorktree string, remoteShell []string) *Syncer {
 	return &Syncer{
-		Host:           root.Remote.Host,
-		LocalRoot:      localRoot,
-		RemoteWorktree: remoteWorktree,
-		Excludes:       BuildRootExcludes(root.Sync),
-		MaxPasses:      root.Sync.MaxPasses,
-		RemoteShell:    remoteShell,
+		Host:            root.Remote.Host,
+		LocalRoot:       localRoot,
+		RemoteWorktree:  remoteWorktree,
+		Excludes:        BuildRootExcludes(localRoot, root.Sync),
+		NestedWorktrees: NestedWorktreeExcludes(localRoot),
+		MaxPasses:       root.Sync.MaxPasses,
+		RemoteShell:     remoteShell,
 	}
 }
 

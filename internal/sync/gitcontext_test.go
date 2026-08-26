@@ -107,7 +107,7 @@ func materialize(t *testing.T, local, remote string, gc GitContext) {
 	s := &Syncer{
 		LocalRoot:      local,
 		RemoteWorktree: remote,
-		Excludes:       BuildRootExcludes(config.SyncPolicy{GitContext: true}),
+		Excludes:       BuildRootExcludes(local, config.SyncPolicy{GitContext: true}),
 		MaxPasses:      3,
 		Stderr:         os.Stderr,
 	}
@@ -169,7 +169,7 @@ func TestIntegrationGitContextWithholdsConfigAndHooks(t *testing.T) {
 	// Deliberately not calling materialize: the generated config is written
 	// separately in production, so what PushGitContext alone leaves behind is
 	// what this test must inspect.
-	s := &Syncer{LocalRoot: local, RemoteWorktree: remote, Excludes: BuildRootExcludes(config.SyncPolicy{GitContext: true}), Stderr: os.Stderr}
+	s := &Syncer{LocalRoot: local, RemoteWorktree: remote, Excludes: BuildRootExcludes(local, config.SyncPolicy{GitContext: true}), Stderr: os.Stderr}
 	if err := s.PushGitContext(t.Context(), gc); err != nil {
 		t.Fatalf("PushGitContext: %v", err)
 	}
@@ -284,7 +284,7 @@ func TestIntegrationMirrorPassPreservesTheGitContext(t *testing.T) {
 	s := &Syncer{
 		LocalRoot:      checkout,
 		RemoteWorktree: remote,
-		Excludes:       BuildRootExcludes(config.SyncPolicy{GitContext: true}),
+		Excludes:       BuildRootExcludes(checkout, config.SyncPolicy{GitContext: true}),
 		MaxPasses:      3,
 		Stderr:         os.Stderr,
 	}
@@ -322,7 +322,7 @@ func TestIntegrationDefaultSyncSendsNoGitMetadata(t *testing.T) {
 			s := &Syncer{
 				LocalRoot:      checkout,
 				RemoteWorktree: remote,
-				Excludes:       BuildRootExcludes(config.SyncPolicy{}),
+				Excludes:       BuildRootExcludes(checkout, config.SyncPolicy{}),
 				MaxPasses:      3,
 				Stderr:         os.Stderr,
 			}
@@ -389,8 +389,8 @@ func TestDiscoverGitContextRejectsAlternates(t *testing.T) {
 func TestBuildRootExcludesDoesNotVaryWithGitContext(t *testing.T) {
 	t.Parallel()
 
-	off := BuildRootExcludes(config.SyncPolicy{Exclude: []string{"reports/"}})
-	on := BuildRootExcludes(config.SyncPolicy{Exclude: []string{"reports/"}, GitContext: true})
+	off := BuildRootExcludes(t.TempDir(), config.SyncPolicy{Exclude: []string{"reports/"}})
+	on := BuildRootExcludes(t.TempDir(), config.SyncPolicy{Exclude: []string{"reports/"}, GitContext: true})
 
 	want := append(MandatoryExcludes(), DefaultExcludes()...)
 	want = append(want, "reports/")

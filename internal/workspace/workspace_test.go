@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/L3DigitalNet/remote-execution/internal/config"
@@ -225,5 +226,74 @@ func TestDiscover_FeedsRootConfigAuthority(t *testing.T) {
 	}
 	if cfg.Remote.Host != "rexec" {
 		t.Errorf("Remote.Host = %q, want the root file's value", cfg.Remote.Host)
+	}
+}
+
+// worktreeFixture returns a canonicalized repository root carrying one commit,
+// so `git worktree add` has a HEAD to check out, plus the isolated HOME its
+// Git invocations must use.
+//
+// The environment is pinned rather than inherited: the developer's global Git
+// configuration (a `worktree` extension setting, a template hook) would
+// otherwise decide whether these cases can run at all.
+func worktreeFixture(t *testing.T) (root, home string) {
+	t.Helper()
+	root = initGitRepo(t)
+	home = t.TempDir()
+	gitIn(t, home, root, "commit", "--allow-empty", "--quiet", "-m", "base")
+	return root, home
+}
+
+func gitIn(t *testing.T, home, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...) // #nosec G204 -- arguments are test literals.
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"HOME="+home,
+		"GIT_CONFIG_GLOBAL="+filepath.Join(home, "gitconfig"),
+		"GIT_CONFIG_SYSTEM="+os.DevNull,
+		"GIT_AUTHOR_NAME=rexec test",
+		"GIT_AUTHOR_EMAIL=test@example.invalid",
+		"GIT_COMMITTER_NAME=rexec test",
+		"GIT_COMMITTER_EMAIL=test@example.invalid",
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v in %s: %v\n%s", args, dir, err, out)
+	}
+}
+
+// Issue #11: a worktree created inside the repository is what leaks, because
+// rsync sees an ordinary directory. The nesting depth here matches the fleet's
+// own layout, since a single-segment result would not prove the relative path
+// is built from the full path rather than the basename.
+func TestNestedWorktreesReportsWorktreesInsideRoot(t *testing.T) {
+	root, home := worktreeFixture(t)
+	gitIn(t, home, root, "worktree", "add", "--quiet", "-b", "leg-a", ".claude/worktrees/leg-a")
+	gitIn(t, home, root, "worktree", "add", "--quiet", "-b", "leg-b", ".workflow/worktrees/leg-b")
+
+	got := NestedWorktrees(root)
+	want := []string{".claude/worktrees/leg-a/", ".workflow/worktrees/leg-b/"}
+	if !slices.Equal(got, want) {
+		t.Errorf("NestedWorktrees(%q) = %q, want %q", root, got, want)
+	}
+}
+
+// The main checkout is the first entry `git worktree list` reports, and
+// excluding it would withhold the entire transfer.
+func TestNestedWorktreesOmitsTheMainCheckoutAndExternalWorktrees(t *testing.T) {
+	root, home := worktreeFixture(t)
+	outside := filepath.Join(t.TempDir(), "sibling")
+	gitIn(t, home, root, "worktree", "add", "--quiet", "-b", "sibling", outside)
+
+	if got := NestedWorktrees(root); len(got) != 0 {
+		t.Errorf("NestedWorktrees(%q) = %q, want none: the main checkout and an external worktree are both outside the mirror's scope", root, got)
+	}
+}
+
+// Discovery degrades instead of failing: rexec must stay runnable where
+// `git worktree list` cannot answer, at the cost of a fatter mirror only.
+func TestNestedWorktreesDegradesOutsideARepository(t *testing.T) {
+	if got := NestedWorktrees(t.TempDir()); got != nil {
+		t.Errorf("NestedWorktrees outside a repository = %q, want nil", got)
 	}
 }
