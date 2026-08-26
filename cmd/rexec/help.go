@@ -435,12 +435,23 @@ Read-only: it changes nothing on either machine and always exits 0.
 // helpRouting documents `rexec routing --help`.
 const helpRouting = `usage: rexec routing
 
-Print the repository's declared [routing] classification of which commands run
-remotely and which run locally.
+Print the repository's declared [routing] rules: which commands its own
+configuration says belong on the worker, and which must stay local, each with
+the recorded reason, for example:
+
+  remote
+    make go-check    40-CPU battery; runs 6 min locally
+  local
+    git ...          mutates authoritative Git state
+
+Prints "no routing declared" when neither table has an entry.
 
   -v, -vv     Diagnostics on stderr at info and debug level.
 
-Descriptive only: it reports the declared classification and always exits 0.
+Greppable and descriptive only: rexec matches nothing against a requested
+command and enforces no rule from this table. Always exits 0; a configuration
+load error is the only way to fail, and that follows the same path as
+config show.
 `
 
 // helpHistory documents `rexec history --help`.

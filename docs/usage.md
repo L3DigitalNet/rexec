@@ -100,6 +100,14 @@ packages = ["cmake", "ninja-build"]
 
 [project.requirements]
 "{remote_state}/python-env" = "rexec -- uv sync"
+
+[[routing.remote]]
+command = "make go-check"
+reason = "40-CPU battery; runs 6 min locally"
+
+[[routing.local]]
+command = "git commit"
+reason = "mutates authoritative Git state"
 ```
 
 `.venv` is already excluded from every transfer and excluded paths survive sync, so `UV_PROJECT_ENVIRONMENT` buys nothing there; its real benefit is keeping the environment beside the mirror in `{remote_state}`, where it survives a plain `rexec clean` (`clean --cache` and `--all` still remove it). With the key set, `uv sync` never creates `.venv` inside the mirror, so a repository whose scripts invoke `.venv/bin/<tool>` by path should leave it unset and declare `.venv` under `[project.requirements]` instead. A dependency root kept at the `{remote_state}` mirror can be declared under `[project.requirements]` with the same placeholder as its leading component, which is what makes its absence reportable by `doctor` and `setup --check` and its destruction reportable by `clean`. A placeholder anywhere else in a requirement path is rejected when the configuration loads.
@@ -126,6 +134,7 @@ packages = ["cmake", "ninja-build"]
 | `[logging] history_max_bytes` | no | `5242880` | Rotate history to one `.1` generation past this size. |
 | `[provision.debian] packages` | no | empty | Debian packages `rexec setup` may install with typed non-interactive apt. |
 | `[project.requirements] "<path>"` | no | empty | Readiness paths with a display-only remedy. A path is relative to the mirror, or begins with `{remote_state}/` or `{remote_cache}/` to name a dependency root outside it. |
+| `[[routing.remote]]` / `[[routing.local]]` | no | empty | Declared commands and their reason, echoed back by `rexec routing`. Descriptive only — nothing is matched or enforced. Both `command` and `reason` are required on every entry; an entry with either missing fails to load. |
 
 Zero and negative values mean "disabled" to OpenSSH, which is why each SSH range starts at `1` instead of treating `0` as unset. Worker directories are absent from this table by design: they are owned and reported by the worker, and schema 1 has no key that could declare one.
 
@@ -316,7 +325,7 @@ Prints the workspace identity, the lock path, the current lock holder (or "free"
 
 ### `rexec routing`
 
-Prints the repository's declared `[routing]` classification of which commands run remotely and which run locally. Descriptive only: it always exits `0`.
+Prints the repository's declared `[routing]` rules: which commands its own configuration says belong on the worker under `remote`, and which must stay on the workstation under `local`, each with the reason recorded for it. A section header is printed only when that section has rules; with neither declared it prints `no routing declared`. Descriptive only — rexec matches nothing against a requested command and enforces no rule from this table, so the command exists to make the classification greppable rather than left in an agent's memory. Read-only: it changes nothing on either machine, always exits `0`, and a configuration load error is the only way to fail.
 
 ### `rexec history [--last N] [--json]`
 

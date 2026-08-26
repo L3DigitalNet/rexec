@@ -20,6 +20,22 @@ host = "rexec"
 # state, not repository source the remote command needs.
 exclude = [".claude/", ".workflow/"]
 
+[[routing.remote]]
+command = "make go-check"
+reason = "full Go battery (format, mod, vet, lint, tests, build, audit) on the 40-CPU worker"
+
+[[routing.remote]]
+command = "make go-test"
+reason = "CPU-heavy Go test suite; parallelizes across the worker's 40 cores"
+
+[[routing.local]]
+command = "make build"
+reason = "produces the locally installed bin/rexec symlink target"
+
+[[routing.local]]
+command = "git"
+reason = "mutates authoritative Git state; rexec mirrors the working tree one way only"
+
 [tools]
 
 # Migrates the v0.1.3 [provision.tools.go] probe ("go version"), which declared no
