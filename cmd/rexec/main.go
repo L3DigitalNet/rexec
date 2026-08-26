@@ -103,6 +103,12 @@ func dispatch(ctx context.Context, inv targetInvocation) (int, error) {
 	case "help":
 		printHelpFor(os.Stdout, inv)
 		return 0, nil
+	case "version":
+		// Byte-identical to the `--version` flag path in run(), so a caller
+		// that guessed the subcommand form gets the same answer as one that
+		// used the documented flag (review rec 8).
+		fmt.Println("rexec " + version)
+		return 0, nil
 	default:
 		// parseTarget rejects unknown subcommands; reaching here is a routing
 		// defect.

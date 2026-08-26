@@ -376,6 +376,7 @@ func TestTargetParserSubcommandInventory(t *testing.T) {
 		}},
 		{args: []string{"config", "show"}, wantSub: "config", wantAction: "show"},
 		{args: []string{"help"}, wantSub: "help"},
+		{args: []string{"version"}, wantSub: "version"},
 	}
 
 	for _, tc := range cases {

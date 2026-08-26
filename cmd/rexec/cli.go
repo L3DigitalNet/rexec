@@ -138,7 +138,7 @@ type invocation struct {
 func (inv invocation) isRun() bool { return inv.sub == "" }
 
 // subcommands recognized by parse, in help order and used for error messages.
-var subcommands = []string{"setup", "doctor", "sync", "path", "clean", "config", "help"}
+var subcommands = []string{"setup", "doctor", "sync", "path", "clean", "config", "help", "version"}
 
 // parse interprets a raw argument list. It performs no I/O, so every ambiguity
 // rule below is unit-testable.
@@ -258,7 +258,7 @@ func newSubcommandFlagSet(sub string, o *options) (*flag.FlagSet, bool) {
 	case "config":
 		fs.BoolVar(&o.configRepo, "repo", false, "write the repository configuration file")
 		fs.BoolVar(&o.configForce, "force", false, "overwrite an existing file")
-	case "doctor", "path", "help":
+	case "doctor", "path", "help", "version":
 	default:
 		return nil, false
 	}
@@ -497,7 +497,7 @@ type targetInvocation struct {
 func (inv targetInvocation) isRun() bool { return inv.sub == "" }
 
 // targetSubcommands is the complete target subcommand inventory (IR-001).
-var targetSubcommands = []string{"setup", "doctor", "sync", "path", "clean", "config", "help"}
+var targetSubcommands = []string{"setup", "doctor", "sync", "path", "clean", "config", "help", "version"}
 
 // removedFlags names each v0.1 option the hard cut deletes, with the guidance
 // its rejection must carry. They are matched before flag parsing so the error
@@ -556,7 +556,7 @@ func newTargetSubcommandFlagSet(sub string, o *targetOptions) (*flag.FlagSet, bo
 		fs.BoolVar(&o.noWait, "no-wait", false, "fail when the workspace is busy")
 	case "config":
 		fs.BoolVar(&o.configForce, "force", false, "replace an existing root configuration")
-	case "doctor", "path", "help":
+	case "doctor", "path", "help", "version":
 	default:
 		return nil, false
 	}

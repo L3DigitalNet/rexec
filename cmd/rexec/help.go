@@ -196,6 +196,8 @@ SUBCOMMANDS
         effective configuration, naming each value's source.
   help [topic]
         Print this overview, or a deep dive on one topic; see TOPICS.
+  version
+        Print the rexec version and exit; identical to the --version flag.
 
 OPTIONS
   --jobs N            Worker job count (N >= 1). Beats detection and [execution] jobs.
@@ -262,13 +264,14 @@ TOPICS
 // subcommandHelp holds the per-subcommand help printed by `rexec <sub> --help`.
 // Each entry repeats its own usage line and flags so that it stands alone.
 var subcommandHelp = map[string]string{
-	"setup":  helpSetup(),
-	"doctor": helpDoctor,
-	"sync":   helpSync,
-	"path":   helpPath,
-	"clean":  helpClean,
-	"config": helpConfig,
-	"help":   helpHelp(),
+	"setup":   helpSetup(),
+	"doctor":  helpDoctor,
+	"sync":    helpSync,
+	"path":    helpPath,
+	"clean":   helpClean,
+	"config":  helpConfig,
+	"help":    helpHelp(),
+	"version": helpVersion,
 }
 
 func helpSetup() string {
@@ -391,6 +394,18 @@ and no repository-versus-user distinction to make.
 Neither action contacts the worker. rexec help config prints the same reference as init
 without writing a file, and rexec help migrate explains moving a v0.1 configuration onto
 schema 1.
+`
+
+// helpVersion documents `rexec version --help`. It has no flags of its own
+// beyond the global -v/-vv, so it stays a plain const like helpDoctor and
+// helpPath rather than a Sprintf-built page.
+const helpVersion = `usage: rexec version
+
+Print the rexec version and exit; a subcommand alias of the --version flag, for a caller
+that reaches for a subcommand instead of a flag. Output and exit status are identical
+either way.
+
+  -v, -vv     Accepted everywhere for consistency; version itself logs nothing.
 `
 
 func helpHelp() string {

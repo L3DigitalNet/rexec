@@ -306,6 +306,10 @@ Removes the synchronized mirror. `--cache` removes this workspace's state beside
 
 Prints the built-in manual on stdout. `rexec --help` and `rexec -h` print the same overview, and `rexec <subcommand> --help` prints that subcommand's own page — except `rexec help --help` and `rexec help -h`, which print the overview rather than a page for `help` itself. Deep-dive topics are `config`, `tools`, `migrate`, `exclusions`, `git-context`, `parallel`, `caches`, `logging`, and `exit-codes` — for example `rexec help tools` for the declaration grammar, or `rexec help migrate` for the v0.1 migration. The manual is embedded in the binary, so it works with no repository, no network, and no documentation checkout.
 
+### `rexec version`
+
+Prints the version and exits; a subcommand alias of the `--version` flag with byte-identical output and exit status, for a caller that reaches for a subcommand instead of a flag.
+
 ## ARTIFACT PULL
 
 Use `--pull PATH` (repeatable) to copy files or directories back from the worker workspace after the command completes, including after a non-zero command so diagnostic outputs can still return. For example:
