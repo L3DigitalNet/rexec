@@ -46,6 +46,7 @@ func TestRootTemplateCoversEverySection(t *testing.T) {
 		"schema = 1",
 		"[remote]",
 		"[ssh]",
+		"[routing]",
 		"[tools]",
 		"[env]",
 		"[sync]",
@@ -106,6 +107,10 @@ func TestRootTemplateParsesWhenUncommented(t *testing.T) {
 	}
 	if len(cfg.Project) == 0 {
 		t.Error("the template documents no [project.requirements] entry that actually decodes")
+	}
+	if len(cfg.Routing.Remote) != 1 || len(cfg.Routing.Local) != 1 {
+		t.Errorf("routing.remote/local = %d/%d rules, want the template's one suggested rule each",
+			len(cfg.Routing.Remote), len(cfg.Routing.Local))
 	}
 }
 

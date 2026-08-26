@@ -564,21 +564,8 @@ ROOT CONFIG: <repository-root>/.rexec.toml
 ----------------------------------------------------------------------------------------
 
 %s
-[ROUTING] IS NOT IN THE TEMPLATE ABOVE
-
-  [[routing.remote]] and [[routing.local]] entries pair a command with the reason it
-  belongs on the worker or the workstation. They are descriptive only: rexec matches
-  nothing against a requested command and enforces no rule from this table.
-
-    [[routing.remote]]
-    command = "make go-check"
-    reason = "40-CPU battery; runs 6 min locally"
-
-    [[routing.local]]
-    command = "git ..."
-    reason = "mutates authoritative Git state"
-
-  rexec routing prints the declared table; see rexec routing --help.
+[routing] is printed verbatim above, in the template's own comment: it is descriptive
+only, printed by rexec routing, and enforces nothing. See rexec routing --help.
 
 Related topics: rexec help tools for the [tools] grammar, rexec help exclusions for
 [sync].exclude, rexec help git-context for [sync].git_context, rexec help caches for the

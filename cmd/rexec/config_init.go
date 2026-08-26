@@ -73,6 +73,19 @@ host = "rexec"
 #server_alive_interval_seconds = 15
 #server_alive_count_max = 3
 
+[routing]
+
+# rexec matches nothing against these entries and enforces no rule from them: the table
+# is descriptive only, printed verbatim by "rexec routing" so a reader can see which
+# commands the repository intends for the worker and which must stay local, and why.
+#[[routing.remote]]
+#command = "make go-check"
+#reason = "40-CPU battery; runs 6 min locally"
+#
+#[[routing.local]]
+#command = "git ..."
+#reason = "mutates authoritative Git state"
+
 [tools]
 
 # The exact tool environment every invocation converges before the command starts.
