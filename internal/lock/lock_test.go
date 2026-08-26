@@ -221,7 +221,7 @@ func TestAcquireNotify_HookFiresOnceOnlyWhenContended(t *testing.T) {
 	path := filepath.Join(dir, "workspace.lock")
 
 	var uncontended int
-	free, err := AcquireNotify(context.Background(), path, true, func() { uncontended++ })
+	free, err := AcquireNotify(context.Background(), path, true, testHolder("uncontended"), func(Holder, bool) { uncontended++ })
 	if err != nil {
 		t.Fatalf("uncontended AcquireNotify() error: %v", err)
 	}
@@ -229,10 +229,10 @@ func TestAcquireNotify_HookFiresOnceOnlyWhenContended(t *testing.T) {
 		t.Errorf("hook fired %d time(s) for an uncontended acquisition, want 0", uncontended)
 	}
 
-	waits := make(chan struct{}, 8)
+	waits := make(chan observed, 8)
 	done := make(chan error, 1)
 	go func() {
-		l, err := AcquireNotify(context.Background(), path, true, func() { waits <- struct{}{} })
+		l, err := AcquireNotify(context.Background(), path, true, testHolder("waiter"), func(h Holder, ok bool) { waits <- observed{h, ok} })
 		if l != nil {
 			_ = l.Release()
 		}
@@ -240,7 +240,12 @@ func TestAcquireNotify_HookFiresOnceOnlyWhenContended(t *testing.T) {
 	}()
 
 	select {
-	case <-waits:
+	case seen := <-waits:
+		// The hook must name the holder it is queued behind, not the identity
+		// the waiter will publish once it wins the lock.
+		if !seen.ok || seen.holder.InvocationID != "uncontended" {
+			t.Errorf("hook saw holder %+v (ok=%t), want the uncontended holder", seen.holder, seen.ok)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the waiting AcquireNotify() never reported that it was blocking")
 	}
@@ -270,7 +275,7 @@ func TestAcquireNotify_HookIsSilentWithoutWait(t *testing.T) {
 	defer func() { _ = held.Release() }()
 
 	fired := false
-	if _, err := AcquireNotify(context.Background(), path, false, func() { fired = true }); !errors.Is(err, ErrBusy) {
+	if _, err := AcquireNotify(context.Background(), path, false, testHolder("nowait"), func(Holder, bool) { fired = true }); !errors.Is(err, ErrBusy) {
 		t.Fatalf("AcquireNotify() error = %v, want ErrBusy", err)
 	}
 	if fired {

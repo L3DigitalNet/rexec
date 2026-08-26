@@ -189,13 +189,21 @@ func (rc *runContext) toolRequest(view workerView) (worker.Request, error) {
 
 // holdWorkspaceLock acquires the local per-workspace lock that serializes this
 // workstation's operations against one mirror (NFR-003).
-func (rc *runContext) holdWorkspaceLock(ctx context.Context, inv targetInvocation, rec *runRecorder) (func(), error) {
+//
+// subcommand is what the published holder record names ("sync", "clean"), so
+// `rexec status` and a queued invocation's wait notice can attribute the lock
+// to the operation actually holding it. It runs no requested command, so the
+// holder carries no argv and no command mode.
+func (rc *runContext) holdWorkspaceLock(ctx context.Context, inv targetInvocation, rec *runRecorder, subcommand string) (func(), error) {
 	lockFile, err := rc.lockPath()
 	if err != nil {
 		return nil, err
 	}
 	start := time.Now()
-	held, err := lock.Acquire(ctx, lockFile, rc.root.Sync.LockWait && !inv.opts.noWait)
+	holder := lock.NewHolder(rc.invocationID, subcommand, "", nil)
+	held, err := lock.AcquireNotify(ctx, lockFile, rc.root.Sync.LockWait && !inv.opts.noWait, holder, func(current lock.Holder, known bool) {
+		fmt.Fprintln(os.Stderr, lockWaitNotice(lockFile, current, known))
+	})
 	rec.observeLockWait(time.Since(start))
 	if err != nil {
 		if errors.Is(err, lock.ErrBusy) {
@@ -354,7 +362,7 @@ func cmdSyncTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		}
 
 		rec.enterPhase(phaseLock)
-		release, err := rc.holdWorkspaceLock(ctx, inv, rec)
+		release, err := rc.holdWorkspaceLock(ctx, inv, rec, "sync")
 		if err != nil {
 			if cancelled := rc.cancellation(ctx, rec, phaseLock); cancelled != nil {
 				return rc.fail(rec, reasonPreCommandCancelled, cancelled)
@@ -433,7 +441,7 @@ func cmdCleanTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		}
 
 		rec.enterPhase(phaseLock)
-		release, err := rc.holdWorkspaceLock(ctx, inv, rec)
+		release, err := rc.holdWorkspaceLock(ctx, inv, rec, "clean")
 		if err != nil {
 			return rc.fail(rec, reasonClientConfig, err)
 		}

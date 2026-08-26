@@ -321,7 +321,11 @@ Prints the version and exits; a subcommand alias of the `--version` flag with by
 
 ### `rexec status`
 
-Prints the workspace identity, the lock path, the current lock holder (or "free"), and the worker mirror path. Read-only: it changes nothing on either machine and always exits `0`.
+Reports who holds this repository's workspace and where its mirror is, one field per line in a fixed order: `workspace <id>`, `lock <path>`, the holder, then `mirror <worker path>`. The holder line is `holder free` when the workspace is idle, and otherwise `holder <invocation> pid <pid> since <time> <subcommand> <argv>` — the invocation id correlates with `.rexec/history.jsonl`, and the argv is the redacted form recorded there, never the literal command line.
+
+The holder is validated against the live lock rather than trusted from a file, so a record left behind by a crashed invocation reports `free`; a lock held by an invocation that published no record reports as held by an unidentified invocation.
+
+Read-only: it changes nothing on either machine and never waits for the lock, so it answers while the workspace is busy — which is when it is worth asking. An unreachable worker prints `mirror unavailable: <reason>` and still exits `0`; only a repository or configuration error fails.
 
 ### `rexec routing`
 

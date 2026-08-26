@@ -146,14 +146,18 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 		return rc.fail(rec, reasonClientConfig, err)
 	}
 	lockStart := time.Now()
-	held, err := lock.AcquireNotify(ctx, lockFile, rc.root.Sync.LockWait && !inv.opts.noWait, func() {
+	// Built from the same runlogModeFor and SafeArgv this run's history record
+	// uses, so the sidecar can never describe the holder differently from
+	// history.jsonl or expose an argv the run log would have redacted.
+	holder := lock.NewHolder(rc.invocationID, "run", runlogModeFor(inv), runlog.SafeArgv(argv))
+	held, err := lock.AcquireNotify(ctx, lockFile, rc.root.Sync.LockWait && !inv.opts.noWait, holder, func(current lock.Holder, known bool) {
 		// The queue is otherwise invisible: a waiting invocation produces no
 		// output at any verbosity until the holder finishes, so a caller
 		// wrapping rexec in `timeout` cannot tell a 45-minute queue from a
 		// hung command. One unconditional line, printed once, is the whole
 		// remedy — a spinner or repeated notice would corrupt the executed
 		// command's own output stream.
-		fmt.Fprintln(os.Stderr, lockWaitNotice(lockFile))
+		fmt.Fprintln(os.Stderr, lockWaitNotice(lockFile, current, known))
 	})
 	rec.observeLockWait(time.Since(lockStart))
 	if err != nil {
@@ -221,12 +225,20 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 // lockWaitNotice is the single line a queued invocation prints before it
 // blocks on the workspace lock.
 //
-// It names the lock path but not the holder: the flock-backed lock file has
-// no content, and internal/lock.AcquireNotify documents why writing a holder
-// id into it was rejected. The --no-wait pointer is part of the line because
-// the alternative to waiting is the only action the reader can still take.
-func lockWaitNotice(lockFile string) string {
-	return fmt.Sprintf("rexec: waiting for the workspace lock %s held by another rexec invocation; pass --no-wait to fail immediately instead", lockFile)
+// It names the holder when internal/lock could validate one against the live
+// lock, and falls back to "another rexec invocation" otherwise — a holder that
+// took the lock but had not yet published its sidecar, or one taken by a path
+// that publishes none. The unattributed wording is deliberately still printed:
+// the queue itself is the fact worth reporting, and suppressing the line for
+// want of a name would restore exactly the silent 45-minute stall this exists
+// to remove. The --no-wait pointer closes the line because the alternative to
+// waiting is the only action the reader can still take.
+func lockWaitNotice(lockFile string, holder lock.Holder, known bool) string {
+	who := "another rexec invocation"
+	if known {
+		who = fmt.Sprintf("invocation %s since %s", holder.InvocationID, holder.StartedAt)
+	}
+	return fmt.Sprintf("rexec: waiting for the workspace lock %s held by %s; pass --no-wait to fail immediately instead", lockFile, who)
 }
 
 // converge validates the declared environment on the compatible worker and

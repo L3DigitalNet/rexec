@@ -1147,7 +1147,11 @@ func holdTargetWorkspaceLock(t *testing.T) (*lock.Lock, string) {
 	if err != nil {
 		t.Fatalf("lockPath: %v", err)
 	}
-	held, err := lock.Acquire(context.Background(), path, false)
+	// Acquired the way a real invocation does, holder record and all, so the
+	// waiter under test sees a named holder rather than the unattributed
+	// fallback wording.
+	holder := lock.NewHolder("held-by-test", "run", "argv", []string{"sleep", "<1 arguments redacted>"})
+	held, err := lock.AcquireNotify(context.Background(), path, false, holder, nil)
 	if err != nil {
 		t.Fatalf("acquire workspace lock: %v", err)
 	}
@@ -1181,12 +1185,17 @@ func TestWaitingForTheWorkspaceLockAnnouncesItselfOnce(t *testing.T) {
 		t.Fatalf("exit status = %d, want 0 (stderr: %s)", code, stderr)
 	}
 	_, stderr := p.output()
-	notice := lockWaitNotice(lockFile)
-	if got := strings.Count(stderr, notice); got != 1 {
-		t.Errorf("stderr contained the lock-wait notice %d time(s), want exactly 1: %q", got, notice)
+	prefix := fmt.Sprintf("rexec: waiting for the workspace lock %s held by ", lockFile)
+	if got := strings.Count(stderr, prefix); got != 1 {
+		t.Errorf("stderr contained the lock-wait notice %d time(s), want exactly 1: %q", got, stderr)
 	}
-	if !strings.Contains(stderr, lockFile) {
-		t.Errorf("stderr = %q, want the lock path named", stderr)
+	// Review recommendation 12: the notice is only actionable if it names the
+	// holder, which is what tells a queued caller whether to keep waiting.
+	if !strings.Contains(stderr, "held by invocation held-by-test since ") {
+		t.Errorf("stderr = %q, want the holding invocation named", stderr)
+	}
+	if !strings.Contains(stderr, "--no-wait") {
+		t.Errorf("stderr = %q, want the --no-wait alternative offered", stderr)
 	}
 }
 

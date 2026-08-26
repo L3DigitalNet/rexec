@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
@@ -30,6 +31,10 @@ const pollInterval = 100 * time.Millisecond
 // value is not usable; obtain one from Acquire.
 type Lock struct {
 	fl *flock.Flock
+	// holder records whether this handle published a sidecar, so Release
+	// removes exactly what its own acquisition wrote. Acquire publishes
+	// none, and must therefore not delete one.
+	holder bool
 }
 
 // Acquire takes the exclusive advisory lock at path, creating any missing
@@ -40,26 +45,47 @@ type Lock struct {
 // done, in which case it returns ctx.Err(). If wait is false, Acquire
 // returns ErrBusy immediately when another process holds the lock, without
 // blocking (spec §12.2 --no-wait).
+//
+// Acquire publishes no holder sidecar, so a lock it holds reads back as
+// ErrHolderUnknown rather than as a named invocation. Any rexec path a user
+// can wait behind must therefore use AcquireNotify; Acquire remains for
+// callers with no identity to publish.
 func Acquire(ctx context.Context, path string, wait bool) (*Lock, error) {
-	return AcquireNotify(ctx, path, wait, nil)
+	return acquire(ctx, path, wait, Holder{}, false, nil)
 }
 
-// AcquireNotify is Acquire with a hook for the only fact a caller cannot
-// observe from outside: that the lock was already held and this invocation
-// is about to block on it. onWait, when non-nil, is called exactly once,
-// after the immediate attempt has failed and before the blocking wait
-// begins, and never at all when the lock is taken without waiting or when
-// wait is false. It exists so a queued invocation can announce itself once
-// instead of sitting silent for the holder's whole run; it must not block,
-// because the wait does not start until it returns.
+// AcquireNotify is Acquire plus the two things a queued invocation needs:
+// the holder identity this acquisition publishes for the next waiter, and a
+// hook for the only fact a caller cannot observe from outside — that the
+// lock was already held and this invocation is about to block on it.
 //
-// The lock file itself carries no holder identity, so a notification can
-// name the path but not who holds it. Recording a PID or invocation id in
-// the file content was rejected for the reason stated in the package
-// comment: content outlives its writer, so a reader could not tell a live
-// holder's id from one left behind by a crashed process, which is exactly
-// the sentinel-file ambiguity flock avoids.
-func AcquireNotify(ctx context.Context, path string, wait bool, onWait func()) (*Lock, error) {
+// onWait, when non-nil, is called exactly once, after the immediate attempt
+// has failed and before the blocking wait begins, and never at all when the
+// lock is taken without waiting or when wait is false. It receives the
+// current holder as [ReadHolder] reports it, with ok=false when the lock is
+// held by something that published no readable sidecar; the caller decides
+// how to word a notice it cannot attribute. It must not block, because the
+// wait does not start until it returns.
+//
+// Publishing the holder is part of acquisition rather than a separate call
+// the caller makes afterwards: a caller that forgot it would leave the next
+// waiter unable to name who it is queued behind, which is the failure this
+// whole mechanism exists to remove. The sidecar is written after the lock is
+// held and removed by Release; a failed write is ignored, because a lost
+// diagnostic must never fail a run that legitimately owns the workspace.
+//
+// holder identity is deliberately NOT written into the lock file itself, for
+// the reason stated in the package comment: content outlives its writer, so
+// a reader could not tell a live holder's id from one left behind by a
+// crashed process. See holder.go for how the sidecar avoids that trap.
+func AcquireNotify(ctx context.Context, path string, wait bool, holder Holder, onWait func(Holder, bool)) (*Lock, error) {
+	return acquire(ctx, path, wait, holder, true, onWait)
+}
+
+// acquire is the single implementation behind Acquire and AcquireNotify.
+// publish selects whether the holder sidecar is written and, through
+// Lock.holder, whether Release removes one.
+func acquire(ctx context.Context, path string, wait bool, holder Holder, publish bool, onWait func(Holder, bool)) (*Lock, error) {
 	if dir := filepath.Dir(path); dir != "." {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
 			return nil, fmt.Errorf("lock: create lock directory %q: %w", dir, err)
@@ -78,13 +104,17 @@ func AcquireNotify(ctx context.Context, path string, wait bool, onWait func()) (
 		return nil, fmt.Errorf("lock: try-lock %q: %w", path, err)
 	}
 	if locked {
-		return &Lock{fl: fl}, nil
+		return held(fl, path, holder, publish), nil
 	}
 	if !wait {
 		return nil, ErrBusy
 	}
 	if onWait != nil {
-		onWait()
+		// Read before the wait starts, so the notice describes the holder
+		// this invocation is actually queued behind rather than whichever
+		// one happens to be running when the wait ends.
+		current, ok, _ := ReadHolder(path)
+		onWait(current, ok)
 	}
 
 	locked, err = fl.TryLockContext(ctx, pollInterval)
@@ -98,7 +128,23 @@ func AcquireNotify(ctx context.Context, path string, wait bool, onWait func()) (
 		// alongside a non-nil error, but guard against relying on that.
 		return nil, fmt.Errorf("lock: wait for %q: %w", path, ctx.Err())
 	}
-	return &Lock{fl: fl}, nil
+	return held(fl, path, holder, publish), nil
+}
+
+// held wraps a taken flock and publishes its holder sidecar.
+//
+// The sidecar write is best-effort by contract: the lock is already held when
+// this runs, so failing here would abandon a workspace this invocation is
+// entitled to, to protect a diagnostic. The error is logged by the caller's
+// standard library logger rather than returned, and Lock.holder stays true so
+// Release still cleans up a partially published generation.
+func held(fl *flock.Flock, path string, holder Holder, publish bool) *Lock {
+	if publish {
+		if err := writeHolder(path, holder); err != nil {
+			slog.Debug("publishing lock holder", "path", path, "error", err)
+		}
+	}
+	return &Lock{fl: fl, holder: publish}
 }
 
 // Release releases the lock. It is safe to call more than once and safe to
@@ -107,6 +153,14 @@ func AcquireNotify(ctx context.Context, path string, wait bool, onWait func()) (
 func (l *Lock) Release() error {
 	if l == nil || l.fl == nil {
 		return nil
+	}
+	if l.holder {
+		// Removed BEFORE the unlock: after it, a queued invocation can take
+		// the lock and publish its own sidecar within microseconds, and this
+		// cleanup would delete the new holder's record instead of ours.
+		// A failure here is survivable — the next ReadHolder finds the lock
+		// free and deletes the leftover itself.
+		_ = os.Remove(holderPath(l.fl.Path()))
 	}
 	if err := l.fl.Unlock(); err != nil {
 		return fmt.Errorf("lock: release %q: %w", l.fl.Path(), err)
