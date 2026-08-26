@@ -77,7 +77,7 @@ var helpTopics = []helpTopic{
 	{"tools", "the exact [tools] grammar, core names and qualified backends", topicTools()},
 	{"migrate", "moving a v0.1 repository onto schema 1, and rolling back", topicMigrate},
 	{"exclusions", "which paths are withheld from the worker, in the order applied", topicExclusions()},
-	{"git-context", "the opt-in read-only Git context on the worker, and what it proves", topicGitContext},
+	{"git-context", "the opt-in disposable Git context on the worker, and what it proves", topicGitContext},
 	{"parallel", "REXEC_JOBS, automatic parallelism and its precedence rules", topicParallel},
 	{"caches", "worker-reported layout and the [env] placeholders", topicCaches},
 	{"logging", "the repository-local execution log under .rexec/", topicLogging},
@@ -564,6 +564,22 @@ ROOT CONFIG: <repository-root>/.rexec.toml
 ----------------------------------------------------------------------------------------
 
 %s
+[ROUTING] IS NOT IN THE TEMPLATE ABOVE
+
+  [[routing.remote]] and [[routing.local]] entries pair a command with the reason it
+  belongs on the worker or the workstation. They are descriptive only: rexec matches
+  nothing against a requested command and enforces no rule from this table.
+
+    [[routing.remote]]
+    command = "make go-check"
+    reason = "40-CPU battery; runs 6 min locally"
+
+    [[routing.local]]
+    command = "git ..."
+    reason = "mutates authoritative Git state"
+
+  rexec routing prints the declared table; see rexec routing --help.
+
 Related topics: rexec help tools for the [tools] grammar, rexec help exclusions for
 [sync].exclude, rexec help git-context for [sync].git_context, rexec help caches for the
 [env] placeholders, rexec help parallel for [execution], rexec help migrate for moving a
@@ -756,7 +772,7 @@ MANDATORY
   only the local repository is authoritative for. It is also why git commands that need
   history, branches or the index fail on the worker. Your local .git is never transferred
   by this list; the [sync].git_context opt-in materializes a separate, sanitized,
-  read-only context instead — see rexec help git-context.
+  disposable context instead — see rexec help git-context.
   The rule carries no trailing slash so that it matches both shapes: in a git worktree
   checkout .git is a pointer file rather than a directory, and a directory-only rule sent
   it. Nothing legitimate is over-excluded, because git refuses .git as a tracked path.
@@ -866,7 +882,7 @@ const topicGitContext = `THE OPT-IN GIT CONTEXT
 
 By default the mirror is a working tree with no Git metadata, so anything that reads
 history, refs or the index fails on the worker. That is what makes whole-repository
-verification gates non-remotable. Turning the opt-in on materializes a read-only Git
+verification gates non-remotable. Turning the opt-in on materializes a disposable Git
 context beside the mirror instead:
 
   [sync]
@@ -914,11 +930,12 @@ WHAT IT COSTS, AND WHAT IT CANNOT DO
   large repository dwarfs the source transfer. Later ones are incremental, because packs
   are immutable and rsync sends only what is new.
 
-  The context is read-only in effect, not by permission. Nothing a worker-side Git command
-  writes can reach your checkout — synchronization is one way, only --pull returns
-  anything, and --pull refuses .git outright — and the whole context is rebuilt on the next
-  synchronization, so a remote commit, reset or gc is discarded rather than accumulated.
-  There is no remote configured on the worker, so nothing can be pushed or fetched there.
+  The context is disposable, not read-only: a worker-side Git write, such as a commit,
+  reset or gc, succeeds rather than being refused. It just can never reach your checkout —
+  synchronization is one way, only --pull returns anything, and --pull refuses .git
+  outright — and the whole context is rebuilt from your local state on the next
+  synchronization, so the write is discarded rather than accumulated. There is no remote
+  configured on the worker, so nothing can be pushed or fetched there.
 
   git status works but is slow the first time: the index carries your machine's stat data,
   which never matches the worker's, so Git re-reads file contents to decide what changed.
