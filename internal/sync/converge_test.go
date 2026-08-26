@@ -430,6 +430,14 @@ func TestItemizedPaths(t *testing.T) {
 		{name: "no trailing newline", out: ">f+++++++++ a.txt", want: []string{"a.txt"}},
 		{name: "flags without a path are skipped", out: ">f+++++++++\n", want: nil},
 		{name: "several in report order", out: ">f a\ncd b/\n*deleting c\n", want: []string{"a", "b/", "c"}},
+		// Free-text diagnostics on the same stream must not be misread as
+		// itemize entries: their leading word can look like a truncated
+		// flag field ("cannot" starts with the allowed 'c' byte) but is
+		// prose, not a flag field.
+		{name: "delete non-empty directory message", out: "delete non-empty directory: .claude/worktrees/x\n", want: nil},
+		{name: "cannot delete non-empty directory message", out: "cannot delete non-empty directory: .claude/worktrees/x\n", want: nil},
+		{name: "rsync diagnostic message", out: "rsync: some message\n", want: nil},
+		{name: "deleting entry with extra spaces", out: "*deleting   old/file\n", want: []string{"old/file"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -32,6 +32,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode"
 
 	"github.com/L3DigitalNet/remote-execution/internal/config"
 	"github.com/L3DigitalNet/remote-execution/internal/exec"
@@ -465,6 +466,13 @@ func CountItemizedChanges(out string) int {
 // Lines with no path at all are skipped rather than reported as an empty path:
 // they would name nothing excludable, and the count for the same report still
 // comes from CountItemizedChanges.
+//
+// rsync also writes free-text diagnostics to the same stream this parser
+// reads, e.g. "delete non-empty directory: .claude/worktrees/x" or "cannot
+// delete non-empty directory: ...". Those are not itemize entries: treating
+// their leading word as a flag field would leak an unrelated directory name
+// into the churn path list and make convergence report a false change.
+// isItemizeField rejects them by shape before the path is extracted.
 func ItemizedPaths(out string) []string {
 	var paths []string
 	for line := range strings.SplitSeq(out, "\n") {
@@ -472,8 +480,11 @@ func ItemizedPaths(out string) []string {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		_, rest, ok := strings.Cut(line, " ")
+		field, rest, ok := strings.Cut(line, " ")
 		if !ok {
+			continue
+		}
+		if !isItemizeField(field) {
 			continue
 		}
 		if path := strings.TrimLeft(rest, " "); path != "" {
@@ -481,6 +492,44 @@ func ItemizedPaths(out string) []string {
 		}
 	}
 	return paths
+}
+
+// isItemizeField reports whether field has the shape of an rsync
+// --itemize-changes flag field, as opposed to the first word of an unrelated
+// diagnostic line such as "delete non-empty directory: ...".
+//
+// The full field is 9-12 characters: a leading update-type character from
+// "<>ch.*", then update flags drawn from ".+?  " and letters (rsync's
+// per-attribute codes, e.g. "st......" or "+++++++++"). Some rsync versions
+// abbreviate this to just the two-character update-type-plus-file-type
+// prefix (e.g. ">f", "cd") when no per-attribute flags apply; that narrow
+// two-character case is tolerated alongside the full-width field. Deletion
+// messages use the fixed literal prefix "*deleting" instead of the flag
+// vocabulary, so they are matched directly.
+//
+// The length gap between 2 and 9 characters is deliberately not accepted:
+// prose fragments like "cannot" or "delete" can start with an allowed
+// update-type byte ('c', 'h') and be all-letters afterward, so without the
+// length restriction they would be misread as flag fields. No genuine rsync
+// itemize field falls in that gap.
+func isItemizeField(field string) bool {
+	if strings.HasPrefix(field, "*deleting") {
+		return true
+	}
+	n := len(field)
+	if n != 2 && (n < 9 || n > 12) {
+		return false
+	}
+	if !strings.ContainsRune("<>ch.*", rune(field[0])) {
+		return false
+	}
+	for _, r := range field[1:] {
+		if r == '.' || r == '+' || r == '?' || r == ' ' || unicode.IsLetter(r) {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func (s *Syncer) rsyncPath() string {
