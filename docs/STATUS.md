@@ -39,4 +39,5 @@
 - `doctor` parses `/etc/os-release` instead of sourcing it, so no rexec path evaluates remote file content as shell.
 - The built-in host and generated config default to `rexec`; `docs/usage.md` and embedded help match the live-tested behavior.
 - The installed clean `v0.1.3` binary passed a final live `rexec` smoke and doctor check after the full dirty-tree E2E matrix.
-- `docs/designs/2026-08-09-lxc-toolchain-environments-design.md` is approved and formalized by the two target specifications; the target it describes is released as v0.3.0, with the post-0.3.0 mirror-deletion work above already implemented ahead of v0.4.0.
+- `docs/designs/2026-08-09-lxc-toolchain-environments-design.md` is approved and formalized by the two target specifications; its target shipped as v0.3.0.
+- The post-0.3.0 mirror-deletion work above is implemented ahead of v0.4.0.
