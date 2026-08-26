@@ -21,7 +21,7 @@ ln -sf "$PWD/bin/rexec" ~/.local/bin/rexec
 Make sure `~/.local/bin` is on `PATH`. To update, run `git pull && make build`; the symlink keeps pointing at the freshly built binary. On a machine without a clone or a Go toolchain, download a versioned binary (linux-amd64, darwin-arm64) with a checksum from the [GitHub Releases](https://github.com/L3DigitalNet/remote-execution/releases) page instead, and install it under the plain `rexec` name:
 
 ```bash
-install -m 0755 rexec-v0.3.0-linux-amd64 ~/.local/bin/rexec
+install -m 0755 rexec-v0.4.0-linux-amd64 ~/.local/bin/rexec
 ```
 
 `go install ./cmd/rexec` also remains available as a from-source path.

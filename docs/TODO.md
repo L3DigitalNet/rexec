@@ -17,9 +17,9 @@ Recommendations 1-5, 7, 8 (version-alias and history reader), 9-12, plus follow-
 - Fleet rollout: 29 repos can drop duplicated `[remote] host`/`[provision.debian] packages` lines once every caller runs a client that knows the new keys.
 - Rollout order is binary before config: older binaries reject `[routing]` and `[project].executables` and require an explicit `[remote].host`.
   - Not done this session; each repo's own change.
-- Consider cutting v0.4.0: schema is still 1, but the new optional keys are a fleet-rollout hazard for older binaries; note this in the release decision.
 - `legacy spec checker validate docs/specs/rexec-tool.md` fails `SV-APX-FULLONLY`: Appendix C is Full-profile-only under the declared `standard` profile.
   - Resolve by widening the profile in `the old tool configuration`, moving Appendix C out of the affected section, or filing a package exception — owner decision.
+- `rexec clean` leaves the empty workspace state directory (`/srv/rexec/workspaces/<id>`) behind on the worker; removed by hand so far, not automated.
 
 - Migration commit inventory: `docs/evidence/rexec-v0.2/external-checkpoints.md` (all listed repositories are now published).
 - Fix the host root umask 0027 defect breaking CLI unprivileged `pct create`/`start` (recorded in EV-001).
