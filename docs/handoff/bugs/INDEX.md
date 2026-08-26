@@ -9,3 +9,4 @@
 | 005 | execution-logs-retained-command-secrets | Persistent logs retained argv and followed log links |
 | 006 | testmain-leaked-a-build-directory-per-run | `os.Exit` skipped `TestMain`'s deferred cleanup |
 | 007 | client-failure-evidence-was-overwritten | Exit-21 reasons were absent and later runs replaced diagnostics |
+| 008 | git-context-treated-rsync-refs-churn-as-fatal | Concurrent ref deletion aborted an unrelated remote gate |

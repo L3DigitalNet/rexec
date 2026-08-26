@@ -10,32 +10,22 @@ Add maintainer requests here with a link to the related issue.
 
 Evidence: `docs/reviews/2026-08-26-rexec-fleet-usage-review.md`.
 
-- Absorb rsync exit 24 in the git-context pass (`internal/sync/gitcontext.go:325`) as `Converge` already does.
-  - The "append-only" comment is wrong: that pass ships `--include=/refs/***`, and refs are deleted by ordinary Git operations.
-  - A concurrent `git branch -d` or `git worktree remove` therefore kills an unrelated remote gate at exit 22.
-  - Observed six times; twice the caller piped through `tail` and recorded `EXIT=0` for a gate that never ran.
-- Emit one stderr line when the workspace lock is not immediately available (`cmd/rexec/run.go:143-160`).
-  - Name the holding invocation ID. One record shows a 1.4 s command waiting 45 minutes in silence.
-- Time the `git_context` phase into telemetry (`cmd/rexec/run.go:194-196`).
-  - It is the only phase with no `*_ms` field; a median 7.4 s per invocation is currently unattributed.
-- Name the non-converging paths in the exit-22 diagnostic, and stop calling the condition a "source tree" change.
-  - Serves issues #9 and #10 directly; the current wording sends agents to a clean `git status`.
-- Restore actionable content to the exit-127 message without restoring the false blame (`cmd/rexec/run.go:630-644`).
-  - State whether `argv[0]` is a mirror-relative path and whether it exists in the mirror.
-- Extend the auto-parallel recognizer to `uv run coverage run -m pytest` (`internal/parallel/transform.go:123-135`).
-  - A confirmed blind spot rather than a documented exclusion, unlike `go` and `cargo`.
-- Alias `rexec version` to `--version`, and consider a `rexec history` reader.
-  - Agents guessed at both and fell back to `tail -c` on the raw log.
-- Consider a preflight check cross-referencing argv against `[tools]` and the worker PATH.
-  - Would make a missing tool a `not ready` verdict rather than a mid-run exit 127.
-- Consider compiled or worker-supplied defaults for `[remote] host` and the Debian package baseline.
+Recommendations 1, 2, 3, 4, 5, 7, and the version-alias half of 8, plus the help-parallel item below, landed 2026-08-26 (commits `rev-041`, `rev-014`, `rev-275`, `rev-107`, `rev-084`, `rev-182`, `rev-242`, `rev-166`). Remaining, owner decision pending:
+
+- Add a `rexec history` reader (rec 8's other half, deferred; agents fell back to `tail -c` on the raw log).
+- Consider a preflight check cross-referencing argv against `[tools]` and the worker PATH (rec 6/13).
+  - Would make a missing tool a `not ready` verdict rather than a mid-run exit 127; needs a requirements contract.
+- Consider compiled or worker-supplied defaults for `[remote] host` and the Debian package baseline (rec 9).
   - All 30 adopting repositories set the same host; 29 of 30 carry the same 38-entry package list byte-identically.
-- Revise `docs/usage.md` and `README.md:24` for v0.3.0; both still describe the v0.2.0 release.
+- Consider routing/classification support in `.rexec.toml` (rec 10).
+- Consider per-worktree workspaces (rec 11).
+- Consider exposing the lock queue, e.g. via the lock-wait notice landed 2026-08-26 (rec 12).
+- New: consider a `[sync] exclude` entry for this repo's own `.claude/` and `.workflow/` directories.
+- New: extend the 2026-08-26 lock-wait notice to `rexec sync`; `cmd/rexec/manage.go` still calls plain `lock.Acquire`.
+- New: the exit-22 diagnostic's path list can include informative, non-itemized rsync lines.
+  - Example: `delete non-empty directory: <path>`; consider filtering such lines out.
 
 - Migration commit inventory: `docs/evidence/rexec-v0.2/external-checkpoints.md` (all listed repositories are now published).
-- Fix `rexec help parallel` to list the `py.test` alias in "Recognized forms" (cmd/rexec/policy.go:316, internal/parallel/transform.go:117).
-  - docs/usage.md already documents the alias; only the embedded help text is missing it.
-  - Requires a help.go edit and a rebuild past the tagged v0.2.0 bytes.
 - Fix the host root umask 0027 defect breaking CLI unprivileged `pct create`/`start` (recorded in EV-001).
 - Harden operations `worker-baseline.sh` to chmod its parent directories explicitly.
 - Strike Darwin/arm64 from SPEC-IUFN NFR-005's platform matrix at the next spec revision (owner permanently waived macOS; deviation recorded in EV-002).

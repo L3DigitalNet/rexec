@@ -17,10 +17,12 @@
 - The format-3 plan `docs/plans/2026-08-09-rexec-v0-2.md` executed to completion (T1-T13, five live-discovered corrections).
 - Release evidence lives under `docs/evidence/rexec-v0.2/`.
 - A fleet usage review of 1,421 telemetry records and 4,468 agent invocations is published at `docs/reviews/2026-08-26-rexec-fleet-usage-review.md`.
-- The review found one unfixed source defect (git-context aborts on rsync exit 24) and three instrumentation or diagnostic gaps; all are queued in `docs/TODO.md`.
+- The review's source defect (git-context aborting on rsync exit 24) and diagnostic gaps 1-5, 7 were fixed 2026-08-26.
+- Version-alias 8 was also fixed 2026-08-26; remaining recommendations are owner-decision items in `docs/TODO.md`.
 - Observed economics: 68.5% of completed invocations run under five seconds at a 4.7:1 transport-to-work ratio, while the top 1% consume 72.1% of remote execution time.
 - The worker runs the v0.2 worker baseline (pinned mise 2026.8.3, store-v1); rollback is the manifest-removal switch per the operations runbook.
-- `docs/usage.md` documents the CLI, migration, and coupled cutover/rollback; its v0.2.0 text is unrevised for v0.3.0.
+- `docs/usage.md` documents the CLI, migration, and coupled cutover/rollback; revised 2026-08-26 to name v0.3.0.
+- The installed `~/.local/bin/rexec` symlink now reports `v0.3.0-17-grev-166`, a dev build past the v0.3.0 tag.
 - AC-32 Debian parity is live-verified (apt install of ccache on a Debian 13 target); all acceptance criteria now pass on live hardware.
 - Released review fixes harden SSH/config boundaries, canonical path containment, execution logs, cancellation, and concurrent logging.
 - A full-codebase Go style review closed twelve findings; the stuttering `remote.RemoteCommand` is now `remote.Command`.
