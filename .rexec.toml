@@ -12,6 +12,14 @@ schema = 1
 # Change this SSH alias to match the prepared worker.
 host = "rexec"
 
+[sync]
+
+# These are this repository's own orchestration-scratch directories
+# (in-flight worktree checkouts and workflow ledger/state files): they must
+# never reach the worker mirror, since they are host-local coordination
+# state, not repository source the remote command needs.
+exclude = [".claude/", ".workflow/"]
+
 [tools]
 
 # Migrates the v0.1.3 [provision.tools.go] probe ("go version"), which declared no
