@@ -5,8 +5,11 @@
 - `laptop`: `rexec` v0.3.0 via clone+symlink — `~/.local/bin/rexec` → this repo's `bin/rexec`, installed 2026-08-13.
 - Installed sha256: 8705ce67a234d8f7f39c533db6ec8a1facd51d548ff93a872254696a1acaec98.
 - `bin/rexec` is byte-identical to the verified GitHub release asset `rexec-v0.3.0-linux-amd64`; `rexec --version` reports v0.3.0.
-- 2026-08-26: `make build` rebuilt `bin/rexec` past the tag; `~/.local/bin/rexec` now reports `v0.3.0-17-grev-166`.
-- That build carries the eight fleet-review fixes landed above `rev-285` through `rev-166`; no new tag or GitHub release was cut.
+- 2026-08-26: `make build` rebuilt `bin/rexec` past the tag; `~/.local/bin/rexec` now reports `v0.3.0-44-grev-356`.
+- That build carries the 34 fleet-review fixes/features landed above `rev-285` through `rev-356`; no new tag or release was cut.
+- Incident: declaring `[routing]` in this repo's `.rexec.toml` made the previously installed binary reject the config.
+  - The old binary rejected the new keys as unknown schema-1 fields; every rexec gate failed at configuration.
+  - Fixed by `make build`; see `conventions.md` for the resulting rebuild-before-gate rule.
 - Rollback: prior v0.2.0 binary preserved at `bin/rexec-v0.2.0.rollback` (sha256 54cc18995df1534467384948eeab05d70f44deffc70eba484b99b5ed7e4f14cf, matches EV-002).
 - Restoring v0.2.0 is a single copy of `bin/rexec-v0.2.0.rollback` over `bin/rexec`.
 - Post-install live smoke: `rexec doctor` from this repo against worker reports `ready`.

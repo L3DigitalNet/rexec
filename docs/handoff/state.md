@@ -2,10 +2,10 @@
 
 ## Current focus
 
-- 2026-08-26: eight commits above `rev-285` (through `rev-166`) fixed fleet-review recs 1-5, 7, and version-alias 8.
-- Gates green at `rev-166`: `rexec -- make go-check` (remote), prettier, and markdownlint.
-- Installed `~/.local/bin/rexec` was rebuilt to `v0.3.0-17-grev-166`; no new tag or release was cut.
-- Remaining recs (6/13, 8's history reader, 9-12, plus new ones) are owner-decision items in `docs/TODO.md`.
+- 2026-08-26: 26 commits above `rev-198` (through `rev-356`) landed fleet recs 6/13, 8 (history), 9, 10, 11, 12 plus follow-ups.
+- Spec `rexec-tool.md` reached 0.6, cross-agent reviewed to `ready`; code review found 1 High + 3 Medium, all fixed pre-release.
+- Gates green at `rev-356`: `rexec -- make go-check`, prettier, markdownlint; rebuilt install now `v0.3.0-44-grev-356`, no tag cut.
+- Lesson: rebuild the installed binary before rexec gates after adding a `.rexec.toml` schema key to this repo's own config.
 
 ## Active incidents
 

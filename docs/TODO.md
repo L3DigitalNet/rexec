@@ -10,20 +10,15 @@ Add maintainer requests here with a link to the related issue.
 
 Evidence: `docs/reviews/2026-08-26-rexec-fleet-usage-review.md`.
 
-Recommendations 1, 2, 3, 4, 5, 7, and the version-alias half of 8, plus the help-parallel item below, landed 2026-08-26 (commits `rev-041`, `rev-014`, `rev-275`, `rev-107`, `rev-084`, `rev-182`, `rev-242`, `rev-166`). Remaining, owner decision pending:
+Recommendations 1-5, 7, 8 (version-alias and history reader), 9-12, plus follow-ups, landed 2026-08-26 across 35 commits (`rev-285..rev-356`; see `docs/handoff/sessions/2026-08.md`). Remaining, owner decision pending:
 
-- Add a `rexec history` reader (rec 8's other half, deferred; agents fell back to `tail -c` on the raw log).
-- Consider a preflight check cross-referencing argv against `[tools]` and the worker PATH (rec 6/13).
-  - Would make a missing tool a `not ready` verdict rather than a mid-run exit 127; needs a requirements contract.
-- Consider compiled or worker-supplied defaults for `[remote] host` and the Debian package baseline (rec 9).
-  - All 30 adopting repositories set the same host; 29 of 30 carry the same 38-entry package list byte-identically.
-- Consider routing/classification support in `.rexec.toml` (rec 10).
-- Consider per-worktree workspaces (rec 11).
-- Consider exposing the lock queue, e.g. via the lock-wait notice landed 2026-08-26 (rec 12).
-- New: consider a `[sync] exclude` entry for this repo's own `.claude/` and `.workflow/` directories.
-- New: extend the 2026-08-26 lock-wait notice to `rexec sync`; `cmd/rexec/manage.go` still calls plain `lock.Acquire`.
-- New: the exit-22 diagnostic's path list can include informative, non-itemized rsync lines.
-  - Example: `delete non-empty directory: <path>`; consider filtering such lines out.
+- Editorial pass: spec §3.1/§3.2 and §17.1/§17.3 statuses still describe the pre-v0.2 state.
+- Verify cross-spec alignment: `SPEC-8T82` (worker spec) may still say "read-only Git context".
+- `lock.Holder` carries no hostname/boot_id (documented limitation); consider adding one.
+- `warmPathEntries` duplicates `worker.Converger.entryFor`; consider exporting one shared helper.
+- Fleet rollout: 29 repos could now drop their duplicated `[remote] host`/`[provision.debian] packages` lines.
+  - Not done this session; each repo's own change, since older binaries reject configs that declare the new optional keys.
+- Consider cutting v0.4.0: schema is still 1, but the new optional keys are a fleet-rollout hazard for older binaries; note this in the release decision.
 
 - Migration commit inventory: `docs/evidence/rexec-v0.2/external-checkpoints.md` (all listed repositories are now published).
 - Fix the host root umask 0027 defect breaking CLI unprivileged `pct create`/`start` (recorded in EV-001).
