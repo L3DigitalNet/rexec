@@ -87,7 +87,7 @@ func TestReadLastToleratesTornFinalLine(t *testing.T) {
 
 	dir := logDir(t)
 	writeGeneration(t, dir, HistoryName, "a", "b")
-	f, err := os.OpenFile(filepath.Join(dir, HistoryName), os.O_APPEND|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(filepath.Join(dir, HistoryName), os.O_APPEND|os.O_WRONLY, 0o600) // #nosec G304 -- dir is the test's own logDir(t) fixture.
 	if err != nil {
 		t.Fatalf("open history for append: %v", err)
 	}

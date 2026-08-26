@@ -107,10 +107,12 @@ var historyColumns = []string{
 
 func writeHistoryTable(w io.Writer, entries []runlog.Entry) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, strings.Join(historyColumns, "\t"))
+	if _, err := fmt.Fprintln(tw, strings.Join(historyColumns, "\t")); err != nil {
+		return fmt.Errorf("write history: %w", err)
+	}
 	for _, entry := range entries {
 		rec := entry.Record
-		fmt.Fprintln(tw, strings.Join([]string{
+		if _, err := fmt.Fprintln(tw, strings.Join([]string{
 			historyStartedAt(rec.StartedAt),
 			orDash(rec.InvocationID),
 			orDash(rec.Mode),
@@ -120,7 +122,9 @@ func writeHistoryTable(w io.Writer, entries []runlog.Entry) error {
 			fmt.Sprint(rec.SyncMS),
 			fmt.Sprint(rec.LockWaitMS),
 			fmt.Sprint(rec.ExecMS),
-		}, "\t"))
+		}, "\t")); err != nil {
+			return fmt.Errorf("write history: %w", err)
+		}
 	}
 	if err := tw.Flush(); err != nil {
 		return fmt.Errorf("write history: %w", err)

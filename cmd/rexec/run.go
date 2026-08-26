@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	// The internal mirror package owns the unqualified name in this file.
@@ -1047,10 +1048,8 @@ func (rc *runContext) undeclaredArgv0(inv targetInvocation, argv []string) strin
 			return ""
 		}
 	}
-	for _, declared := range rc.root.Executables {
-		if declared == name {
-			return ""
-		}
+	if slices.Contains(rc.root.Executables, name) {
+		return ""
 	}
 	return name
 }

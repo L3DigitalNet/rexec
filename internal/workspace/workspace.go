@@ -182,7 +182,7 @@ func NestedWorktrees(root string) ([]string, error) {
 	// path containing a newline or a quote arrives verbatim. The non-z
 	// porcelain form C-quotes such paths, which would need unquoting here and
 	// would silently mis-anchor an exclude if it were skipped.
-	for _, field := range strings.Split(string(out), "\x00") {
+	for field := range strings.SplitSeq(string(out), "\x00") {
 		path, ok := strings.CutPrefix(field, "worktree ")
 		if !ok {
 			continue

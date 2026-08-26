@@ -31,15 +31,23 @@ func cmdRouting(_ context.Context, _ targetInvocation) (int, error) {
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
 	if len(remote) > 0 {
-		fmt.Fprintln(w, "remote")
+		if _, err := fmt.Fprintln(w, "remote"); err != nil {
+			return statusClientOrCancelled, err
+		}
 		for _, rule := range remote {
-			fmt.Fprintf(w, "  %s\t%s\n", rule.Command, rule.Reason)
+			if _, err := fmt.Fprintf(w, "  %s\t%s\n", rule.Command, rule.Reason); err != nil {
+				return statusClientOrCancelled, err
+			}
 		}
 	}
 	if len(local) > 0 {
-		fmt.Fprintln(w, "local")
+		if _, err := fmt.Fprintln(w, "local"); err != nil {
+			return statusClientOrCancelled, err
+		}
 		for _, rule := range local {
-			fmt.Fprintf(w, "  %s\t%s\n", rule.Command, rule.Reason)
+			if _, err := fmt.Fprintf(w, "  %s\t%s\n", rule.Command, rule.Reason); err != nil {
+				return statusClientOrCancelled, err
+			}
 		}
 	}
 	if err := w.Flush(); err != nil {
