@@ -846,3 +846,72 @@ func TestLoadRootRoutingRejections(t *testing.T) {
 		})
 	}
 }
+
+// [project].executables sits beside [project.requirements] in the same table,
+// so the round-trip case also pins that adding a scalar list there does not
+// disturb the requirements map's hand-rolled decoding.
+func TestLoadRootProjectExecutables(t *testing.T) {
+	t.Parallel()
+
+	body := "schema = 1\n\n[project]\nexecutables = [\"uv\", \"shellcheck\"]\n\n[project.requirements]\n\".venv\" = \"uv sync\"\n"
+	root := writeRoot(t, map[string]string{config.RootFileName: body})
+	cfg, err := config.LoadRoot(root)
+	if err != nil {
+		t.Fatalf("LoadRoot: %v", err)
+	}
+	if !equalStrings(cfg.Executables, []string{"uv", "shellcheck"}) {
+		t.Errorf("Executables = %v, want the declared order", cfg.Executables)
+	}
+	if len(cfg.Project) != 1 || cfg.Project[0].Path != ".venv" {
+		t.Errorf("Project = %+v, want the requirement to survive alongside executables", cfg.Project)
+	}
+	if s := effective(t, cfg)["project.executables"]; s.Value != "uv,shellcheck" || s.Source != config.SourceFile {
+		t.Errorf("Effective[project.executables] = %+v, want the declared list from the file", s)
+	}
+
+	absent := writeRoot(t, map[string]string{config.RootFileName: "schema = 1\n"})
+	absentCfg, err := config.LoadRoot(absent)
+	if err != nil {
+		t.Fatalf("LoadRoot(absent): %v", err)
+	}
+	if len(absentCfg.Executables) != 0 {
+		t.Errorf("Executables = %v, want none declared", absentCfg.Executables)
+	}
+	if s := effective(t, absentCfg)["project.executables"]; s.Value != "" || s.Source != config.SourceDefault {
+		t.Errorf("Effective[project.executables] = %+v, want an empty default", s)
+	}
+}
+
+// Every entry must stay one bare PATH name: anything that could become a path,
+// an option or two arguments is refused rather than normalized.
+func TestLoadRootProjectExecutablesRejections(t *testing.T) {
+	t.Parallel()
+
+	cases := map[string]string{
+		"empty entry":     "[\"uv\", \"\"]",
+		"path separator":  "[\"./tools/uv\"]",
+		"absolute path":   "[\"/usr/bin/uv\"]",
+		"option shaped":   "[\"-rf\"]",
+		"embedded space":  "[\"uv sync\"]",
+		"embedded tab":    "[\"uv\\tsync\"]",
+		"duplicate entry": "[\"uv\", \"shellcheck\", \"uv\"]",
+		"whitespace only": "[\"  \"]",
+	}
+	for name, list := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			body := "schema = 1\n\n[project]\nexecutables = " + list + "\n"
+			root := writeRoot(t, map[string]string{config.RootFileName: body})
+			_, err := config.LoadRoot(root)
+			if err == nil {
+				t.Fatalf("LoadRoot accepted %s", list)
+			}
+			if got := config.ReasonOf(err); got != config.ReasonProjectExecutableInvalid {
+				t.Errorf("ReasonOf = %q, want %q (err: %v)", got, config.ReasonProjectExecutableInvalid, err)
+			}
+			if !strings.Contains(err.Error(), "project.executables") {
+				t.Errorf("error %q does not name the key", err.Error())
+			}
+		})
+	}
+}

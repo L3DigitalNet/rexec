@@ -53,6 +53,15 @@ type Root struct {
 	// and are never parsed or executed (FR-014, NG-002).
 	Project []Requirement
 
+	// Executables lists [project].executables in declared order: the bare
+	// command names this repository expects to find on the worker's PATH, so
+	// readiness checks can report a missing one before a command fails with an
+	// opaque "not found". Entries are validated as bare names — no path
+	// separator, no leading "-", no whitespace — because a readiness probe
+	// names one command and must never be able to carry an option or a path of
+	// its own. Nothing here is executed at load time.
+	Executables []string
+
 	// Routing is the repository's declared division of labour between worker
 	// and workstation. It is descriptive only (see the Routing type).
 	Routing Routing
@@ -357,6 +366,7 @@ func (r Root) Effective() []Setting {
 		r.setting("provision.debian.packages", strings.Join(r.Debian.Packages, ",")),
 		r.setting("routing.remote", joinRoutingCommands(r.Routing.Remote)),
 		r.setting("routing.local", joinRoutingCommands(r.Routing.Local)),
+		r.setting("project.executables", strings.Join(r.Executables, ",")),
 	}
 
 	for _, t := range r.Tools {

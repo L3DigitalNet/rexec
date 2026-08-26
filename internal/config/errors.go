@@ -112,6 +112,11 @@ const (
 	// escapes the workspace.
 	ReasonProjectPathUnsafe Reason = "config_project_path_unsafe"
 
+	// ReasonProjectExecutableInvalid means a [project].executables entry is not
+	// a bare command name (empty, path-separated, option-shaped, or containing
+	// whitespace) or repeats an earlier entry.
+	ReasonProjectExecutableInvalid Reason = "config_project_executable_invalid"
+
 	// ReasonRoutingIncomplete means a [[routing.remote]] or [[routing.local]]
 	// rule omitted its command or its reason. The reason is required as
 	// strictly as the command: a rule that records only "run this remotely"

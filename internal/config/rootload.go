@@ -44,8 +44,12 @@ type rawRoot struct {
 		} `toml:"debian"`
 	} `toml:"provision"`
 
+	// [project] carries both the requirements table and the executables list,
+	// so only the `requirements` subtree is exempted from undecoded-key
+	// rejection (see rejectUndecoded).
 	Project *struct {
 		Requirements map[string]any `toml:"requirements"`
+		Executables  []string       `toml:"executables"`
 	} `toml:"project"`
 
 	// [[routing.remote]] and [[routing.local]] decode into typed rules on
@@ -283,6 +287,7 @@ func definedKeys(md toml.MetaData) map[string]bool {
 		"provision.debian.packages",
 		"routing.remote",
 		"routing.local",
+		"project.executables",
 	}
 	out := make(map[string]bool, len(tracked))
 	for _, key := range tracked {
@@ -510,7 +515,13 @@ func routingRules(key string, raw []rawRoutingRule) ([]RoutingRule, error) {
 }
 
 func applyProject(cfg *Root, raw rawRoot) error {
-	if raw.Project == nil || len(raw.Project.Requirements) == 0 {
+	if raw.Project == nil {
+		return nil
+	}
+	if err := applyExecutables(cfg, raw.Project.Executables); err != nil {
+		return err
+	}
+	if len(raw.Project.Requirements) == 0 {
 		return nil
 	}
 	paths := make([]string, 0, len(raw.Project.Requirements))
@@ -531,6 +542,49 @@ func applyProject(cfg *Root, raw rawRoot) error {
 		}
 		cfg.Project = append(cfg.Project, Requirement{Path: p, Remedy: remedy, Root: root, Rel: rel})
 	}
+	return nil
+}
+
+// applyExecutables validates [project].executables as bare command names.
+//
+// Each entry is a name looked up on the worker's PATH, so anything that could
+// stop being one name is refused rather than normalized: a path separator would
+// name a file instead of a PATH entry, a leading "-" would reach a probe as an
+// option, and whitespace would split one entry into two. Duplicates are refused
+// too, because a repeated name is a merge artifact and reporting the same
+// missing executable twice reads as two distinct failures.
+//
+// Declaration order is preserved: readiness output follows the file, which is
+// the order the author reasoned about.
+func applyExecutables(cfg *Root, declared []string) error {
+	if len(declared) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(declared))
+	out := make([]string, 0, len(declared))
+	for _, name := range declared {
+		const key = "project.executables"
+		switch {
+		case strings.TrimSpace(name) == "":
+			return errorf(ReasonProjectExecutableInvalid, key,
+				"an entry is empty; declare the bare command name a readiness check should look for")
+		case strings.ContainsAny(name, "/"):
+			return errorf(ReasonProjectExecutableInvalid, key,
+				"%q contains a path separator; declare the bare command name resolved on the worker's PATH, not a path to it", name)
+		case strings.HasPrefix(name, "-"):
+			return errorf(ReasonProjectExecutableInvalid, key,
+				"%q begins with '-' and would reach a readiness probe as an option, not a command name", name)
+		case strings.IndexFunc(name, unicode.IsSpace) >= 0:
+			return errorf(ReasonProjectExecutableInvalid, key,
+				"%q contains whitespace; each entry names exactly one executable", name)
+		case seen[name]:
+			return errorf(ReasonProjectExecutableInvalid, key,
+				"%q is declared twice; a duplicate would be reported as two separate missing executables", name)
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	cfg.Executables = out
 	return nil
 }
 
