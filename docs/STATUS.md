@@ -2,7 +2,7 @@
 
 ## Current snapshot
 
-- `rexec` v0.2.0 is released and installed: schema-1 root config, remote-only lifecycle, exact-tool convergence with honest receipts.
+- `rexec` v0.3.0 is released and installed: schema-1 root config, remote-only lifecycle, exact-tool convergence with honest receipts.
 - All 28 fleet repositories migrated in the 2026-08-10 cutover; rollback assets retained.
 - The full CLI and failure matrix is live-verified on `rexec` (Debian 13, 40 CPUs), including provisioning, transport loss, logging, and cleanup.
 - Installed for use: `laptop` has `~/.local/bin/rexec` symlinked to this repo's `bin/rexec` (clone+symlink install model).
@@ -16,8 +16,11 @@
 - The Go tooling lane uses Go 1.26.5, Make targets, golangci-lint 2.12.2, and govulncheck 1.6.0.
 - The format-3 plan `docs/plans/2026-08-09-rexec-v0-2.md` executed to completion (T1-T13, five live-discovered corrections).
 - Release evidence lives under `docs/evidence/rexec-v0.2/`.
+- A fleet usage review of 1,421 telemetry records and 4,468 agent invocations is published at `docs/reviews/2026-08-26-rexec-fleet-usage-review.md`.
+- The review found one unfixed source defect (git-context aborts on rsync exit 24) and three instrumentation or diagnostic gaps; all are queued in `docs/TODO.md`.
+- Observed economics: 68.5% of completed invocations run under five seconds at a 4.7:1 transport-to-work ratio, while the top 1% consume 72.1% of remote execution time.
 - The worker runs the v0.2 worker baseline (pinned mise 2026.8.3, store-v1); rollback is the manifest-removal switch per the operations runbook.
-- `docs/usage.md` documents the v0.2.0 CLI, migration, and coupled cutover/rollback.
+- `docs/usage.md` documents the CLI, migration, and coupled cutover/rollback; its v0.2.0 text is unrevised for v0.3.0.
 - AC-32 Debian parity is live-verified (apt install of ccache on a Debian 13 target); all acceptance criteria now pass on live hardware.
 - Released review fixes harden SSH/config boundaries, canonical path containment, execution logs, cancellation, and concurrent logging.
 - A full-codebase Go style review closed twelve findings; the stuttering `remote.RemoteCommand` is now `remote.Command`.
