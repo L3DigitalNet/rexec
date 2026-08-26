@@ -917,10 +917,11 @@ done`
 //
 // A non-nil error means the question went unanswered — the worker was
 // unreachable, the probe did not run — and is never a claim that anything is
-// absent. Callers on the pre-command path surface it as a worker failure rather
-// than converting it into a missing-executable verdict, because refusing a run
-// over an unanswered probe would be a false accusation against the repository's
-// configuration.
+// absent. Callers must not convert it into a missing-executable verdict:
+// refusing a run over an unanswered probe would be a false accusation against
+// the repository's configuration. It is surfaced as a worker failure only when
+// the names asked about were required; see [runContext.checkExecutables] for
+// how the optional argv[0] lookup is separated out.
 func (rc *runContext) missingExecutables(ctx context.Context, pathEntries, names []string) ([]string, error) {
 	if len(names) == 0 {
 		return nil, nil
@@ -972,6 +973,16 @@ const requiredExecutablesRemedy = "declare it in [tools] or [provision.debian] p
 // the check sits before the workspace lock on every single run, so a second
 // round trip would be pure added latency on the hot path.
 //
+// The two questions carry different weight, and a non-nil error must never be
+// allowed to blur them (FR-023): a declared executable that cannot be proven
+// present stops the run, while the argv[0] lookup is best-effort and an
+// unanswered one produces neither a warning nor a failure. Because the batched
+// probe fails as a whole, its error alone cannot say which question went
+// unanswered — so a failure with declared names present is re-asked for the
+// declared names only, and the run is refused solely when that narrower,
+// required question also goes unanswered. The extra round trip is paid on the
+// failure path only; the successful path keeps its single probe.
+//
 // argv0 is probed only when it is a bare name that neither [tools] nor
 // [project].executables declares: a declared name is already covered by the
 // checks above, and a path-form argv[0] is not a PATH lookup at all. It returns
@@ -983,7 +994,24 @@ func (rc *runContext) checkExecutables(ctx context.Context, pathEntries []string
 	}
 	absent, err := rc.missingExecutables(ctx, pathEntries, names)
 	if err != nil {
-		return nil, false, err
+		if len(rc.root.Executables) == 0 {
+			// Nothing required was asked, so nothing required went unanswered.
+			// Failing here would abort a run over a question whose answer could
+			// only ever have been a warning.
+			slog.Debug("undeclared argv[0] probe unanswered", "argv0", argv0, "error", err)
+			return nil, false, nil
+		}
+		if argv0 == "" {
+			return nil, false, err
+		}
+		slog.Debug("executables probe unanswered; re-asking for the declared names only",
+			"argv0", argv0, "error", err)
+		// The argv[0] answer is deliberately discarded rather than retried: it
+		// is worth at most one warning, never a second round trip.
+		absent, err = rc.missingExecutables(ctx, pathEntries, rc.root.Executables)
+		if err != nil {
+			return nil, false, err
+		}
 	}
 	declared := make(map[string]bool, len(rc.root.Executables))
 	for _, name := range rc.root.Executables {

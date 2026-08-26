@@ -208,3 +208,69 @@ func TestNoExecutablesProbeWhenNothingNeedsOne(t *testing.T) {
 		})
 	}
 }
+
+// FR-023 makes the undeclared-argv[0] lookup best-effort: a probe that cannot
+// be answered produces neither a warning nor a failure. These cases drive the
+// transport failure through the probe alone — convergence and the command
+// itself still succeed — so what is under test is the classification of the
+// unanswered question, not a broken worker.
+//
+// The fake ssh matches on the remote command string, so a pattern naming the
+// undeclared argv[0] fails exactly the batched probe that carries it and lets a
+// declared-names-only re-ask through. That is what separates "the optional
+// question went unanswered" from "the required one did".
+func TestUnansweredOptionalArgv0ProbeDoesNotFailTheRun(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		config string
+	}{
+		{name: "no declared executables", config: ""},
+		{name: "declared executables present", config: "\n[project]\nexecutables = [\"git\"]\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newInproc(t)
+			p.rootConfig(t, tc.config)
+			installFakeWorker(t)
+			// The pattern must name the probe as well as the undeclared name:
+			// the requested command line carries that name too, and matching it
+			// alone would drop the command's own connection instead.
+			t.Setenv("REXEC_TEST_SSH_FAIL_MATCH", "*"+executablesProbeMarker+"*"+absentExecutable+"*")
+
+			if code := run([]string{"--", absentExecutable}); code != exitCommandNotFound {
+				stdout, stderr := p.output()
+				t.Fatalf("exit status = %d, want the command's %d\nstdout: %s\nstderr: %s",
+					code, exitCommandNotFound, stdout, stderr)
+			}
+			_, stderr := p.output()
+			if strings.Contains(stderr, "rexec: warning:") {
+				t.Errorf("stderr = %q, want no warning for an unanswered optional probe", stderr)
+			}
+			if rec := onlyRecord(t, p); rec.Outcome != string(reasonCommandExit) {
+				t.Errorf("record = %+v, want the command's own outcome", rec)
+			}
+		})
+	}
+}
+
+// The required half keeps its old weight: when the declared names themselves
+// go unanswered the run is refused as worker-unavailable (exit 20), not as an
+// unsatisfied setup — rexec has proven nothing about the repository's
+// configuration, only that the worker could not answer.
+func TestUnansweredRequiredExecutablesProbeFailsTheRun(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "\n[project]\nexecutables = [\"git\"]\n")
+	installFakeWorker(t)
+	t.Setenv("REXEC_TEST_SSH_FAIL_MATCH", "*"+executablesProbeMarker+"*")
+
+	if code := run([]string{"--", absentExecutable}); code != statusWorkerUnavailable {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want %d\nstdout: %s\nstderr: %s",
+			code, statusWorkerUnavailable, stdout, stderr)
+	}
+	if rec := onlyRecord(t, p); rec.Outcome != string(reasonWorkerUnavailable) {
+		t.Errorf("record = %+v, want the worker-unavailable outcome", rec)
+	}
+	if strings.Contains(p.rsyncCommands(t), "--delete") {
+		t.Errorf("the workspace was synchronized despite an unanswered probe: %q", p.rsyncCommands(t))
+	}
+}
