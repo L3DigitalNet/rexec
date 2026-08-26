@@ -172,6 +172,11 @@ func TestNoExecutablesProbeWhenNothingNeedsOne(t *testing.T) {
 		name   string
 		config string
 		args   []string
+		// stub names a command to shadow with an inert script before the run.
+		// The fake ssh evaluates the requested command line for real, so
+		// without a stub a case whose argv[0] names a program installed on this
+		// machine executes that program.
+		stub string
 	}{
 		{
 			// Shell mode: argv[0] is rexec's own `sh` wrapper, never a name the
@@ -185,6 +190,13 @@ func TestNoExecutablesProbeWhenNothingNeedsOne(t *testing.T) {
 			name:   "argv0 declared in tools",
 			config: "\n[tools]\ngo = \"1.26.5\"\n",
 			args:   []string{"--", "go"},
+			// The real `go` must not run here: it writes telemetry counters
+			// under $XDG_CONFIG_HOME/go, and it does so from a child that
+			// outlives the invocation, so the writes race t.TempDir cleanup and
+			// fail the test with "TempDir RemoveAll cleanup: ... directory not
+			// empty". What this case asserts is rexec's own probe decision, for
+			// which any executable named `go` will do.
+			stub: "go",
 		},
 		{
 			// A path-form argv[0] is a filesystem lookup, not a PATH lookup.
@@ -196,6 +208,9 @@ func TestNoExecutablesProbeWhenNothingNeedsOne(t *testing.T) {
 			p := newInproc(t)
 			p.rootConfig(t, tc.config)
 			installFakeWorker(t)
+			if tc.stub != "" {
+				p.script(t, tc.stub, "#!/bin/sh\nexit 0\n")
+			}
 
 			run(tc.args)
 			if strings.Contains(p.sshCommands(t), executablesProbeMarker) {
