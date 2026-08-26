@@ -10,3 +10,4 @@
 | 006 | testmain-leaked-a-build-directory-per-run | `os.Exit` skipped `TestMain`'s deferred cleanup |
 | 007 | client-failure-evidence-was-overwritten | Exit-21 reasons were absent and later runs replaced diagnostics |
 | 008 | git-context-treated-rsync-refs-churn-as-fatal | Concurrent ref deletion aborted an unrelated remote gate |
+| 009 | mirror-exclude-rules-protected-content-from-delete | rsync excludes protected stale receiver content from `--delete` (#9/#10/#11) |

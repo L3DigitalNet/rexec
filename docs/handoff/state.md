@@ -2,10 +2,10 @@
 
 ## Current focus
 
-- 2026-08-26: 26 commits above `rev-198` (through `rev-356`) landed fleet recs 6/13, 8 (history), 9, 10, 11, 12 plus follow-ups.
-- Spec `rexec-tool.md` reached 0.6, cross-agent reviewed to `ready`; code review found 1 High + 3 Medium, all fixed pre-release.
-- Gates green at `rev-356`: `rexec -- make go-check`, prettier, markdownlint; rebuilt install now `v0.3.0-44-grev-356`, no tag cut.
-- Lesson: rebuild the installed binary before rexec gates after adding a `.rexec.toml` schema key to this repo's own config.
+- 2026-08-26 phase 3: 12 commits above `rev-323` (through `rev-216`) closed GitHub issues #9, #10, #11 (bug 009).
+- Root cause: rsync excludes protect matching receiver content from `--delete`; fixed via perishable filters + purge.
+- Codex review's 2H+3M findings fixed; gates green at `rev-023`; install `v0.3.0-57-grev-216`, no tag cut.
+- `example-cli` mirror not re-synced (lock held elsewhere, 6 stale legs); `rexec clean` once left an empty state dir.
 
 ## Active incidents
 

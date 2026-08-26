@@ -7,6 +7,9 @@
 - `bin/rexec` is byte-identical to the verified GitHub release asset `rexec-v0.3.0-linux-amd64`; `rexec --version` reports v0.3.0.
 - 2026-08-26: `make build` rebuilt `bin/rexec` past the tag; `~/.local/bin/rexec` now reports `v0.3.0-44-grev-356`.
 - That build carries the 34 fleet-review fixes/features landed above `rev-285` through `rev-356`; no new tag or release was cut.
+- 2026-08-26 (phase 3): `make build` rebuilt again; `~/.local/bin/rexec` now reports `v0.3.0-57-grev-216`.
+- That build additionally carries the #9/#10/#11 mirror-exclude fix (bug 009), landed above `rev-323` through `rev-216`.
+- No new tag or release was cut for this build either; gates were confirmed green remotely at `rev-023` and later.
 - Incident: declaring `[routing]` in this repo's `.rexec.toml` made the previously installed binary reject the config.
   - The old binary rejected the new keys as unknown schema-1 fields; every rexec gate failed at configuration.
   - Fixed by `make build`; see `conventions.md` for the resulting rebuild-before-gate rule.
