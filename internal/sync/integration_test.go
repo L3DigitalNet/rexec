@@ -513,6 +513,51 @@ func TestIntegrationDeletesOrphanDirectoryHoldingExcludedContent(t *testing.T) {
 	mustExist(t, filepath.Join(remote, "keep.txt"))
 }
 
+// FR-025 against the real rsync, and the complement of the orphan test above:
+// the perishable modifier that lets a *deleted* directory take its excluded
+// content with it must not reach excluded content in a directory that still
+// exists locally. Worker-generated caches (.ruff_cache, .venv, build output)
+// are the whole point of excluding them — they live only in the mirror, so if
+// convergence reaped them the next remote build would start cold on every run.
+//
+// The two tests pin the two halves of one rule; a fix to either that widened
+// the deletion (a plain --delete-excluded, say) would pass the orphan test and
+// fail this one.
+func TestIntegrationKeepsExcludedContentUnderALiveDirectory(t *testing.T) {
+	t.Parallel()
+	requireRsync(t)
+
+	local, remote := tempRepo(t), t.TempDir()
+	writeFile(t, filepath.Join(local, "keep.txt"), "keep\n")
+	writeFile(t, filepath.Join(local, "pkg", "p.go"), "package pkg\n")
+
+	s := localSyncer(t, local, remote)
+	rm := &recorder{}
+	s.RemoveRemote = rm.remove
+	if _, err := s.Converge(t.Context()); err != nil {
+		t.Fatalf("first Converge: %v", err)
+	}
+
+	// Worker-generated and excluded: it exists only in the mirror, and `pkg`
+	// itself stays present locally for the whole test.
+	cache := filepath.Join(remote, "pkg", ".ruff_cache", "x")
+	writeFile(t, cache, "cached\n")
+
+	// A local edit under the same directory, so the second pass genuinely has
+	// work to do there rather than being a no-op that could not have deleted
+	// anything either way.
+	writeFile(t, filepath.Join(local, "pkg", "p.go"), "package pkg // edited\n")
+	if _, err := s.Converge(t.Context()); err != nil {
+		t.Fatalf("second Converge: %v", err)
+	}
+
+	mustExist(t, cache)
+	mustExist(t, filepath.Join(remote, "pkg", "p.go"))
+	if rm.calls != 0 {
+		t.Errorf("recovery ran (%q); nothing was orphaned", rm.roots)
+	}
+}
+
 // Issue #11 against the real rsync: a nested worktree copy that reached the
 // mirror before the rule existed must be deleted, not preserved.
 //

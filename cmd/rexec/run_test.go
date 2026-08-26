@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1289,6 +1290,101 @@ func TestUncontendedLockAcquisitionIsSilent(t *testing.T) {
 		t.Errorf("stderr = %q, want no lock-wait notice for an uncontended run", stderr)
 	}
 }
+
+// FR-022: the notice belongs to the lock lifecycle, not to `rexec run`, so a
+// queued `rexec sync` — which takes the same per-workspace lock through
+// holdWorkspaceLock — must announce its wait too. Nothing else in the suite
+// covers the manage.go acquisition site, so a notice deleted from there alone
+// would still pass every other lock test.
+func TestWaitingForTheWorkspaceLockIsAnnouncedBySync(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	held, lockFile := holdTargetWorkspaceLock(t)
+
+	// Released only after the sync invocation is already polling, so the
+	// notice is proven on the genuinely contended path.
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		_ = held.Release()
+	}()
+
+	if code := run([]string{"sync"}); code != 0 {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	_, stderr := p.output()
+	prefix := fmt.Sprintf("rexec: waiting for the workspace lock %s held by ", lockFile)
+	if got := strings.Count(stderr, prefix); got != 1 {
+		t.Errorf("stderr contained the lock-wait notice %d time(s), want exactly 1: %q", got, stderr)
+	}
+	if !strings.Contains(stderr, "held by invocation held-by-test since ") {
+		t.Errorf("stderr = %q, want the holding invocation named", stderr)
+	}
+	if !strings.Contains(stderr, "--no-wait") {
+		t.Errorf("stderr = %q, want the --no-wait alternative offered", stderr)
+	}
+}
+
+// DR-005/NFR-004: the holder sidecar is the one persistent record written
+// while a run is in flight, and it is world-readable beside the lock, so it is
+// held to the same redaction bar as history.jsonl (TestRunLogsDoNotPersistSecretMarkers
+// covers the after-the-fact records). The published bytes are read here from
+// inside the running command itself, which is the only moment the sidecar
+// describes this invocation rather than a leftover.
+func TestLockHolderSidecarPublishedDuringARunCarriesNoSecretMarkers(t *testing.T) {
+	const argSecret = "holder-marker-should-not-persist" // #nosec G101 -- synthetic redaction marker.
+
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	installFakeWorker(t)
+
+	rc, err := newRunContext()
+	if err != nil {
+		t.Fatalf("newRunContext: %v", err)
+	}
+	lockFile, err := rc.lockPath()
+	if err != nil {
+		t.Fatalf("lockPath: %v", err)
+	}
+	capture := filepath.Join(t.TempDir(), "holder-during-run.json")
+
+	// The marker travels as $0 of the requested command, so it is a caller
+	// argument value on the very invocation whose sidecar is being copied; the
+	// paths are passed as arguments rather than interpolated into the script
+	// so no quoting accident can turn the copy into a no-op that trivially
+	// passes.
+	code := run([]string{"--", "sh", "-c", `cat "$1" > "$2"`, argSecret, lockFile + holderSidecarSuffix, capture})
+	if code != 0 {
+		_, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0 (stderr: %s)", code, stderr)
+	}
+
+	published, err := os.ReadFile(capture) // #nosec G304 -- the path is the test's own temporary file.
+	if err != nil {
+		t.Fatalf("read the sidecar captured during the run: %v", err)
+	}
+	var holder lock.Holder
+	if err := json.Unmarshal(published, &holder); err != nil {
+		t.Fatalf("the captured bytes are not a holder record (%q): %v", published, err)
+	}
+	if holder.InvocationID == "" || holder.Subcommand != "run" {
+		t.Fatalf("captured holder = %+v, want the live run's own record", holder)
+	}
+	if strings.Contains(string(published), argSecret) {
+		t.Errorf("the published holder sidecar retained the marker %q: %s", argSecret, published)
+	}
+	if want := []string{"sh", "-c", "<shell expression redacted>"}; !slices.Equal(holder.Argv, want) {
+		t.Errorf("published holder argv = %q, want %q", holder.Argv, want)
+	}
+}
+
+// holderSidecarSuffix mirrors internal/lock's unexported holderSuffix: the
+// sidecar name is a published diagnostic contract, and this test reads it from
+// outside the package. A rename there must be mirrored here or this test stops
+// reading anything.
+const holderSidecarSuffix = ".holder"
 
 // FR-018: --jobs outranks [execution].jobs, which outranks the worker's
 // reported CPUs; a worker that reports none leaves REXEC_JOBS unset.
