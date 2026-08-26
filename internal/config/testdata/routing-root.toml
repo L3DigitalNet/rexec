@@ -1,0 +1,16 @@
+# The descriptive [routing] table. Both sides are declared out of alphabetical
+# order on purpose: the loader preserves declaration order, because the table
+# reads as a list a human wrote.
+schema = 1
+
+[[routing.remote]]
+command = "make go-check"
+reason = "40-CPU battery; runs 6 min locally"
+
+[[routing.remote]]
+command = "go test ./..."
+reason = "full suite is CPU-bound"
+
+[[routing.local]]
+command = "git ..."
+reason = "mutates authoritative Git state"

@@ -53,6 +53,10 @@ type Root struct {
 	// and are never parsed or executed (FR-014, NG-002).
 	Project []Requirement
 
+	// Routing is the repository's declared division of labour between worker
+	// and workstation. It is descriptive only (see the Routing type).
+	Routing Routing
+
 	// Env holds [env] entries with "{remote_cache}"/"{remote_state}"
 	// placeholders left intact; expansion needs the worker-reported roots and
 	// therefore happens at activation time, not here.
@@ -123,6 +127,29 @@ var DefaultDebianPackages = []string{
 // passes the alias through as one argv element and parses none of it (IR-004).
 type RemoteSection struct {
 	Host string
+}
+
+// Routing records which commands a repository intends to run on the worker and
+// which must stay on the workstation.
+//
+// It is descriptive, never enforced: rexec matches nothing against Command and
+// refuses nothing because of a rule. The table exists so the decision and its
+// justification live with the repository instead of in an agent's memory, and
+// so `config show`, `doctor` and the routing report can echo them back. Making
+// it prescriptive was rejected for this schema — a matcher that silently
+// re-routes or blocks a command would be a behavior change hidden inside a
+// documentation table.
+type Routing struct {
+	Remote []RoutingRule
+	Local  []RoutingRule
+}
+
+// RoutingRule is one declared command and the justification for its side of the
+// split. Both fields are required: a rule with no reason is exactly the
+// institutional memory this table exists to preserve.
+type RoutingRule struct {
+	Command string
+	Reason  string
 }
 
 // SSHPolicy is the bounded schema-1 connection policy. The bounds are part of
@@ -328,6 +355,8 @@ func (r Root) Effective() []Setting {
 		r.setting("logging.enabled", strconv.FormatBool(r.Logging.Enabled)),
 		r.setting("logging.history_max_bytes", strconv.FormatInt(r.Logging.HistoryMaxBytes, 10)),
 		r.setting("provision.debian.packages", strings.Join(r.Debian.Packages, ",")),
+		r.setting("routing.remote", joinRoutingCommands(r.Routing.Remote)),
+		r.setting("routing.local", joinRoutingCommands(r.Routing.Local)),
 	}
 
 	for _, t := range r.Tools {
@@ -353,6 +382,18 @@ func (r Root) Effective() []Setting {
 		out = append(out, Setting{Key: "env." + name, Value: r.Env[name], Source: SourceFile})
 	}
 	return out
+}
+
+// joinRoutingCommands renders one routing side as a single line, matching how
+// sync.exclude renders a list. Reasons are deliberately omitted: they are
+// sentences, and one per line would turn `config show` into a document. The
+// routing report is where a reader sees them.
+func joinRoutingCommands(rules []RoutingRule) string {
+	commands := make([]string, 0, len(rules))
+	for _, rule := range rules {
+		commands = append(commands, rule.Command)
+	}
+	return strings.Join(commands, ",")
 }
 
 func (r Root) setting(key, value string) Setting {

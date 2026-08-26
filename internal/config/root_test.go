@@ -724,3 +724,125 @@ func TestLoadRootDeclaredHostStillOverridesAndValidates(t *testing.T) {
 		t.Errorf("Effective[remote.host].Source = %q, want %q", s.Source, config.SourceFile)
 	}
 }
+
+// [routing] is descriptive: it is parsed, validated and echoed, and nothing in
+// rexec matches a command against it. The test therefore asserts the recorded
+// content and declaration order, which is what a reader of `config show` and
+// the routing report sees.
+func TestLoadRootRoutingTableIsRecordedInDeclarationOrder(t *testing.T) {
+	t.Parallel()
+
+	root := writeRoot(t, map[string]string{config.RootFileName: fixture(t, "routing-root.toml")})
+	cfg, err := config.LoadRoot(root)
+	if err != nil {
+		t.Fatalf("LoadRoot: %v", err)
+	}
+	wantRemote := []config.RoutingRule{
+		{Command: "make go-check", Reason: "40-CPU battery; runs 6 min locally"},
+		{Command: "go test ./...", Reason: "full suite is CPU-bound"},
+	}
+	if len(cfg.Routing.Remote) != len(wantRemote) {
+		t.Fatalf("Routing.Remote = %+v, want %+v", cfg.Routing.Remote, wantRemote)
+	}
+	for i, want := range wantRemote {
+		if cfg.Routing.Remote[i] != want {
+			t.Errorf("Routing.Remote[%d] = %+v, want %+v", i, cfg.Routing.Remote[i], want)
+		}
+	}
+	wantLocal := []config.RoutingRule{{Command: "git ...", Reason: "mutates authoritative Git state"}}
+	if len(cfg.Routing.Local) != 1 || cfg.Routing.Local[0] != wantLocal[0] {
+		t.Errorf("Routing.Local = %+v, want %+v", cfg.Routing.Local, wantLocal)
+	}
+
+	got := effective(t, cfg)
+	if s := got["routing.remote"]; s.Value != "make go-check,go test ./..." || s.Source != config.SourceFile {
+		t.Errorf("Effective[routing.remote] = %+v, want the declared commands from the file", s)
+	}
+	if s := got["routing.local"]; s.Value != "git ..." || s.Source != config.SourceFile {
+		t.Errorf("Effective[routing.local] = %+v, want the declared commands from the file", s)
+	}
+}
+
+// A repository that declares no routing still reports both sides, as empty
+// defaults, so the settings list stays the same shape for every document.
+func TestLoadRootRoutingAbsentAndHeaderOnly(t *testing.T) {
+	t.Parallel()
+
+	for _, body := range []string{"schema = 1\n", "schema = 1\n\n[routing]\n"} {
+		root := writeRoot(t, map[string]string{config.RootFileName: body})
+		cfg, err := config.LoadRoot(root)
+		if err != nil {
+			t.Fatalf("LoadRoot(%q): %v", body, err)
+		}
+		if len(cfg.Routing.Remote) != 0 || len(cfg.Routing.Local) != 0 {
+			t.Errorf("Routing = %+v for %q, want no rules", cfg.Routing, body)
+		}
+		got := effective(t, cfg)
+		for _, key := range []string{"routing.remote", "routing.local"} {
+			if s := got[key]; s.Value != "" || s.Source != config.SourceDefault {
+				t.Errorf("Effective[%q] = %+v for %q, want an empty default", key, s, body)
+			}
+		}
+	}
+}
+
+func TestLoadRootRoutingRejections(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		body        string
+		wantReason  config.Reason
+		wantMessage []string
+	}{
+		{
+			name:        "rule without a command",
+			body:        "schema = 1\n[[routing.remote]]\nreason = \"CPU-bound\"\n",
+			wantReason:  config.ReasonRoutingIncomplete,
+			wantMessage: []string{"routing.remote[0]", "command"},
+		},
+		{
+			name:        "rule without a reason",
+			body:        "schema = 1\n[[routing.local]]\ncommand = \"git push\"\n",
+			wantReason:  config.ReasonRoutingIncomplete,
+			wantMessage: []string{"routing.local[0]", "git push"},
+		},
+		{
+			name:       "rule with a blank command",
+			body:       "schema = 1\n[[routing.remote]]\ncommand = \"  \"\nreason = \"CPU-bound\"\n",
+			wantReason: config.ReasonRoutingIncomplete,
+		},
+		{
+			// The index must name the offending rule, not the first one: a
+			// table of a dozen rules is otherwise unsearchable.
+			name:        "second rule invalid",
+			body:        "schema = 1\n[[routing.remote]]\ncommand = \"make go-check\"\nreason = \"CPU-bound\"\n[[routing.remote]]\ncommand = \"go build ./...\"\n",
+			wantReason:  config.ReasonRoutingIncomplete,
+			wantMessage: []string{"routing.remote[1]"},
+		},
+		{
+			name:        "unknown field inside a rule",
+			body:        "schema = 1\n[[routing.remote]]\ncommand = \"make go-check\"\nreason = \"CPU-bound\"\nwhen = \"always\"\n",
+			wantReason:  config.ReasonUnknownKey,
+			wantMessage: []string{"routing.remote.when"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := writeRoot(t, map[string]string{config.RootFileName: tc.body})
+			_, err := config.LoadRoot(root)
+			if err == nil {
+				t.Fatalf("LoadRoot accepted %q", tc.body)
+			}
+			if got := config.ReasonOf(err); got != tc.wantReason {
+				t.Errorf("ReasonOf = %q, want %q (err: %v)", got, tc.wantReason, err)
+			}
+			for _, want := range tc.wantMessage {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not mention %q", err.Error(), want)
+				}
+			}
+		})
+	}
+}

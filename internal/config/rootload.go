@@ -48,6 +48,15 @@ type rawRoot struct {
 		Requirements map[string]any `toml:"requirements"`
 	} `toml:"project"`
 
+	// [[routing.remote]] and [[routing.local]] decode into typed rules on
+	// purpose: an unknown field inside a rule is then reported by the decoder
+	// and rejected by rejectUndecoded, so the routing table needs no
+	// unknown-key handling of its own.
+	Routing *struct {
+		Remote []rawRoutingRule `toml:"remote"`
+		Local  []rawRoutingRule `toml:"local"`
+	} `toml:"routing"`
+
 	Env map[string]string `toml:"env"`
 
 	Sync *struct {
@@ -66,6 +75,14 @@ type rawRoot struct {
 		Jobs         *int  `toml:"jobs"`
 		AutoParallel *bool `toml:"auto_parallel"`
 	} `toml:"execution"`
+}
+
+// rawRoutingRule is one [[routing.remote]] or [[routing.local]] entry. Both
+// fields stay pointers so "absent" and "declared empty" reach validation as
+// distinct cases and each gets its own diagnostic.
+type rawRoutingRule struct {
+	Command *string `toml:"command"`
+	Reason  *string `toml:"reason"`
 }
 
 // legacyKeys maps a v0.1 declaration to the guidance its rejection carries.
@@ -155,6 +172,9 @@ func LoadRoot(gitRoot string) (Root, error) {
 		return Root{}, err
 	}
 	if err := applyOperational(&cfg, raw); err != nil {
+		return Root{}, err
+	}
+	if err := applyRouting(&cfg, raw); err != nil {
 		return Root{}, err
 	}
 	if err := applyProject(&cfg, raw); err != nil {
@@ -261,6 +281,8 @@ func definedKeys(md toml.MetaData) map[string]bool {
 		"logging.enabled",
 		"logging.history_max_bytes",
 		"provision.debian.packages",
+		"routing.remote",
+		"routing.local",
 	}
 	out := make(map[string]bool, len(tracked))
 	for _, key := range tracked {
@@ -441,6 +463,50 @@ func isShellVariableName(name string) bool {
 		}
 	}
 	return true
+}
+
+// applyRouting validates the descriptive [routing] table.
+//
+// A bare `[routing]` with no arrays is accepted: an author who has declared the
+// header but not yet the rules has said nothing wrong. Declaration order is
+// preserved, because a routing table reads as a list a human wrote.
+func applyRouting(cfg *Root, raw rawRoot) error {
+	if raw.Routing == nil {
+		return nil
+	}
+	remote, err := routingRules("routing.remote", raw.Routing.Remote)
+	if err != nil {
+		return err
+	}
+	local, err := routingRules("routing.local", raw.Routing.Local)
+	if err != nil {
+		return err
+	}
+	cfg.Routing = Routing{Remote: remote, Local: local}
+	return nil
+}
+
+func routingRules(key string, raw []rawRoutingRule) ([]RoutingRule, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	rules := make([]RoutingRule, 0, len(raw))
+	for i, entry := range raw {
+		// The index is part of the diagnostic because routing rules have no
+		// key of their own: without it, a file with a dozen rules gives the
+		// author nothing to search for.
+		at := fmt.Sprintf("%s[%d]", key, i)
+		if entry.Command == nil || strings.TrimSpace(*entry.Command) == "" {
+			return nil, errorf(ReasonRoutingIncomplete, at,
+				"a routing rule must declare the command it describes, for example command = \"make go-check\"")
+		}
+		if entry.Reason == nil || strings.TrimSpace(*entry.Reason) == "" {
+			return nil, errorf(ReasonRoutingIncomplete, at,
+				"%q declares no reason; the justification is the whole point of recording the rule", *entry.Command)
+		}
+		rules = append(rules, RoutingRule{Command: *entry.Command, Reason: *entry.Reason})
+	}
+	return rules, nil
 }
 
 func applyProject(cfg *Root, raw rawRoot) error {

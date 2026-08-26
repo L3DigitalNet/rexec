@@ -112,6 +112,12 @@ const (
 	// escapes the workspace.
 	ReasonProjectPathUnsafe Reason = "config_project_path_unsafe"
 
+	// ReasonRoutingIncomplete means a [[routing.remote]] or [[routing.local]]
+	// rule omitted its command or its reason. The reason is required as
+	// strictly as the command: a rule that records only "run this remotely"
+	// preserves none of the knowledge the table exists to keep.
+	ReasonRoutingIncomplete Reason = "config_routing_incomplete"
+
 	// ReasonSyncPathUnsafe means a [sync].exclude entry is empty, absolute, or
 	// carries characters that would not survive as one rsync argument.
 	ReasonSyncPathUnsafe Reason = "config_sync_path_unsafe"
