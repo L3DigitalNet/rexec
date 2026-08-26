@@ -70,18 +70,19 @@ func remoteShellArg(remoteShell []string) string {
 // BuildArgs returns the complete argv for one push pass, from the executable
 // name through the source and destination operands.
 //
-// Excludes are emitted as one repeated --exclude= argument per pattern rather
-// than an --exclude-from file: rsync applies exclude rules in order, and keeping
-// them in argv means the effective policy is visible in any process listing or
-// verbose diagnostic instead of hidden in a temporary file whose lifetime would
-// have to be managed across the convergence loop.
+// Exclusion policy is emitted as one repeated --filter= argument per rule
+// rather than an --exclude-from file: rsync applies filter rules in order, and
+// keeping them in argv means the effective policy is visible in any process
+// listing or verbose diagnostic instead of hidden in a temporary file whose
+// lifetime would have to be managed across the convergence loop. [FilterRule]
+// owns why a rule is perishable or hiding rather than a plain exclude.
 //
 // remoteShell carries the effective SSH options (see [remoteShellArg]); an
 // empty slice selects rsync's own default, which is what a local transfer
 // needs. itemize adds --itemize-changes, whose report is the convergence
 // signal.
-func BuildArgs(rsyncPath, source, dest string, remoteShell, excludes []string, itemize bool) []string {
-	argv := make([]string, 0, len(excludes)+len(baseTransferFlags)+7)
+func BuildArgs(rsyncPath, source, dest string, remoteShell []string, rules []FilterRule, itemize bool) []string {
+	argv := make([]string, 0, len(rules)+len(baseTransferFlags)+7)
 	argv = append(argv, rsyncPath)
 	argv = append(argv, baseTransferFlags...)
 	argv = append(argv, secludedArgs)
@@ -91,8 +92,8 @@ func BuildArgs(rsyncPath, source, dest string, remoteShell, excludes []string, i
 	if itemize {
 		argv = append(argv, "--itemize-changes")
 	}
-	for _, pattern := range excludes {
-		argv = append(argv, "--exclude="+pattern)
+	for _, rule := range rules {
+		argv = append(argv, rule.Arg())
 	}
 	// "--" terminates option parsing so a repository path beginning with a
 	// hyphen cannot be read as a flag.

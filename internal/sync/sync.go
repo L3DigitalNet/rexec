@@ -12,7 +12,11 @@
 //     `.rexecignore`, while [BuildExcludes] is the v0.1 assembly the management
 //     subcommands still use. Both draw their non-overridable rules — including
 //     the linked worktrees nested inside the repository — from one seam, so
-//     `rexec run` and `rexec sync` cannot mirror different trees.
+//     `rexec run` and `rexec sync` cannot mirror different trees. What leaves
+//     is decided by the pattern list; how each pattern is enforced on the
+//     *receiver* is decided by its filter-rule kind in filter.go, and the two
+//     must not be conflated — an exclusion that also protects the worker's
+//     copy is what made the mirror unrepairable in issues #10 and #11.
 //   - Deletion semantics keep the mirror a mirror. Without --delete a file
 //     removed locally survives remotely and silently participates in the remote
 //     build (spec §9.6, AC-02).
@@ -156,16 +160,22 @@ type Syncer struct {
 	// RemoteWorktree is the absolute remote path of the execution mirror.
 	RemoteWorktree string
 
-	// Excludes are rsync exclude patterns in application order, normally the
+	// Excludes are the withheld patterns in application order, normally the
 	// result of [BuildRootExcludes] or [BuildExcludes]. Order is preserved
 	// because rsync applies the first matching rule.
+	//
+	// It stays a plain pattern list because it is also what `rexec help
+	// exclusions` and `rexec config show` render. The rule *kind* each pattern
+	// is transferred as is resolved in [Syncer.filterRules] from membership in
+	// NestedWorktrees, never from a pattern's spelling.
 	Excludes []string
 
 	// NestedWorktrees are the anchored patterns for the linked `git worktree`
 	// checkouts discovered under LocalRoot at construction, also present in
-	// Excludes. It is carried separately only so the command layer can report
-	// which nested worktrees were withheld; nothing in this package reads it,
-	// and Excludes remains the list rsync is built from.
+	// Excludes. Besides letting the command layer report what was withheld, it
+	// is the authority for which patterns transfer as hide rules rather than
+	// perishable excludes, and for the paths the pre-transfer purge removes
+	// from the mirror (issue #11; see filter.go and mirror.go).
 	NestedWorktrees []string
 
 	// MaxPasses bounds the convergence passes attempted after the initial
@@ -191,6 +201,20 @@ type Syncer struct {
 	// it. Hosted pulls fail closed when this callback is nil. Local-mode pulls
 	// perform the equivalent check directly on the local filesystem.
 	ResolveRemotePath ResolveRemotePathFunc
+
+	// RemoveRemote deletes root-relative paths from the mirror, in one round
+	// trip, on behalf of the nested-worktree purge and the divergence recovery
+	// (see mirror.go). root is the remote worktree and rels are validated,
+	// bounded, root-relative POSIX paths.
+	//
+	// Nil disables both, except in local mode where the Syncer removes the
+	// paths itself — the same asymmetry Pull uses for artifact resolution. A
+	// hosted Syncer whose caller has not wired the hook therefore behaves
+	// exactly as it did before recovery existed rather than failing closed:
+	// this is repair, and refusing to synchronize because repair is unavailable
+	// would turn a mirror that merely might diverge into a run that cannot
+	// start.
+	RemoveRemote func(ctx context.Context, root string, rels []string) error
 }
 
 // New builds a Syncer from merged configuration and resolved workspace paths.
@@ -345,16 +369,32 @@ func isPersistentPartial(itemize bool, code, itemized int) bool {
 // timestamp resolution — where it does not, every pass reports every file as
 // changed and rexec would never start a remote command at all.
 //
+// Two conditions can exhaust the budget and they are reported apart, because
+// their remedies are opposite: a local tree that keeps moving is an
+// *UnstableTreeError and calls for an exclude rule, while a mirror holding
+// content it cannot reconcile is a *MirrorError and calls for `rexec clean`.
+// mirror.go owns that distinction, the one recovery attempt Converge makes
+// before giving up, and the nested-worktree purge that runs before pass 1.
+//
 // It returns the total number of rsync invocations performed. The returned
 // error is an *UnstableTreeError (matching [ErrUnstableTree], and naming the
 // paths that were still moving) when the budget was exhausted while the tree
-// kept changing, an *RsyncError for a genuine rsync failure — including a
+// kept changing, a *MirrorError (matching [ErrMirrorDiverged]) when the paths
+// that kept the passes busy never changed locally, an *RsyncError for a genuine
+// rsync failure — including a
 // partial-transfer status that never cleared, reported with Persistent set so
 // the diagnostic does not blame a nonexistent editor race — or an error from
 // internal/exec when rsync could not be started or was cancelled: cases callers
 // must keep apart (spec §18.2 vs §18.3).
 func (s *Syncer) Converge(ctx context.Context) (int, error) {
 	passes := 0
+
+	// Step 0, before any transfer: drop the registered nested worktrees from
+	// the mirror. See purgeNestedWorktrees for why the filter rule alone cannot
+	// reach a copy that is already there.
+	if err := s.purgeNestedWorktrees(ctx); err != nil {
+		return passes, err
+	}
 
 	// The initial pass is not itemized: it is expected to transfer a lot, and
 	// its report would say nothing about stability anyway.
@@ -375,23 +415,84 @@ func (s *Syncer) Converge(ctx context.Context) (int, error) {
 	// that way has an error that outlives the churn, and reporting it as tree
 	// instability would hide the defect (spec §18.2).
 	partials := 0
+
+	// attempts is the budget counter and itemized the number of convergence
+	// passes actually run. They diverge by at most one: a pass that triggered a
+	// successful recovery is refunded, because the mirror it was judging no
+	// longer exists and charging the developer's pass budget for rexec's own
+	// repair would turn a repairable mirror into a failed run.
+	attempts, itemized := 0, 0
+	recovered, skipCompare := false, false
 	var last, prev passResult
-	for range budget {
-		prev = last
+	var lastSnap, prevSnap map[string]localRecord
+	var diverged []string
+
+	for attempts < budget {
+		attempts++
+		itemized++
+		prev, prevSnap = last, lastSnap
 		last, err = s.push(ctx, true /* itemize */)
 		passes++
 		if err != nil {
 			return passes, err
 		}
-		if !last.changed {
-			return passes, nil
-		}
 		if last.code == exitPartialTransfer {
 			partials++
 		}
+		lastSnap = s.snapshotLocal(last.paths, last.deleting)
+
+		// The pass right after a recovery re-transfers whatever was removed, so
+		// its report describes rexec's own repair rather than a mirror that will
+		// not converge. Comparing it against the pre-recovery pass would
+		// diagnose the repair as the defect.
+		var held []string
+		if skipCompare {
+			skipCompare = false
+		} else {
+			held = dedupePaths(stuckPaths(prevSnap, lastSnap, last.paths), last.undeletable)
+		}
+
+		// Recovery runs at most once per Converge, and it runs even when the
+		// pass is otherwise quiescent: an undeletable directory is reported with
+		// exit status 0 and no itemized entry, so returning success here would
+		// leave the mirror holding it with nothing left to notice it again.
+		if len(held) > 0 && !recovered && s.canRepairMirror() {
+			recovered = true
+			targets, withinBound := removableTargets(held)
+			if !withinBound {
+				// Too much of the mirror is diverged to repair in place, and a
+				// truncated `rm -rf` list would be a large destructive operation
+				// that still left the mirror broken (FR-026, D-012).
+				return passes, &MirrorError{Passes: itemized, Paths: dedupePaths(diverged, held)}
+			}
+			if len(targets) > 0 {
+				if rmErr := s.removeFromMirror(ctx, targets); rmErr != nil {
+					// Recovery is the only tool for this condition, so a failed
+					// removal cannot become success on a later pass; spending
+					// the rest of the budget would only delay the same
+					// diagnosis.
+					return passes, &MirrorError{
+						Passes:     itemized,
+						Paths:      dedupePaths(diverged, held),
+						RemovalErr: rmErr,
+					}
+				}
+				diverged = dedupePaths(diverged, held)
+				attempts--
+				skipCompare = true
+				continue
+			}
+		}
+		if !last.changed {
+			return passes, nil
+		}
+		diverged = dedupePaths(diverged, held)
 	}
-	if partials == budget {
+	if partials == itemized {
 		return passes, &RsyncError{Argv: last.argv, Code: last.code, Persistent: true}
+	}
+	if len(diverged) > 0 {
+		return passes, &MirrorError{Passes: itemized, Paths: diverged}
 	}
 	return passes, &UnstableTreeError{Passes: budget, Paths: dedupePaths(last.paths, prev.paths)}
 }
@@ -427,6 +528,16 @@ type passResult struct {
 
 	// paths are the entries the pass itemized, empty for an unitemized pass.
 	paths []string
+
+	// deleting is the subset of paths that were `*deleting` entries. Stuck
+	// detection needs it to read an absent local file as expected rather than
+	// as a vanished source; see localRecord.
+	deleting map[string]struct{}
+
+	// undeletable are the directories rsync reported it could not delete on
+	// this pass. They are not changes — the pass can report them with exit
+	// status 0 forever — but they are the mirror refusing to converge.
+	undeletable []string
 }
 
 // push performs a single rsync pass and reports whether it observed changes.
@@ -437,7 +548,7 @@ type passResult struct {
 // true, since its report is empty by construction and must never be mistaken
 // for stability.
 func (s *Syncer) push(ctx context.Context, itemize bool) (passResult, error) {
-	argv := BuildArgs(s.rsyncPath(), s.source(), s.destination(), s.RemoteShell, s.Excludes, itemize)
+	argv := BuildArgs(s.rsyncPath(), s.source(), s.destination(), s.RemoteShell, s.filterRules(), itemize)
 	out, code, err := s.run(ctx, exec.Cmd{Argv: argv, Stderr: s.Stderr})
 	if err != nil {
 		return passResult{}, fmt.Errorf("sync: rsync push: %w", err)
@@ -447,6 +558,8 @@ func (s *Syncer) push(ctx context.Context, itemize bool) (passResult, error) {
 	itemized := 0
 	if itemize {
 		res.paths = ItemizedPaths(out)
+		res.deleting = deletionPaths(out)
+		res.undeletable = UndeletablePaths(out)
 		itemized = CountItemizedChanges(out)
 	}
 	switch {
@@ -466,17 +579,30 @@ func (s *Syncer) push(ctx context.Context, itemize bool) (passResult, error) {
 
 // CountItemizedChanges counts the entries in an rsync --itemize-changes report.
 //
-// Without -v or --stats rsync writes nothing else to standard output, so every
-// non-blank line is one changed, deleted, or newly created entry. Counting
-// lines rather than parsing the eleven-character itemize flags is deliberate:
-// the flag vocabulary varies across rsync versions, and any line at all already
-// means the source was not quiescent.
+// Only itemize-shaped lines count, as decided by [isItemizeField]. rsync writes
+// free-text diagnostics to the same stream — "cannot delete non-empty
+// directory: pkg" is the one that matters — and counting every non-blank line
+// made such a line a permanent "change": the condition never clears, so every
+// permitted pass reported churn and the run failed as tree instability while
+// rsync was exiting 0 the whole time (issue #10). Those lines are parsed by
+// [UndeletablePaths] instead, where they name a repair target rather than
+// simulating a moving source.
+//
+// The count is still a count of lines and not a parse of the flag vocabulary,
+// which varies across rsync versions: any itemize entry at all already means
+// the transfer had work to do.
 func CountItemizedChanges(out string) int {
 	n := 0
 	for line := range strings.SplitSeq(out, "\n") {
-		if strings.TrimSpace(line) != "" {
-			n++
+		line = strings.TrimRight(line, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
 		}
+		field, _, ok := strings.Cut(line, " ")
+		if !ok || !isItemizeField(field) {
+			continue
+		}
+		n++
 	}
 	return n
 }
@@ -521,6 +647,29 @@ func ItemizedPaths(out string) []string {
 		}
 	}
 	return paths
+}
+
+// deletionPaths returns the set of paths reported with the `*deleting` prefix,
+// which is the one itemize entry whose local counterpart is expected to be
+// absent. Everything else in the report names a file rsync intends to send.
+func deletionPaths(out string) map[string]struct{} {
+	var deleted map[string]struct{}
+	for line := range strings.SplitSeq(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		field, rest, ok := strings.Cut(line, " ")
+		if !ok || !strings.HasPrefix(field, "*deleting") {
+			continue
+		}
+		path := strings.TrimLeft(rest, " ")
+		if path == "" {
+			continue
+		}
+		if deleted == nil {
+			deleted = make(map[string]struct{})
+		}
+		deleted[path] = struct{}{}
+	}
+	return deleted
 }
 
 // isItemizeField reports whether field has the shape of an rsync

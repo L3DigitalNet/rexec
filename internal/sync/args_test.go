@@ -9,10 +9,11 @@ import (
 func TestBuildArgsInitialPass(t *testing.T) {
 	t.Parallel()
 
-	got := BuildArgs("rsync", "/repo/", "worker:/remote/wt/", nil, []string{".git", "secrets/"}, false)
+	got := BuildArgs("rsync", "/repo/", "worker:/remote/wt/", nil,
+		FilterRules([]string{".git", "secrets/"}, nil), false)
 	want := []string{
 		"rsync", "-rlptD", "--delete", "--delete-delay", "-s",
-		"--exclude=.git", "--exclude=secrets/",
+		"--filter=-p .git", "--filter=-p secrets/",
 		"--", "/repo/", "worker:/remote/wt/",
 	}
 	if !slices.Equal(got, want) {
@@ -33,21 +34,72 @@ func TestBuildArgsItemizePass(t *testing.T) {
 	}
 }
 
-// Excludes are order-sensitive because rsync applies the first matching rule.
-func TestBuildArgsPreservesExcludeOrder(t *testing.T) {
+// Filter rules are order-sensitive because rsync applies the first matching
+// rule, and the hide rules for nested worktrees must sit exactly where their
+// patterns sat in the exclusion list rather than being grouped at either end.
+func TestBuildArgsPreservesFilterOrder(t *testing.T) {
 	t.Parallel()
 
-	excludes := []string{"a/", "b/", "c/", "a/"}
-	got := BuildArgs("rsync", "/s/", "/d/", nil, excludes, false)
+	excludes := []string{"a/", "/.claude/worktrees/leg", "c/", "a/"}
+	nested := []string{"/.claude/worktrees/leg"}
+	got := BuildArgs("rsync", "/s/", "/d/", nil, FilterRules(excludes, nested), false)
 
 	var seen []string
 	for _, arg := range got {
-		if len(arg) > len("--exclude=") && arg[:len("--exclude=")] == "--exclude=" {
-			seen = append(seen, arg[len("--exclude="):])
+		if rule, ok := strings.CutPrefix(arg, "--filter="); ok {
+			seen = append(seen, rule)
 		}
 	}
-	if !slices.Equal(seen, excludes) {
-		t.Errorf("exclude order\n got %q\nwant %q", seen, excludes)
+	want := []string{"-p a/", "H /.claude/worktrees/leg", "-p c/", "-p a/"}
+	if !slices.Equal(seen, want) {
+		t.Errorf("filter order\n got %q\nwant %q", seen, want)
+	}
+}
+
+// The rule kind comes from the nested-worktree list, never from the pattern's
+// spelling: an anchored pattern that is merely a configured exclusion stays a
+// perishable exclude, and a nested worktree stays hidden even next to an
+// identically shaped neighbour.
+func TestFilterRulesDeriveKindFromMembershipNotSpelling(t *testing.T) {
+	t.Parallel()
+
+	rules := FilterRules(
+		[]string{"/vendor", "/.claude/worktrees/leg-a", ".venv/"},
+		[]string{"/.claude/worktrees/leg-a"},
+	)
+	want := []FilterRule{
+		{Kind: KindPerishable, Pattern: "/vendor"},
+		{Kind: KindHide, Pattern: "/.claude/worktrees/leg-a"},
+		{Kind: KindPerishable, Pattern: ".venv/"},
+	}
+	if !slices.Equal(rules, want) {
+		t.Errorf("FilterRules\n got %+v\nwant %+v", rules, want)
+	}
+	if got := want[0].Arg(); got != "--filter=-p /vendor" {
+		t.Errorf("perishable Arg() = %q", got)
+	}
+	if got := want[1].Arg(); got != "--filter=H /.claude/worktrees/leg-a" {
+		t.Errorf("hide Arg() = %q", got)
+	}
+}
+
+// The Syncer resolves its own kinds from the two lists it carries, so a pass
+// never has to be told them separately.
+func TestSyncerFilterRulesMarkNestedWorktreesAsHidden(t *testing.T) {
+	t.Parallel()
+
+	s := &Syncer{
+		Excludes:        []string{".git", ".rexec/", "/.workflow/worktrees/leg-b"},
+		NestedWorktrees: []string{"/.workflow/worktrees/leg-b"},
+	}
+	got := s.filterRules()
+	want := []FilterRule{
+		{Kind: KindPerishable, Pattern: ".git"},
+		{Kind: KindPerishable, Pattern: ".rexec/"},
+		{Kind: KindHide, Pattern: "/.workflow/worktrees/leg-b"},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("filterRules\n got %+v\nwant %+v", got, want)
 	}
 }
 

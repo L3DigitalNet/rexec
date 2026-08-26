@@ -372,13 +372,18 @@ func TestConvergeUsesConfiguredExcludes(t *testing.T) {
 
 	f := &fakeRunner{passes: []pass{{}, {}}}
 	s := newSyncer(f, 3)
-	s.Excludes = []string{".git", "secrets/"}
+	s.Excludes = []string{".git", "secrets/", "/.claude/worktrees/leg"}
+	s.NestedWorktrees = []string{"/.claude/worktrees/leg"}
 	if _, err := s.Converge(t.Context()); err != nil {
 		t.Fatalf("Converge: %v", err)
 	}
 	for _, call := range f.calls {
-		if !slices.Contains(call, "--exclude=.git") || !slices.Contains(call, "--exclude=secrets/") {
-			t.Errorf("every pass must carry the excludes: %q", call)
+		for _, want := range []string{
+			"--filter=-p .git", "--filter=-p secrets/", "--filter=H /.claude/worktrees/leg",
+		} {
+			if !slices.Contains(call, want) {
+				t.Errorf("every pass must carry %q: %q", want, call)
+			}
 		}
 	}
 }

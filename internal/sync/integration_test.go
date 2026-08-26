@@ -467,3 +467,138 @@ func TestIntegrationNestedWorktreeIsNotMirrored(t *testing.T) {
 	mustExist(t, filepath.Join(remote, ".claude", "settings.json"))
 	mustNotExist(t, filepath.Join(remote, ".claude", "worktrees", "leg-a"))
 }
+
+// Issue #10 against the real rsync: a directory removed locally whose only
+// remaining mirror content is excluded must still be deleted from the mirror.
+//
+// With a plain --exclude rule the excluded cache is *protected* on the receiver,
+// so `pkg` never becomes empty: rsync prints "cannot delete non-empty
+// directory: pkg" on stdout and exits 0 on every pass, forever. The perishable
+// modifier drops that protection inside a directory being deleted, which is why
+// this converges without recovery — the hook must not be called.
+func TestIntegrationDeletesOrphanDirectoryHoldingExcludedContent(t *testing.T) {
+	t.Parallel()
+	requireRsync(t)
+
+	local, remote := tempRepo(t), t.TempDir()
+	writeFile(t, filepath.Join(local, "keep.txt"), "keep\n")
+	writeFile(t, filepath.Join(local, "pkg", "main.go"), "package pkg\n")
+
+	s := localSyncer(t, local, remote)
+	rm := &recorder{}
+	s.RemoveRemote = rm.remove
+	if _, err := s.Converge(t.Context()); err != nil {
+		t.Fatalf("first Converge: %v", err)
+	}
+	mustExist(t, filepath.Join(remote, "pkg", "main.go"))
+
+	// The cache is worker-generated: it exists only in the mirror, and it is
+	// excluded, so nothing local will ever delete it.
+	writeFile(t, filepath.Join(remote, "pkg", ".ruff_cache", "CACHEDIR.TAG"), "signature\n")
+	if err := os.RemoveAll(filepath.Join(local, "pkg")); err != nil {
+		t.Fatalf("remove local package: %v", err)
+	}
+
+	passes, err := s.Converge(t.Context())
+	if err != nil {
+		t.Fatalf("second Converge: %v", err)
+	}
+	if passes != 2 {
+		t.Errorf("passes = %d, want 2: the deletion must settle immediately", passes)
+	}
+	mustNotExist(t, filepath.Join(remote, "pkg"))
+	if rm.calls != 0 {
+		t.Errorf("recovery ran (%q); the filter rule alone must delete the orphan", rm.roots)
+	}
+	mustExist(t, filepath.Join(remote, "keep.txt"))
+}
+
+// Issue #11 against the real rsync: a nested worktree copy that reached the
+// mirror before the rule existed must be deleted, not preserved.
+//
+// The removal hook here records without removing, so the assertion is about the
+// hide rule: an exclude rule would protect the stale copy on the receiver
+// forever, while a hide rule withholds the worktree from the transfer and still
+// lets --delete reap what is already there.
+func TestIntegrationNestedWorktreeCopyIsDeletedFromTheMirror(t *testing.T) {
+	local, home := gitFixture(t)
+	git(t, home, local, "worktree", "add", "--quiet", "-b", "leg-h", ".claude/worktrees/leg-h")
+
+	remote := t.TempDir()
+	poison := filepath.Join(remote, ".claude", "worktrees", "leg-h", "poison.txt")
+	writeFile(t, poison, "mirrored before the rule existed\n")
+
+	excludes, err := BuildRootExcludes(local, config.SyncPolicy{})
+	if err != nil {
+		t.Fatalf("BuildRootExcludes: %v", err)
+	}
+	nested, err := NestedWorktreeExcludes(local)
+	if err != nil {
+		t.Fatalf("NestedWorktreeExcludes: %v", err)
+	}
+	rm := &recorder{}
+	s := &Syncer{
+		LocalRoot:       local,
+		RemoteWorktree:  remote,
+		Excludes:        excludes,
+		NestedWorktrees: nested,
+		MaxPasses:       3,
+		Stderr:          os.Stderr,
+		RemoveRemote:    rm.remove,
+	}
+	if _, err := s.Converge(t.Context()); err != nil {
+		t.Fatalf("Converge: %v", err)
+	}
+
+	mustNotExist(t, poison)
+	mustNotExist(t, filepath.Join(remote, ".claude", "worktrees", "leg-h"))
+	// The purge still ran, and it asked for the worktree by root-relative path
+	// with no anchoring slash: that is the contract the remote remover validates.
+	if rm.calls != 1 || !slices.Equal(rm.roots[0], []string{".claude/worktrees/leg-h"}) {
+		t.Errorf("purge = %q in %d calls, want one call naming the worktree", rm.roots, rm.calls)
+	}
+	// The nested worktree's own content was never sent: the mirror has the
+	// parent directory and nothing below it.
+	mustNotExist(t, filepath.Join(remote, ".claude", "worktrees", "leg-h", "after.txt"))
+}
+
+// The purge is what covers the case the hide rule cannot reach: when the
+// developer's own configuration excludes the worktree's parent directory, rsync
+// never descends into it, so a stale copy below it is invisible to --delete.
+// Local mode with no hook removes it directly, under the same containment check
+// the remote path uses.
+func TestIntegrationNestedWorktreePurgeReachesAnExcludedParent(t *testing.T) {
+	local, home := gitFixture(t)
+	git(t, home, local, "worktree", "add", "--quiet", "-b", "leg-p", ".claude/worktrees/leg-p")
+
+	remote := t.TempDir()
+	poison := filepath.Join(remote, ".claude", "worktrees", "leg-p", "poison.txt")
+	writeFile(t, poison, "mirrored before the rule existed\n")
+	// A sibling under the same excluded parent proves the purge is scoped to the
+	// registered worktree rather than deleting the excluded subtree wholesale.
+	sibling := filepath.Join(remote, ".claude", "settings.json")
+	writeFile(t, sibling, "{}\n")
+
+	excludes, err := BuildRootExcludes(local, config.SyncPolicy{Exclude: []string{".claude/"}})
+	if err != nil {
+		t.Fatalf("BuildRootExcludes: %v", err)
+	}
+	nested, err := NestedWorktreeExcludes(local)
+	if err != nil {
+		t.Fatalf("NestedWorktreeExcludes: %v", err)
+	}
+	s := &Syncer{
+		LocalRoot:       local,
+		RemoteWorktree:  remote,
+		Excludes:        excludes,
+		NestedWorktrees: nested,
+		MaxPasses:       3,
+		Stderr:          os.Stderr,
+	}
+	if _, err := s.Converge(t.Context()); err != nil {
+		t.Fatalf("Converge: %v", err)
+	}
+
+	mustNotExist(t, filepath.Join(remote, ".claude", "worktrees", "leg-p"))
+	mustExist(t, sibling)
+}

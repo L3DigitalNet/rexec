@@ -144,18 +144,93 @@ func (c *Client) RemoveUnderRoot(ctx context.Context, root, target string) error
 	return c.runControl(ctx, "remove", cmd)
 }
 
-// removeUnderRootScript runs on the remote host. A root that never existed is
-// already clean, while a dangling root symlink is deliberately not treated as
-// absent. realpath -m then supports a missing target below an existing root.
-const removeUnderRootScript = `if [ ! -e "$1" ] && [ ! -L "$1" ]; then exit 0; fi
+// RemoveManyUnderRoot deletes several targets, each of which must resolve
+// strictly below root, in a single round trip.
+//
+// It exists for the mirror repair in internal/sync, which discovers a small set
+// of paths the worker copy is holding on to and must remove them between two
+// rsync passes: one ssh connection per path would put the repair's cost in the
+// hands of whatever the mirror happened to accumulate.
+//
+// The guarantees are exactly [RemoveUnderRoot]'s, per target and in order: local
+// validation before any command string exists, remote realpath containment
+// against a resolved root, and one printed line per removal on the remote
+// stderr. The first target that fails containment aborts the rest, so a caller
+// cannot end up with a partially applied list it believes was fully validated.
+// An empty list makes no connection at all.
+func (c *Client) RemoveManyUnderRoot(ctx context.Context, root string, targets []string) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	if strings.ContainsAny(root, "\r\n") {
+		return &Error{
+			Kind: ClientFailure,
+			Op:   "remove",
+			Host: c.Host,
+			Err:  errors.New("remote removal paths must not contain newlines"),
+		}
+	}
+	validated := make([]string, 0, len(targets))
+	for _, target := range targets {
+		v, err := safety.ValidateUnderRoot(root, target)
+		if err != nil {
+			return &Error{Kind: ClientFailure, Op: "remove", Host: c.Host, Err: err}
+		}
+		if strings.ContainsAny(v, "\r\n") {
+			return &Error{
+				Kind: ClientFailure,
+				Op:   "remove",
+				Host: c.Host,
+				Err:  errors.New("remote removal paths must not contain newlines"),
+			}
+		}
+		validated = append(validated, v)
+	}
+
+	slog.Info("removing remote paths", "host", c.Host, "paths", validated)
+	argv := append([]string{"sh", "-c", removeManyUnderRootScript, "rexec-remove", root}, validated...)
+	return c.runControl(ctx, "remove", shell.QuoteCommand(argv))
+}
+
+// removeUnderRootPrelude resolves the root and is shared by both removal
+// scripts. A root that never existed is already clean, while a dangling root
+// symlink is deliberately not treated as absent.
+const removeUnderRootPrelude = `if [ ! -e "$1" ] && [ ! -L "$1" ]; then exit 0; fi
 root=$(realpath -e -- "$1") || exit 1
-target=$(realpath -m -- "$2") || exit 1
+`
+
+// removeUnderRootTarget validates and removes the target in "$2" against the
+// already-resolved "$root". realpath -m supports a missing target below an
+// existing root, so removing something already gone is a success.
+//
+// It is a fragment rather than a shell function so that both scripts run
+// byte-identical validation text: a divergence between the single- and
+// multi-target paths would be a containment check that exists in only one of
+// them.
+const removeUnderRootTarget = `target=$(realpath -m -- "$2") || exit 1
 case "$target" in
   "$root"/*) ;;
   *) printf 'rexec: refusing path outside %s: %s\n' "$root" "$target" >&2; exit 1 ;;
 esac
 printf 'rexec: removing %s\n' "$target" >&2
 rm -rf -- "$target"`
+
+// removeUnderRootScript runs on the remote host: root in $1, target in $2.
+const removeUnderRootScript = removeUnderRootPrelude + removeUnderRootTarget
+
+// removeManyUnderRootScript runs on the remote host: root in $1, targets in the
+// remaining positional parameters.
+//
+// `for arg in "$@"` expands the positional parameters once, before the first
+// iteration, so re-setting them inside the loop is safe — and it is what lets
+// the shared fragment above keep reading its target from "$2" instead of being
+// duplicated with a different parameter name. The loop aborts on the first
+// refusal, matching the single-target script's exit-on-refusal.
+const removeManyUnderRootScript = removeUnderRootPrelude + `shift
+for arg in "$@"; do
+  set -- "$root" "$arg"
+  ` + removeUnderRootTarget + ` || exit 1
+done`
 
 // ResolveUnderRoot returns target's canonical remote path after verifying that
 // both it and root exist and that the resolved target is strictly below the
