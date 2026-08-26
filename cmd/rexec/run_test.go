@@ -1581,3 +1581,160 @@ func TestTransportLossNeverRetriesTheCommand(t *testing.T) {
 		t.Errorf("record = %+v, want a completion-unknown outcome", rec)
 	}
 }
+
+// TestReportMissingToolShapes pins the wording of every exit-127 diagnostic
+// shape.
+//
+// The `mustNot` column is the worker guard restated per shape: whatever rexec
+// says about argv[0], it must never assert that argv[0] is the program that was
+// missing, because a 127 can come from a lookup made several levels inside a
+// program that ran perfectly well.
+func TestReportMissingToolShapes(t *testing.T) {
+	const worktree = "/w/ws/repo-abc/worktree"
+	paths := runPaths{workspace: "/w/ws/repo-abc", worktree: worktree, workDir: worktree}
+
+	probeAnswering := func(found bool) func(context.Context, string) (bool, error) {
+		return func(context.Context, string) (bool, error) { return found, nil }
+	}
+	probeFailing := func(context.Context, string) (bool, error) {
+		return false, errors.New("the probe exited 7")
+	}
+
+	for _, tc := range []struct {
+		name      string
+		tools     []config.Tool
+		argv      []string
+		shellMode bool
+		probe     toolProbe
+		want      []string
+		mustNot   []string
+	}{
+		{
+			name:  "mirror path present",
+			argv:  []string{".tools/bin/golangci-lint"},
+			probe: toolProbe{executable: probeAnswering(true)},
+			want: []string{
+				`rexec: checked ".tools/bin/golangci-lint": it names ` + worktree +
+					`/.tools/bin/golangci-lint inside the mirrored worktree on ` + fakeHost +
+					", where an executable file does exist, so the 127 came from a lookup the command made itself\n",
+			},
+			mustNot: []string{"was not found"},
+		},
+		{
+			name:  "mirror path absent",
+			argv:  []string{".tools/bin/golangci-lint"},
+			probe: toolProbe{executable: probeAnswering(false)},
+			want: []string{
+				`rexec: checked ".tools/bin/golangci-lint": it names ` + worktree +
+					`/.tools/bin/golangci-lint inside the mirrored worktree on ` + fakeHost +
+					", where no executable file exists\n",
+				"rexec: the mirror carries only what rexec synchronized from this checkout, so a repository-local build artifact has to be committed or produced on the worker\n",
+			},
+			mustNot: []string{"was not found"},
+		},
+		{
+			name:  "mirror path unverifiable",
+			argv:  []string{"./script"},
+			probe: toolProbe{executable: probeFailing},
+			want: []string{
+				`rexec: checked "./script": it names ` + worktree + `/script inside the mirrored worktree on ` + fakeHost +
+					", but rexec could not verify whether an executable file is there: the probe exited 7\n",
+			},
+			mustNot: []string{"was not found", "no executable file exists"},
+		},
+		{
+			name:  "absolute path absent claims nothing about the mirror",
+			argv:  []string{"/opt/tools/bin/shellcheck"},
+			probe: toolProbe{executable: probeAnswering(false)},
+			want: []string{
+				`rexec: checked "/opt/tools/bin/shellcheck": it names the absolute worker path /opt/tools/bin/shellcheck on ` +
+					fakeHost + ", where no executable file exists\n",
+			},
+			mustNot: []string{"mirror carries only"},
+		},
+		{
+			name:  "relative path escaping the mirror gets no existence claim",
+			argv:  []string{"../outside/bin/tool"},
+			probe: toolProbe{executable: probeAnswering(false)},
+			want: []string{
+				`rexec: checked "../outside/bin/tool": it is a relative path that leaves the mirrored worktree on ` +
+					fakeHost + ", so rexec cannot say what it resolves to there\n",
+			},
+			mustNot: []string{"no executable file exists"},
+		},
+		{
+			name:  "bare name declared in tools",
+			tools: []config.Tool{{Name: "go"}},
+			argv:  []string{"go"},
+			// A declared tool asks the worker nothing: a nil probe would panic
+			// if this branch ever started probing.
+			probe: toolProbe{},
+			want: []string{
+				"rexec: \"go\" is declared in [tools]; run `rexec doctor` to inspect the converged environment\n",
+			},
+			mustNot: []string{"was not found", "checked"},
+		},
+		{
+			name:  "bare name undeclared and absent from the worker PATH",
+			argv:  []string{"golangci-lint"},
+			probe: toolProbe{onPath: probeAnswering(false)},
+			want: []string{
+				`rexec: checked "golangci-lint": no [tools] entry declares it and it is not on the worker's default PATH on ` +
+					fakeHost + "; declaring it in [tools] is what makes a tool available to every rexec command\n",
+			},
+			mustNot: []string{"was not found"},
+		},
+		{
+			name:  "bare name undeclared but on the worker PATH",
+			argv:  []string{"jq"},
+			probe: toolProbe{onPath: probeAnswering(true)},
+			want: []string{
+				`rexec: checked "jq": no [tools] entry declares it, though a program of that name is on the worker's default PATH on ` +
+					fakeHost + "; an undeclared tool is whatever that worker happens to have, so declaring it in [tools] is what pins the version\n",
+			},
+			mustNot: []string{"was not found"},
+		},
+		{
+			name:  "bare name undeclared with an unverifiable PATH",
+			argv:  []string{"jq"},
+			probe: toolProbe{onPath: probeFailing},
+			want: []string{
+				`rexec: checked "jq": no [tools] entry declares it, and rexec could not check the worker's default PATH on ` +
+					fakeHost + ": the probe exited 7; declaring it in [tools] is what makes a tool available to every rexec command\n",
+			},
+			mustNot: []string{"is not on the worker's default PATH"},
+		},
+		{
+			name:      "shell mode says nothing about argv[0]",
+			argv:      []string{"sh", "-c", "golangci-lint run"},
+			shellMode: true,
+			probe:     toolProbe{},
+			mustNot:   []string{`"sh"`, "checked", "[tools]"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			output := captureStdio(t)
+			rc := &runContext{root: config.Root{
+				Remote: config.RemoteSection{Host: fakeHost},
+				Tools:  tc.tools,
+			}}
+
+			rc.reportMissingTool(context.Background(), tc.argv, tc.shellMode, paths, tc.probe)
+
+			_, stderr := output()
+			if !strings.Contains(stderr, "exited 127 on "+fakeHost) {
+				t.Errorf("stderr = %q, want the exit-127 header", stderr)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(stderr, want) {
+					t.Errorf("stderr = %q, want it to contain %q", stderr, want)
+				}
+			}
+			for _, forbidden := range tc.mustNot {
+				if strings.Contains(stderr, forbidden) {
+					t.Errorf("stderr = %q, must not contain %q", stderr, forbidden)
+				}
+			}
+		})
+	}
+}

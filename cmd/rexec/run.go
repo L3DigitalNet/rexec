@@ -392,7 +392,7 @@ func (rc *runContext) execute(
 	rec.observeCommandResult(code, "started")
 	rec.observeOutcome(reasonCommandExit)
 	if code == exitCommandNotFound {
-		rc.reportMissingTool(final, inv.opts.shellSet)
+		rc.reportMissingTool(ctx, final, inv.opts.shellSet, paths, rc.workerToolProbe())
 	}
 	return rc.pull(ctx, syncer, inv, code, rec)
 }
@@ -649,23 +649,192 @@ const exitCommandNotFound = 127
 // printed `"sh" was not found` while sh was the one program demonstrably
 // present, sending the operator after the wrong thing entirely.
 //
-// shellMode suppresses the declared-tool hint, because in shell mode argv[0] is
-// rexec's own `sh` wrapper rather than anything the caller named.
-func (rc *runContext) reportMissingTool(argv []string, shellMode bool) {
+// shellMode suppresses everything below the first line, because in shell mode
+// argv[0] is rexec's own `sh` wrapper rather than anything the caller named.
+//
+// Every statement about argv[0] is therefore framed as "rexec checked X" and
+// reports only what the worker answered: what rexec looked at, and what it
+// found there. That framing is what keeps the worker misreport impossible while
+// still naming something the operator can act on — the review found 6 of 30
+// exit-127 exemplars were repository-local build artifacts absent from the
+// mirror, a fact rexec can establish (review 2026-08-26, Finding 5).
+func (rc *runContext) reportMissingTool(
+	ctx context.Context,
+	argv []string,
+	shellMode bool,
+	paths runPaths,
+	probe toolProbe,
+) {
 	fmt.Fprintf(os.Stderr,
 		"rexec: the command exited 127 on %s; a shell reports that status when a program it tried to run could not be found\n",
 		rc.root.Remote.Host)
-	if shellMode || len(argv) == 0 {
+	if shellMode || len(argv) == 0 || argv[0] == "" {
 		return
 	}
-	name := commandBase(argv[0])
+	if strings.ContainsRune(argv[0], '/') {
+		rc.reportMissingPath(ctx, argv[0], paths, probe)
+		return
+	}
+	rc.reportMissingName(ctx, argv[0], probe)
+}
+
+// reportMissingPath describes a path-form argv[0] — the `.tools/bin/x` and
+// `./script` shapes — by resolving it the way the worker's shell would and
+// asking the worker whether an executable is actually there.
+//
+// A relative argv[0] resolves against the command's working directory, not the
+// mirror root, so --dir is honored here; only the containment statement is made
+// about the mirror. A path that leaves the mirror gets no existence claim at
+// all, because rexec knows nothing about what lives outside it.
+func (rc *runContext) reportMissingPath(ctx context.Context, argv0 string, paths runPaths, probe toolProbe) {
+	host := rc.root.Remote.Host
+	var target, where string
+	switch {
+	case path.IsAbs(argv0):
+		target = path.Clean(argv0)
+		where = fmt.Sprintf("the absolute worker path %s on %s", target, host)
+	default:
+		target = path.Join(paths.workDir, argv0)
+		if target != paths.worktree && !strings.HasPrefix(target, paths.worktree+"/") {
+			fmt.Fprintf(os.Stderr,
+				"rexec: checked %q: it is a relative path that leaves the mirrored worktree on %s, so rexec cannot say what it resolves to there\n",
+				argv0, host)
+			return
+		}
+		where = fmt.Sprintf("%s inside the mirrored worktree on %s", target, host)
+	}
+
+	found, err := probe.executable(ctx, target)
+	switch {
+	case err != nil:
+		fmt.Fprintf(os.Stderr,
+			"rexec: checked %q: it names %s, but rexec could not verify whether an executable file is there: %v\n",
+			argv0, where, err)
+	case found:
+		fmt.Fprintf(os.Stderr,
+			"rexec: checked %q: it names %s, where an executable file does exist, so the 127 came from a lookup the command made itself\n",
+			argv0, where)
+	default:
+		fmt.Fprintf(os.Stderr,
+			"rexec: checked %q: it names %s, where no executable file exists\n", argv0, where)
+		if !path.IsAbs(argv0) {
+			fmt.Fprint(os.Stderr,
+				"rexec: the mirror carries only what rexec synchronized from this checkout, so a repository-local build artifact has to be committed or produced on the worker\n")
+		}
+	}
+}
+
+// reportMissingName describes a bare-name argv[0], where [tools] is the remedy
+// rexec can point at.
+//
+// The declared case keeps its original hint and asks no question of the worker:
+// a declared tool that is still not found is a convergence problem, and
+// `rexec doctor` is the tool that inspects convergence. Only the undeclared
+// case probes, and its PATH answer describes the worker's default PATH — not
+// the activated PATH the command ran under, which no probe reconstructs.
+func (rc *runContext) reportMissingName(ctx context.Context, name string, probe toolProbe) {
+	host := rc.root.Remote.Host
 	for _, t := range rc.root.Tools {
 		if t.Name == name {
 			fmt.Fprintf(os.Stderr, "rexec: %q is declared in [tools]; run `rexec doctor` to inspect the converged environment\n", name)
 			return
 		}
 	}
+
+	found, err := probe.onPath(ctx, name)
+	switch {
+	case err != nil:
+		fmt.Fprintf(os.Stderr,
+			"rexec: checked %q: no [tools] entry declares it, and rexec could not check the worker's default PATH on %s: %v; declaring it in [tools] is what makes a tool available to every rexec command\n",
+			name, host, err)
+	case found:
+		fmt.Fprintf(os.Stderr,
+			"rexec: checked %q: no [tools] entry declares it, though a program of that name is on the worker's default PATH on %s; an undeclared tool is whatever that worker happens to have, so declaring it in [tools] is what pins the version\n",
+			name, host)
+	default:
+		fmt.Fprintf(os.Stderr,
+			"rexec: checked %q: no [tools] entry declares it and it is not on the worker's default PATH on %s; declaring it in [tools] is what makes a tool available to every rexec command\n",
+			name, host)
+	}
 }
+
+// toolProbe answers the two worker-side existence questions the exit-127
+// diagnostic can ask.
+//
+// It is a value rather than a method set so the diagnostic's wording can be
+// tested without a worker, and so every failure stays soft: an implementation
+// returns (false, nil) only when the worker positively answered "no". Any
+// unanswered question is a non-nil error, which the caller renders as "could
+// not verify" — a diagnostic printed after a failure must never become a
+// second failure.
+type toolProbe struct {
+	executable func(ctx context.Context, path string) (bool, error)
+	onPath     func(ctx context.Context, name string) (bool, error)
+}
+
+// toolProbeTimeout bounds the diagnostic's worker round trips. The probes run
+// only after a command already exited 127, so the cost is irrelevant, but an
+// unresponsive worker must not hold the process open past its own answer.
+const toolProbeTimeout = 15 * time.Second
+
+// workerToolProbe binds the diagnostic's questions to the live worker.
+func (rc *runContext) workerToolProbe() toolProbe {
+	return toolProbe{
+		executable: func(ctx context.Context, target string) (bool, error) {
+			return rc.probeTest(ctx, "probe-executable", probeExecutableScript, target)
+		},
+		onPath: func(ctx context.Context, name string) (bool, error) {
+			return rc.probeTest(ctx, "probe-path", probeOnPathScript, name)
+		},
+	}
+}
+
+// probeTest runs a shell predicate on the worker and maps its status onto a
+// three-way answer: yes, no, or unanswered.
+//
+// Only 0 and 1 are answers. Any other status — 127 from a worker without a
+// usable sh, a signal, the protocol's own control statuses — means the
+// predicate itself did not run to a verdict, so it becomes an error rather
+// than a false "absent" that would send the operator after the wrong thing.
+func (rc *runContext) probeTest(ctx context.Context, op, script, arg string) (bool, error) {
+	if rc.client == nil {
+		return false, errors.New("no worker connection")
+	}
+	ctx, cancel := context.WithTimeout(ctx, toolProbeTimeout)
+	defer cancel()
+
+	code, err := rc.client.RunControl(ctx, op, remote.Command{
+		Argv:   []string{"sh", "-c", script, "rexec-" + op, arg},
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	})
+	switch {
+	case err != nil:
+		return false, err
+	case code == 0:
+		return true, nil
+	case code == 1:
+		return false, nil
+	default:
+		return false, fmt.Errorf("the probe exited %d", code)
+	}
+}
+
+// The predicates run on the worker with the checked value as $1, never
+// interpolated into the script text, so a path or name containing shell
+// metacharacters stays one value (IR-003).
+//
+// probeOnPathScript deliberately reports the worker's *default* login PATH:
+// reproducing the activated PATH the command ran under would require replaying
+// the whole activation, and a wrong PATH answer is worse than a narrower one.
+const (
+	probeExecutableScript = `[ -x "$1" ]`
+	// A name beginning with a dash is refused rather than passed to
+	// `command -v`, which has no portable end-of-options marker and would read
+	// it as its own option — the answer would be about a flag, not the name.
+	probeOnPathScript = `case "$1" in -*) exit 2 ;; esac
+command -v "$1" >/dev/null 2>&1`
+)
 
 // effectiveWorkerCPUs reduces the worker's three concurrency sources to the one
 // count a command may assume (FR-018, SPEC-8T82 NFR-005).
