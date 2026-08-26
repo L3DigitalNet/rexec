@@ -97,6 +97,9 @@ type options struct {
 	cleanAll     bool
 	configRepo   bool
 	configForce  bool
+
+	historyLast int
+	historyJSON bool
 }
 
 // logLevel maps -v/-vv onto slog levels. The default is Warn so that an
@@ -138,7 +141,7 @@ type invocation struct {
 func (inv invocation) isRun() bool { return inv.sub == "" }
 
 // subcommands recognized by parse, in help order and used for error messages.
-var subcommands = []string{"setup", "doctor", "sync", "path", "clean", "config", "help", "version"}
+var subcommands = []string{"setup", "doctor", "sync", "path", "clean", "config", "help", "version", "status", "routing", "history"}
 
 // parse interprets a raw argument list. It performs no I/O, so every ambiguity
 // rule below is unit-testable.
@@ -258,7 +261,10 @@ func newSubcommandFlagSet(sub string, o *options) (*flag.FlagSet, bool) {
 	case "config":
 		fs.BoolVar(&o.configRepo, "repo", false, "write the repository configuration file")
 		fs.BoolVar(&o.configForce, "force", false, "overwrite an existing file")
-	case "doctor", "path", "help", "version":
+	case "history":
+		fs.IntVar(&o.historyLast, "last", 20, "number of newest history records to print")
+		fs.BoolVar(&o.historyJSON, "json", false, "emit the records as JSON lines")
+	case "doctor", "path", "help", "version", "status", "routing":
 	default:
 		return nil, false
 	}
@@ -362,6 +368,10 @@ func validateSubcommand(inv *invocation) error {
 		}
 		if _, ok := lookupTopic(inv.topic); !ok {
 			return usagef("unknown help topic %q (expected one of: %s)", inv.topic, strings.Join(topicNames(), ", "))
+		}
+	case "history":
+		if inv.opts.historyLast <= 0 {
+			return usagef("--last must be greater than 0 (got %d)", inv.opts.historyLast)
 		}
 	}
 	return nil
@@ -473,6 +483,9 @@ type targetOptions struct {
 	cleanCache   bool
 	cleanAll     bool
 	configForce  bool
+
+	historyLast int
+	historyJSON bool
 }
 
 // targetInvocation is one parsed target command line.
@@ -497,7 +510,7 @@ type targetInvocation struct {
 func (inv targetInvocation) isRun() bool { return inv.sub == "" }
 
 // targetSubcommands is the complete target subcommand inventory (IR-001).
-var targetSubcommands = []string{"setup", "doctor", "sync", "path", "clean", "config", "help", "version"}
+var targetSubcommands = []string{"setup", "doctor", "sync", "path", "clean", "config", "help", "version", "status", "routing", "history"}
 
 // removedFlags names each v0.1 option the hard cut deletes, with the guidance
 // its rejection must carry. They are matched before flag parsing so the error
@@ -556,7 +569,10 @@ func newTargetSubcommandFlagSet(sub string, o *targetOptions) (*flag.FlagSet, bo
 		fs.BoolVar(&o.noWait, "no-wait", false, "fail when the workspace is busy")
 	case "config":
 		fs.BoolVar(&o.configForce, "force", false, "replace an existing root configuration")
-	case "doctor", "path", "help", "version":
+	case "history":
+		fs.IntVar(&o.historyLast, "last", 20, "number of newest history records to print")
+		fs.BoolVar(&o.historyJSON, "json", false, "emit the records as JSON lines")
+	case "doctor", "path", "help", "version", "status", "routing":
 	default:
 		return nil, false
 	}
@@ -761,6 +777,10 @@ func validateTargetSubcommand(inv *targetInvocation) error {
 		}
 		if _, ok := lookupTopic(inv.topic); !ok {
 			return usagef("unknown help topic %q (expected one of: %s)", inv.topic, strings.Join(topicNames(), ", "))
+		}
+	case "history":
+		if inv.opts.historyLast <= 0 {
+			return usagef("--last must be greater than 0 (got %d)", inv.opts.historyLast)
 		}
 	}
 	return nil

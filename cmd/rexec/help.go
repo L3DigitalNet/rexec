@@ -198,6 +198,15 @@ SUBCOMMANDS
         Print this overview, or a deep dive on one topic; see TOPICS.
   version
         Print the rexec version and exit; identical to the --version flag.
+  status
+        Print the workspace identity, lock path, current lock holder (or free), and
+        the worker mirror path; read-only, exit 0.
+  routing
+        Print the repository's declared [routing] classification of remote and local
+        commands; descriptive only, exit 0.
+  history [--last N] [--json]
+        Print the newest N records from .rexec/history.jsonl, newest first; --json
+        emits the records as JSON lines; read-only, exit 0.
 
 OPTIONS
   --jobs N            Worker job count (N >= 1). Beats detection and [execution] jobs.
@@ -272,6 +281,9 @@ var subcommandHelp = map[string]string{
 	"config":  helpConfig,
 	"help":    helpHelp(),
 	"version": helpVersion,
+	"status":  helpStatus,
+	"routing": helpRouting,
+	"history": helpHistory,
 }
 
 func helpSetup() string {
@@ -406,6 +418,41 @@ that reaches for a subcommand instead of a flag. Output and exit status are iden
 either way.
 
   -v, -vv     Accepted everywhere for consistency; version itself logs nothing.
+`
+
+// helpStatus documents `rexec status --help`. Like helpDoctor and helpPath it
+// has no flags of its own, so it stays a plain const.
+const helpStatus = `usage: rexec status
+
+Print the workspace identity, the lock path, the current lock holder (or "free"), and
+the worker mirror path.
+
+  -v, -vv     Diagnostics on stderr at info and debug level.
+
+Read-only: it changes nothing on either machine and always exits 0.
+`
+
+// helpRouting documents `rexec routing --help`.
+const helpRouting = `usage: rexec routing
+
+Print the repository's declared [routing] classification of which commands run
+remotely and which run locally.
+
+  -v, -vv     Diagnostics on stderr at info and debug level.
+
+Descriptive only: it reports the declared classification and always exits 0.
+`
+
+// helpHistory documents `rexec history --help`.
+const helpHistory = `usage: rexec history [--last N] [--json]
+
+Print the newest N records from .rexec/history.jsonl, newest first.
+
+  --last N    Number of newest records to print; must be greater than 0 (default 20).
+  --json      Emit the records as JSON lines instead of the default rendering.
+  -v, -vv     Diagnostics on stderr at info and debug level.
+
+Read-only: it changes nothing on either machine and always exits 0.
 `
 
 func helpHelp() string {

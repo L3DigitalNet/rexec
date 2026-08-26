@@ -310,6 +310,18 @@ Prints the built-in manual on stdout. `rexec --help` and `rexec -h` print the sa
 
 Prints the version and exits; a subcommand alias of the `--version` flag with byte-identical output and exit status, for a caller that reaches for a subcommand instead of a flag.
 
+### `rexec status`
+
+Prints the workspace identity, the lock path, the current lock holder (or "free"), and the worker mirror path. Read-only: it changes nothing on either machine and always exits `0`.
+
+### `rexec routing`
+
+Prints the repository's declared `[routing]` classification of which commands run remotely and which run locally. Descriptive only: it always exits `0`.
+
+### `rexec history [--last N] [--json]`
+
+Prints the newest N records from `.rexec/history.jsonl`, newest first. `--last` selects how many records to print, must be greater than `0`, and defaults to `20`; `--json` emits the records as JSON lines instead of the default rendering. Read-only: it changes nothing on either machine and always exits `0`.
+
 ## ARTIFACT PULL
 
 Use `--pull PATH` (repeatable) to copy files or directories back from the worker workspace after the command completes, including after a non-zero command so diagnostic outputs can still return. For example:

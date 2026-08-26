@@ -109,6 +109,12 @@ func dispatch(ctx context.Context, inv targetInvocation) (int, error) {
 		// used the documented flag (review rec 8).
 		fmt.Println("rexec " + version)
 		return 0, nil
+	case "status":
+		return cmdStatus(ctx, inv)
+	case "routing":
+		return cmdRouting(ctx, inv)
+	case "history":
+		return cmdHistory(ctx, inv)
 	default:
 		// parseTarget rejects unknown subcommands; reaching here is a routing
 		// defect.

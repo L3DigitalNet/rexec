@@ -377,6 +377,24 @@ func TestTargetParserSubcommandInventory(t *testing.T) {
 		{args: []string{"config", "show"}, wantSub: "config", wantAction: "show"},
 		{args: []string{"help"}, wantSub: "help"},
 		{args: []string{"version"}, wantSub: "version"},
+		{args: []string{"status"}, wantSub: "status"},
+		{args: []string{"routing"}, wantSub: "routing"},
+		{args: []string{"history"}, wantSub: "history", check: func(t *testing.T, inv targetInvocation) {
+			if inv.opts.historyLast != 20 {
+				t.Errorf("history default --last = %d, want 20", inv.opts.historyLast)
+			}
+			if inv.opts.historyJSON {
+				t.Error("history default --json = true, want false")
+			}
+		}},
+		{args: []string{"history", "--last", "3", "--json"}, wantSub: "history", check: func(t *testing.T, inv targetInvocation) {
+			if inv.opts.historyLast != 3 {
+				t.Errorf("history --last 3 = %d, want 3", inv.opts.historyLast)
+			}
+			if !inv.opts.historyJSON {
+				t.Error("history --json did not set historyJSON")
+			}
+		}},
 	}
 
 	for _, tc := range cases {
