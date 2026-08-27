@@ -177,8 +177,9 @@ SUBCOMMANDS
         on Debian is the only package manager it drives; running commands works on any
         POSIX worker that satisfies the baseline.
   doctor
-        Run the environment checklist, printing [ok]/[fail]/[skip] lines and ending in
-        "ready". It reports a surviving user-level v0.1 file as present but inactive.
+        Run the environment checklist, printing [ok]/[warn]/[fail]/[skip] lines and ending
+        in "ready". A [warn] line is advisory and does not change the verdict or the exit
+        status. It reports a surviving user-level v0.1 file as present but inactive.
   sync [--no-wait]
         Converge the declared tools and synchronize the workspace without running a
         command.
@@ -321,7 +322,7 @@ Declare the baseline with rexec config init, and read it with rexec help config.
 
 const helpDoctor = `usage: rexec doctor [-v|-vv]
 
-Run the environment checklist and print one [ok], [fail] or [skip] line per check: local
+Run the environment checklist and print one [ok], [warn], [fail] or [skip] line per check: local
 git, rsync and ssh; the root configuration; connectivity and noninteractive authentication
 to the worker; the worker's baseline, store and layout schemas, its mise release and
 platform; the worker roots it reports; storage categories and free space; declared tools;
@@ -331,7 +332,9 @@ requirements; and whether the mirror carries git metadata, which it does only wh
 
   -v, -vv     Diagnostics on stderr at info and debug level.
 
-The report ends in "ready" and exit 0, or "not ready" and a non-zero exit. Nothing here
+The report ends in "ready" and exit 0, or "not ready" and a non-zero exit. A [warn] line
+is advisory capacity guidance — low free space or workspaces holding a large share of the
+worker volume — and leaves both the verdict and the exit status alone. Nothing here
 mutates anything, on either machine. A failed ssh or baseline check skips the checks that
 depend on it rather than reporting each of them as a separate failure.
 

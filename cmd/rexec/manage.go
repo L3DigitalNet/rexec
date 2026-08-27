@@ -617,6 +617,60 @@ func (r storageReport) orphans() []residueEntry {
 	return out
 }
 
+// Capacity advisory thresholds. These are compiled constants rather than
+// configuration keys because schema 1 rejects any key the specification does
+// not name, and a threshold is not worth a spec change: it is advisory only,
+// so a worker that trips it is still `ready` with exit 0.
+//
+// The headroom multiple is deliberately several times the mutation floor —
+// worker.MinFreeKiB is the point where shared-store work *aborts*, so a warning
+// arriving at the floor arrives too late to act on. Four times the floor
+// (20 GiB) leaves room for a full tool convergence plus a large mirror.
+//
+// The share threshold catches the opposite shape: a volume that is not yet
+// short of space but whose capacity has quietly become never-reclaimed
+// workspaces. Half the volume is the point where reclamation, not growth, is
+// the right answer.
+const (
+	capacityHeadroomMultiple = 4
+	capacityWorkspaceShare   = 0.5
+)
+
+// capacityWarnings returns the advisory capacity lines for this report, in
+// report order, or nil when the worker is comfortable.
+//
+// Each line names the number that triggered it, because the operator's next
+// decision is which repositories to clean, and a bare "running low" tells them
+// nothing about how much they must free. The remedies are the two reclaiming
+// commands: `rexec clean --all` per repository, and `rexec reclaim` for
+// workspaces no repository still claims.
+//
+// A zero total is treated as "nothing measurable" rather than 100% full: it
+// means the df probe produced no volume line, and a warning derived from an
+// absent measurement would be noise.
+func (r storageReport) capacityWarnings() []string {
+	var out []string
+	// worker.MinFreeKiB is an untyped constant, so the product needs the
+	// explicit int64 that the KiB fields are measured in.
+	headroom := int64(worker.MinFreeKiB * capacityHeadroomMultiple)
+	if r.freeKiB < headroom {
+		out = append(out, fmt.Sprintf(
+			"worker capacity is low: %s free is below the %s advisory headroom (%d× the %s shared-mutation "+
+				"floor); free space with `rexec clean --all` in repositories you are done with, or `rexec reclaim` "+
+				"for workspaces no repository still claims",
+			formatKiB(r.freeKiB), formatKiB(headroom), capacityHeadroomMultiple, formatKiB(worker.MinFreeKiB)))
+	}
+	if workspaces := r.sizes["workspaces"]; r.totalKiB > 0 &&
+		float64(workspaces) > float64(r.totalKiB)*capacityWorkspaceShare {
+		out = append(out, fmt.Sprintf(
+			"workspaces hold %s of the %s volume, above the %.0f%% advisory share; free space with "+
+				"`rexec clean --all` in repositories you are done with, or `rexec reclaim` for workspaces no "+
+				"repository still claims",
+			formatKiB(workspaces), formatKiB(r.totalKiB), capacityWorkspaceShare*100))
+	}
+	return out
+}
+
 func (r storageReport) liveOwned() int {
 	live := 0
 	for _, entry := range r.residue {
@@ -838,6 +892,13 @@ func (c *checklist) fail(format string, a ...any) {
 	c.write("[fail] %s\n", fmt.Sprintf(format, a...))
 }
 
+// warn reports guidance, not unreadiness: it deliberately leaves failed alone,
+// so a warned run still ends in "ready" with exit 0 (doctorVerdict reads only
+// failed). Anything that must change the command's status uses fail instead.
+func (c *checklist) warn(format string, a ...any) {
+	c.write("[warn] %s\n", fmt.Sprintf(format, a...))
+}
+
 func (c *checklist) skip(format string, a ...any) {
 	c.write("[skip] %s\n", fmt.Sprintf(format, a...))
 }
@@ -978,6 +1039,12 @@ func doctorStorage(ctx context.Context, rc *runContext, c *checklist, view worke
 		parts = append(parts, fmt.Sprintf("%s %s", category.name, formatKiB(report.sizes[category.name])))
 	}
 	c.ok("worker storage by owner: %s", strings.Join(parts, ", "))
+
+	// Emitted after both [ok] storage lines so the advisory follows the raw
+	// numbers it is derived from rather than preceding them.
+	for _, warning := range report.capacityWarnings() {
+		c.warn("%s", warning)
+	}
 
 	orphans := report.orphans()
 	switch {
