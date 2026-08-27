@@ -2,9 +2,8 @@
 
 ## Current environments
 
-- `laptop`: `rexec` v0.4.0, installed 2026-08-26; `bin/rexec` = the `rexec-v0.4.0-linux-amd64` release asset bytes.
-- Installed sha256: 26ecbe457a41a2ffd8414abaca07217402fc1bf295243747a8e0bad88a1139e2.
-- `~/.local/bin/rexec` symlink target is unchanged; `rexec version` reports v0.4.0; `sha256sum -c` against SHA256SUMS was OK.
+- `laptop`: source build `v0.4.0-7-grev-262`, installed 2026-08-27; `bin/rexec` sha256 `10a172f303793009dd536706f9a218459b290fa2f1fc75980ffc19a2d0853ec1`.
+- `~/.local/bin/rexec` symlink target is unchanged; the build from `rev-262` passed a live private-TMPDIR creation and removal probe.
 - Tag v0.4.0 = `rev-318`; release run 33002673900 (self-hosted, `make go-check` green), not draft.
 - Release also published `rexec-v0.4.0-darwin-arm64` (sha d7b079109acae3a61d429001861e69038deee853dcb575e48db03e51f077ad01), build-only per NFR-005.
 - Local Go 1.26.6 candidate (sha 6c56ccd3…) differs byte-wise from the runner's Go 1.26.5 build; installed bytes are the release asset.
@@ -42,6 +41,7 @@
   - Owned by operations `provision-toolchain.sh` § 7; also outside the rexec worker contract.
   - Ensures files created by remoted commands carry workstation-identical modes.
   - Debian's UPG relaxation to 0002 had broken mode-asserting suites (664 vs 644).
+- Worker addition 2026-08-27: `/tmp` is capped at 16 GiB; `tmpfiles` cleans abandoned `/tmp/rexec-*` contents after 1 day.
 - Release channel: self-hosted release workflow (`.github/workflows/release.yml`), through tag `v0.3.0` (run 31726939222).
 - Release channel (cont.): through tag `v0.4.0` (run 33002673900).
 - Rollback: prior v0.1.3 binary bytes and release sums captured; prior fleet configs Git-recoverable.
