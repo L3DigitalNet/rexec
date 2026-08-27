@@ -2,8 +2,7 @@
 
 ## Current snapshot
 
-- `rexec` v0.4.0 is cut 2026-08-26: schema-1 root config, remote-only lifecycle, exact-tool convergence with honest receipts; install recorded in `docs/handoff/deployed.md`.
-- Source build `v0.4.0-7-grev-262` is installed; each command owns private `/tmp/rexec-*` scratch removed on exit or cancellation.
+- `rexec` v0.4.1 is released and installed: each command owns private `/tmp/rexec-*` scratch removed on exit or cancellation.
 - All 28 fleet repositories migrated in the 2026-08-10 cutover; rollback assets retained.
 - The full CLI and failure matrix is live-verified on `rexec` (Debian 13, 40 CPUs), including provisioning, transport loss, logging, and cleanup.
 - Installed for use: `laptop` has `~/.local/bin/rexec` symlinked to this repo's `bin/rexec` (clone+symlink install model).
@@ -20,7 +19,7 @@
 - legacy tooling 5.24.0 is adopted with ADR 1.6, Markdown Tooling 1.15, Project Spec 1.9, CLI Documentation 1.6, and maintainer handoff 1.15.
 - The Go tooling lane uses Go 1.26.5, Make targets, golangci-lint 2.12.2, and govulncheck 1.6.0.
 - The format-3 plan `docs/plans/2026-08-09-rexec-v0-2.md` executed to completion (T1-T13, five live-discovered corrections).
-- Release evidence lives under `docs/evidence/rexec-v0.2/`; v0.4.0 release acceptance is recorded under `docs/evidence/rexec-v0.4/`.
+- Release evidence lives under `docs/evidence/`; v0.4.1 acceptance is recorded under `docs/evidence/rexec-v0.4.1/`.
 - A fleet usage review of 1,421 telemetry records and 4,468 agent invocations is published at `docs/reviews/2026-08-26-rexec-fleet-usage-review.md`.
 - The review's source defect (git-context aborting on rsync exit 24) and diagnostic gaps 1-5, 7 were fixed 2026-08-26.
 - Version-alias 8 was also fixed 2026-08-26; recs 6/13, 8's history reader, and 9-12 landed 2026-08-26 too (26 commits, `rev-285..rev-356`).
@@ -30,7 +29,7 @@
 - Remaining owner-decision item (fleet rollout of the new optional keys to the rest of the fleet) is tracked in `docs/TODO.md`.
 - Observed economics: 68.5% of completed invocations run under five seconds at a 4.7:1 transport-to-work ratio, while the top 1% consume 72.1% of remote execution time.
 - The worker runs the v0.2 worker baseline (pinned mise 2026.8.3, store-v1); rollback is the manifest-removal switch per the operations runbook.
-- `docs/usage.md` documents the CLI, migration, and coupled cutover/rollback; revised 2026-08-26 to name v0.4.0.
+- `docs/usage.md` documents the CLI, migration, and coupled cutover/rollback; revised 2026-08-27 to name v0.4.1.
 - Installed state at cutover: see `docs/handoff/deployed.md` for the current `~/.local/bin/rexec` version.
 - AC-32 Debian parity is live-verified (apt install of ccache on a Debian 13 target); all acceptance criteria now pass on live hardware.
 - Released review fixes harden SSH/config boundaries, canonical path containment, execution logs, cancellation, and concurrent logging.
