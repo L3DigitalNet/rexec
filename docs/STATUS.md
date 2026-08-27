@@ -3,6 +3,7 @@
 ## Current snapshot
 
 - `rexec` v0.4.0 is cut 2026-08-26: schema-1 root config, remote-only lifecycle, exact-tool convergence with honest receipts; install recorded in `docs/handoff/deployed.md`.
+- Source build `v0.4.0-7-grev-262` is installed; each command owns private `/tmp/rexec-*` scratch removed on exit or cancellation.
 - All 28 fleet repositories migrated in the 2026-08-10 cutover; rollback assets retained.
 - The full CLI and failure matrix is live-verified on `rexec` (Debian 13, 40 CPUs), including provisioning, transport loss, logging, and cleanup.
 - Installed for use: `laptop` has `~/.local/bin/rexec` symlinked to this repo's `bin/rexec` (clone+symlink install model).
