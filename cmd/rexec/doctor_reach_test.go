@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os/exec"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -50,11 +53,15 @@ func TestClassifyTailnetPeer(t *testing.T) {
 	stale := now.Add(-11 * time.Minute).UTC().Format(time.RFC3339)
 	zeroTime := "0001-01-01T00:00:00Z"
 
+	// host is the single candidate for most cases; hosts overrides it where
+	// the multi-candidate path (an ssh alias plus its resolved destination) is
+	// what is under test.
 	cases := []struct {
-		name string
-		raw  []byte
-		host string
-		want string
+		name  string
+		raw   []byte
+		host  string
+		hosts []string
+		want  string
 	}{
 		{
 			name: "offline peer reports its age",
@@ -118,11 +125,38 @@ func TestClassifyTailnetPeer(t *testing.T) {
 			host: "rexec",
 			want: "tailnet: host is not a tailnet peer",
 		},
+		{
+			// Codex review L11: a future handshake has a negative age, which
+			// the old comparison read as fresh and reported as a healthy
+			// datapath.
+			name: "future handshake refuses to judge the layer",
+			raw:  statusJSON(true, "198.51.100.7:63104", "hel", zeroTime, now.Add(90*time.Minute).UTC().Format(time.RFC3339)),
+			host: "rexec",
+			want: "tailnet: peer handshake time is in the future (clock skew?) — layer cannot be judged",
+		},
+		{
+			// Codex review M7: an ssh alias that resembles no tailnet name is
+			// matched through the destination `ssh -G` resolves it to.
+			name:  "resolved destination matches when the alias does not",
+			raw:   statusJSON(true, "", "hel", zeroTime, fresh),
+			hosts: []string{"build-worker", "192.0.2.42"},
+			want:  "tailnet: peer active via relay — ssh layer (sshd/host) is the suspect",
+		},
+		{
+			name:  "no candidate matching is still reported as absent",
+			raw:   statusJSON(true, "", "hel", zeroTime, fresh),
+			hosts: []string{"build-worker", "192.0.2.10"},
+			want:  "tailnet: host is not a tailnet peer",
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := classifyTailnetPeer(tc.raw, tc.host, now); got != tc.want {
+			hosts := tc.hosts
+			if hosts == nil {
+				hosts = []string{tc.host}
+			}
+			if got := classifyTailnetPeer(tc.raw, hosts, now); got != tc.want {
 				t.Fatalf("classifyTailnetPeer() = %q, want %q", got, tc.want)
 			}
 		})
@@ -132,7 +166,7 @@ func TestClassifyTailnetPeer(t *testing.T) {
 // Malformed input must not be reported as "not a tailnet peer": that claim
 // would send the operator to the tailnet admin console over a decoder bug.
 func TestClassifyTailnetPeerMalformed(t *testing.T) {
-	got := classifyTailnetPeer([]byte(`{"Peer": [`), "rexec", mustTime(t, fixtureNow))
+	got := classifyTailnetPeer([]byte(`{"Peer": [`), []string{"rexec"}, mustTime(t, fixtureNow))
 	if !strings.HasPrefix(got, "tailnet: status unavailable (") {
 		t.Fatalf("classifyTailnetPeer() = %q, want a status-unavailable clause", got)
 	}
@@ -233,5 +267,150 @@ func TestRelativeLastSeen(t *testing.T) {
 		if got := relativeLastSeen(tc.when, now); got != tc.want {
 			t.Errorf("relativeLastSeen(%s) = %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+// Fixture is trimmed real `ssh -G` output: the keyword/value line shape and
+// the leading `user`/`hostname` ordering are what the parser depends on.
+func TestParseSSHConfigHostname(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "alias resolves to a tailnet IP",
+			raw:  "user developer\nhostname 192.0.2.42\nport 22\naddressfamily any\n",
+			want: "192.0.2.42",
+		},
+		{
+			name: "first hostname wins",
+			raw:  "hostname worker.example\nhostname later.example\n",
+			want: "worker.example",
+		},
+		{
+			name: "keyword case is not significant",
+			raw:  "HostName worker.example\n",
+			want: "worker.example",
+		},
+		{
+			// No trailing newline: ssh -G always emits one, but a truncated
+			// read must not lose the value.
+			name: "final line without a newline is read",
+			raw:  "port 22\nhostname worker.example",
+			want: "worker.example",
+		},
+		{
+			name: "a keyword merely starting with hostname is not a match",
+			raw:  "hostkeyalias other.example\nhostbasedauthentication no\n",
+			want: "",
+		},
+		{
+			name: "empty output yields no hostname",
+			raw:  "",
+			want: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseSSHConfigHostname([]byte(tc.raw)); got != tc.want {
+				t.Fatalf("parseSSHConfigHostname() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// withResolveSSHHostname overrides the resolver seam (doctor_reach.go) for the
+// rest of the test.
+func withResolveSSHHostname(t *testing.T, fn func(context.Context, string) string) {
+	t.Helper()
+	previous := resolveSSHHostname
+	resolveSSHHostname = fn
+	t.Cleanup(func() { resolveSSHHostname = previous })
+}
+
+func TestHostCandidates(t *testing.T) {
+	cases := []struct {
+		name     string
+		host     string
+		resolved string
+		want     []string
+	}{
+		{
+			name:     "alias adds its resolved destination",
+			host:     "rexec",
+			resolved: "192.0.2.42",
+			want:     []string{"rexec", "192.0.2.42"},
+		},
+		{
+			// The overwhelmingly common case: remote.host is already the real
+			// destination and ssh echoes it back.
+			name:     "identical resolution is not duplicated",
+			host:     "worker.example",
+			resolved: "WORKER.EXAMPLE",
+			want:     []string{"worker.example"},
+		},
+		{
+			// Resolution failure must be invisible: the raw host alone is
+			// exactly the pre-M7 behaviour.
+			name:     "failed resolution leaves the raw host",
+			host:     "rexec",
+			resolved: "",
+			want:     []string{"rexec"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withResolveSSHHostname(t, func(_ context.Context, host string) string {
+				if host != tc.host {
+					t.Errorf("resolver called with %q, want %q", host, tc.host)
+				}
+				return tc.resolved
+			})
+			if got := hostCandidates(t.Context(), tc.host); !slices.Equal(got, tc.want) {
+				t.Fatalf("hostCandidates() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// sshConfigHostname must not attempt to run ssh when it is absent, and must
+// report no resolution rather than an error.
+func TestSSHConfigHostnameBinaryAbsent(t *testing.T) {
+	withLookPath(t, func(string) (string, error) {
+		return "", exec.ErrNotFound
+	})
+	if got := sshConfigHostname(t.Context(), "rexec"); got != "" {
+		t.Fatalf("sshConfigHostname() = %q, want empty", got)
+	}
+}
+
+// Codex review M6: the probe's deadline is only a real bound if a descendant
+// holding the inherited stdout pipe cannot keep Output() reading after the
+// kill. The helper backgrounds a long sleep that inherits stdout and then
+// exits, which is exactly the shape `tailscale status` takes when the daemon
+// forks; without process-group cancellation and WaitDelay this call blocks for
+// the sleep's full 300 seconds.
+func TestProbeOutputBoundedByDeadlineDespiteLingeringChild(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell helper")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+
+	done := make(chan time.Duration, 1)
+	go func() {
+		start := time.Now()
+		_, _ = probeOutput(ctx, "sh", "-c", "sleep 300 & sleep 60")
+		done <- time.Since(start)
+	}()
+
+	select {
+	case elapsed := <-done:
+		if elapsed > 2*time.Second {
+			t.Fatalf("probeOutput() returned after %v, want the deadline to bound it", elapsed)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("probeOutput() did not return: the deadline is not a bound")
 	}
 }

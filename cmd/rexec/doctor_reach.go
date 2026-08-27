@@ -33,17 +33,33 @@ import (
 //     propagates an error, because a diagnostic aid must not be able to break
 //     the diagnostic it decorates.
 
-// tailscaleStatusTimeout bounds the local `tailscale status --json` probe. The
-// operator is already waiting out an ssh timeout at this point, so the probe
-// gets a deadline far shorter than the preflight it is explaining rather than
-// the daemon's own (unbounded) patience.
-const tailscaleStatusTimeout = 5 * time.Second
+// diagnosisTimeout is the hard bound on everything this file does: the
+// `ssh -G` alias resolution and the `tailscale status --json` probe share one
+// deadline, so the clause can never add more than this to a failure line the
+// operator is already waiting out. Sharing rather than budgeting per probe is
+// what keeps the documented "bounded to 5 seconds" (docs/usage.md) literally
+// true; a slow resolver simply spends the tailscale probe's budget and the
+// clause degrades to "status unavailable".
+const diagnosisTimeout = 5 * time.Second
 
-// lookPath resolves the tailscale binary. It is a package-level seam purely so
-// tests can drive the "not installed" branch below without depending on the
-// test host's real PATH; production always runs it unmodified as
-// osexec.LookPath.
+// probeWaitDelay is the grace os/exec gets after cancellation before it closes
+// the probe's output plumbing. Without it a descendant that inherited the
+// stdout pipe can hold Output() open past the deadline; see
+// isolateProbeProcessGroup (doctor_probe_unix.go) for the other half of the
+// bound.
+const probeWaitDelay = time.Second
+
+// lookPath resolves a probe binary (tailscale, ssh). It is a package-level
+// seam purely so tests can drive the "not installed" branches below without
+// depending on the test host's real PATH; production always runs it unmodified
+// as osexec.LookPath.
 var lookPath = osexec.LookPath
+
+// resolveSSHHostname maps the configured host to the destination ssh would
+// actually dial. It is a seam so tests can exercise the candidate assembly
+// without an ssh binary or a real ~/.ssh/config; production is
+// sshConfigHostname.
+var resolveSSHHostname = sshConfigHostname
 
 // connectLevelMarkers are the lowercased ssh/OS phrases that mean no session
 // was ever established. They are matched against the whole error text because
@@ -131,38 +147,125 @@ func tailnetDiagnosis(ctx context.Context, host string) string {
 	if _, err := lookPath("tailscale"); err != nil {
 		return "tailnet: tailscale not installed"
 	}
-	ctx, cancel := context.WithTimeout(ctx, tailscaleStatusTimeout)
+	ctx, cancel := context.WithTimeout(ctx, diagnosisTimeout)
 	defer cancel()
+
+	// Resolve before probing: an exhausted deadline must fall through to the
+	// "status unavailable" clause rather than silently matching on the raw
+	// alias alone.
+	candidates := hostCandidates(ctx, host)
 
 	// `--json` is read-only and requires no elevation; combined output is
 	// discarded on failure in favour of the error, since the daemon prints its
 	// diagnostics on stderr and they can be multi-line.
-	raw, err := osexec.CommandContext(ctx, "tailscale", "status", "--json").Output()
+	raw, err := probeOutput(ctx, "tailscale", "status", "--json")
 	if err != nil {
 		return fmt.Sprintf("tailnet: status unavailable (%s)", firstLine(err.Error()))
 	}
-	return classifyTailnetPeer(raw, host, time.Now())
+	return classifyTailnetPeer(raw, candidates, time.Now())
+}
+
+// probeOutput runs a bounded, read-only probe and returns its stdout.
+//
+// The deadline in ctx is not by itself a bound on this call: os/exec's default
+// cancellation kills only the direct child, and Output() then keeps reading
+// the stdout pipe for as long as any descendant holds the write end (Codex
+// review M6). Process-group cancellation plus WaitDelay close both escapes, so
+// the caller's deadline is the real ceiling.
+func probeOutput(ctx context.Context, name string, args ...string) ([]byte, error) {
+	cmd := osexec.CommandContext(ctx, name, args...) // #nosec G204 -- name and args are literals at every call site.
+	isolateProbeProcessGroup(cmd)
+	cmd.WaitDelay = probeWaitDelay
+	return cmd.Output()
+}
+
+// hostCandidates returns every name the tailnet peer may legitimately be
+// matched against: the configured host as written, plus the destination
+// `ssh -G` says that host actually resolves to.
+//
+// remote.host is an ssh destination, so it is routinely an OpenSSH alias whose
+// text has nothing to do with any tailnet name (Codex review M7) — this
+// repository's own `rexec` alias matched only because the alias happened to
+// equal the MagicDNS label. Asking ssh for the effective hostname is the only
+// correct expansion, since Host/Match blocks, Hostname rewrites and includes
+// are ssh's private business. Resolution failure is not an error: the raw host
+// is always a candidate, so the worst case is the pre-existing behaviour.
+func hostCandidates(ctx context.Context, host string) []string {
+	candidates := []string{host}
+	resolved := resolveSSHHostname(ctx, host)
+	if resolved != "" && !strings.EqualFold(resolved, host) {
+		candidates = append(candidates, resolved)
+	}
+	return candidates
+}
+
+// sshConfigHostname reports the destination `ssh -G <host>` resolves host to,
+// or "" when ssh is absent, fails, or reports no hostname. It runs no network
+// I/O: `-G` prints the effective configuration and exits.
+func sshConfigHostname(ctx context.Context, host string) string {
+	if host == "" {
+		return ""
+	}
+	if _, err := lookPath("ssh"); err != nil {
+		return ""
+	}
+	// `--` keeps a host beginning with `-` from being read as a flag.
+	raw, err := probeOutput(ctx, "ssh", "-G", "--", host)
+	if err != nil {
+		return ""
+	}
+	return parseSSHConfigHostname(raw)
+}
+
+// parseSSHConfigHostname extracts the effective destination from `ssh -G`
+// output.
+//
+// The format is one lowercased keyword per line followed by its value. Only
+// the first `hostname` line is honoured, matching ssh's own first-obtained-
+// value rule; the keyword is compared case-insensitively because that is a
+// property of ssh_config parsing rather than of this output format, and the
+// cost of being wrong is falling back to the raw host.
+func parseSSHConfigHostname(raw []byte) string {
+	for line := range strings.Lines(string(raw)) {
+		keyword, value, found := strings.Cut(strings.TrimSpace(line), " ")
+		if !found || !strings.EqualFold(keyword, "hostname") {
+			continue
+		}
+		if value = strings.TrimSpace(value); value != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 // classifyTailnetPeer turns a `tailscale status --json` document into the
-// operator-facing clause for host.
+// operator-facing clause for the worker, which hosts names in the order
+// hostCandidates built them (configured host first, ssh-resolved destination
+// second); any one of them matching is the peer.
 //
 // It is pure so the whole decision table is testable from fixtures with no
 // tailnet and no network; `now` is a parameter for the same reason. Malformed
 // input is reported as unavailable status rather than as an absent peer,
 // because "this host is not on your tailnet" is a strong claim that a parse
 // failure does not support.
-func classifyTailnetPeer(raw []byte, host string, now time.Time) string {
+func classifyTailnetPeer(raw []byte, hosts []string, now time.Time) string {
 	var status tailnetStatus
 	if err := json.Unmarshal(raw, &status); err != nil {
 		return fmt.Sprintf("tailnet: status unavailable (%s)", firstLine(err.Error()))
 	}
 	for _, peer := range status.Peer {
-		if !peerMatchesHost(peer, host) {
+		if !peerMatchesAnyHost(peer, hosts) {
 			continue
 		}
 		if !peer.Online {
 			return fmt.Sprintf("tailnet: peer offline (last seen %s)", relativeLastSeen(peer.LastSeen, now))
+		}
+		// A handshake dated in the future makes every age below meaningless
+		// and would otherwise read as "0 seconds old", i.e. a healthy
+		// datapath, on a machine whose clock is simply wrong (Codex review
+		// L11). Refusing to judge is the only honest answer.
+		if peer.LastHandshake.After(now) {
+			return "tailnet: peer handshake time is in the future (clock skew?) — layer cannot be judged"
 		}
 		if peer.LastHandshake.IsZero() || now.Sub(peer.LastHandshake) > staleHandshake {
 			return fmt.Sprintf(
@@ -174,14 +277,27 @@ func classifyTailnetPeer(raw []byte, host string, now time.Time) string {
 	return "tailnet: host is not a tailnet peer"
 }
 
-// peerMatchesHost decides whether a peer is the configured worker.
+// peerMatchesAnyHost decides whether a peer is the configured worker under any
+// of its candidate names.
+func peerMatchesAnyHost(peer tailnetPeer, hosts []string) bool {
+	for _, host := range hosts {
+		if peerMatchesHost(peer, host) {
+			return true
+		}
+	}
+	return false
+}
+
+// peerMatchesHost decides whether a peer is the configured worker under one
+// candidate name.
 //
-// The configured host may be an ssh alias, a bare tailnet name or a tailnet
-// IP, and rexec never resolves it (the alias may only be meaningful to ssh's
-// own config). Matching is therefore textual on both shapes tailscale reports:
-// an exact IP, or the first DNSName label case-insensitively, which is what
-// MagicDNS shortnames and the usual matching alias both look like. A miss
-// costs only the weaker "not a tailnet peer" clause, never a wrong verdict.
+// A candidate may be an ssh alias, a bare tailnet name, a full MagicDNS name
+// or a tailnet IP. Matching is textual on both shapes tailscale reports: an
+// exact IP, or the first DNSName label case-insensitively, which is what
+// MagicDNS shortnames and a matching alias both look like. An alias that
+// resembles nothing in the tailnet is handled upstream by hostCandidates
+// asking ssh what it resolves to. A miss costs only the weaker "not a tailnet
+// peer" clause, never a wrong verdict.
 func peerMatchesHost(peer tailnetPeer, host string) bool {
 	host = strings.TrimSuffix(strings.TrimSpace(host), ".")
 	if host == "" {
@@ -232,12 +348,14 @@ func relativeLastSeen(lastSeen, now time.Time) string {
 // handshakePhrase describes an online peer's last WireGuard handshake. A zero
 // LastHandshake means no session was ever established with this peer, which
 // reads as an absence rather than an age.
+//
+// Callers must have rejected a future timestamp already (classifyTailnetPeer
+// emits its own clock-skew clause), so the age here is non-negative.
 func handshakePhrase(lastHandshake, now time.Time) string {
-	d := now.Sub(lastHandshake)
-	if lastHandshake.IsZero() || d < 0 {
+	if lastHandshake.IsZero() {
 		return "no handshake on record"
 	}
-	return "last handshake " + humanAge(d) + " ago"
+	return "last handshake " + humanAge(now.Sub(lastHandshake)) + " ago"
 }
 
 // humanAge renders a non-negative duration at one significant unit, because
