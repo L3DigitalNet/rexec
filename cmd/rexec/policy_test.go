@@ -254,7 +254,12 @@ func TestCommandEnv(t *testing.T) {
 		"REXEC_STATE":            "{remote_state}",
 		"OVERRIDDEN":             "from-config",
 	}}}
-	paths := runPaths{workspace: "/w/ws/repo-abc", worktree: "/w/ws/repo-abc/worktree", cache: "/w/cache"}
+	paths := runPaths{
+		workspace: "/w/ws/repo-abc",
+		worktree:  "/w/ws/repo-abc/worktree",
+		cache:     "/w/cache",
+		scratch:   "/w/ws/repo-abc/scratch",
+	}
 
 	env, err := rc.commandEnv(worker.Activation{}, paths, jobsDecision{Count: 24, ExportJobs: true}, []string{"OVERRIDDEN=from-flag", "EXTRA=1", "TMPDIR=/caller/tmp"})
 	if err != nil {
@@ -268,7 +273,10 @@ func TestCommandEnv(t *testing.T) {
 		"REXEC_STATE":            "/w/ws/repo-abc",
 		"OVERRIDDEN":             "from-flag",
 		"EXTRA":                  "1",
-		"TMPDIR":                 "/tmp/rexec-inv-1",
+		// Scratch is a sibling of the mirror inside the workspace, never
+		// worker /tmp: that root is tmpfs on the worker and filling it killed
+		// the container (GitHub #12).
+		"TMPDIR": "/w/ws/repo-abc/scratch/rexec-inv-1",
 	}
 	for name, value := range want {
 		if env[name] != value {
@@ -286,11 +294,12 @@ func TestCommandEnvOmitsJobsWhenUnknown(t *testing.T) {
 	t.Parallel()
 
 	rc := &runContext{invocationID: "inv-2"}
-	env, err := rc.commandEnv(worker.Activation{}, runPaths{}, jobsDecision{}, nil)
+	paths := runPaths{workspace: "/w/ws/repo-abc", scratch: "/w/ws/repo-abc/scratch"}
+	env, err := rc.commandEnv(worker.Activation{}, paths, jobsDecision{}, nil)
 	if err != nil {
 		t.Fatalf("commandEnv: %v", err)
 	}
-	if want := map[string]string{"TMPDIR": "/tmp/rexec-inv-2"}; !maps.Equal(env, want) {
+	if want := map[string]string{"TMPDIR": "/w/ws/repo-abc/scratch/rexec-inv-2"}; !maps.Equal(env, want) {
 		t.Errorf("env = %v, want %v", env, want)
 	}
 }

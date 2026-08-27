@@ -54,10 +54,20 @@ const (
 // named child rather than the root itself (SPEC-8T82 FR-010).
 const worktreeDirName = "worktree"
 
-// scratchRoot is host-ephemeral storage rather than workspace state: every run
-// removes its own child, and the worker's age-based /tmp cleanup can reclaim
-// contents left when SIGKILL or host loss prevents the shell trap from firing.
-const scratchRoot = "/tmp"
+// scratchDirName is the invocation-scratch parent inside the workspace root, a
+// sibling of the mirror. Each invocation owns one child of it, removed by the
+// wrapper's traps; a child left behind by SIGKILL or host loss is workspace
+// state, so `clean --cache` and `clean --all` reclaim it under the existing
+// sibling-state rule while a default `clean` (mirror only) keeps it.
+//
+// Rejected alternative: /tmp on the worker. It looks like the natural home for
+// scratch and self-cleans by age, but on the worker /tmp is a tmpfs, so command
+// scratch was charged to memory. On 2026-08-27 a runaway test suite wrote
+// ~27.6 GiB of tmpfs and the worker container was OOM group-killed mid-run
+// (GitHub #12) — a whole-host failure instead of the ENOSPC the command should
+// have seen. The workspace volume is disk-backed, which is the property being
+// bought here; do not move this back under /tmp, /dev/shm or /run.
+const scratchDirName = "scratch"
 
 // newWorkerTransport builds the protocol transport for a validated client.
 //
@@ -332,10 +342,15 @@ type runPaths struct {
 	worktree  string
 	workDir   string
 	cache     string
+
+	// scratch is the parent of this invocation's TMPDIR (see
+	// [scratchDirName]); the per-invocation child below it is named and
+	// created by the run wrapper, not here.
+	scratch string
 }
 
-// workerPaths places the mirror and the caller's working directory inside the
-// worker-reported workspace root.
+// workerPaths places the mirror, the caller's working directory and the
+// invocation scratch parent inside the worker-reported workspace root.
 //
 // relDir is required to stay inside the worktree. workspace.Discover only ever
 // produces a contained relative path, so a violation means an invariant broke
@@ -358,6 +373,7 @@ func workerPaths(a worker.Activation, relDir string) (runPaths, error) {
 		worktree:  worktree,
 		workDir:   path.Join(worktree, rel),
 		cache:     a.CacheDir,
+		scratch:   path.Join(a.WorkspaceDir, scratchDirName),
 	}, nil
 }
 
@@ -493,7 +509,7 @@ exit "$status"`
 ( printf '%s%s\n' "$1" "$pgid" )
 scratch=$2
 shift 2
-mkdir -m 700 -- "$scratch" || exit 70
+mkdir -p -m 700 -- "$scratch" || exit 70
 TMPDIR=$scratch
 export TMPDIR
 cleanup() {
@@ -519,6 +535,12 @@ exit "$status"`
 // with "$@" at both levels. The inner shell stays alive instead of exec'ing the
 // command so its EXIT and signal traps can remove the invocation-scoped TMPDIR;
 // the outer shell still propagates the requested command's status unchanged.
+//
+// scratch is the invocation's own directory under the workspace scratch parent
+// (see [scratchDirName]). The mkdir is -p because no earlier phase creates that
+// parent and `clean` may have removed it since the last run; -m still applies to
+// the invocation directory itself, which is the only component that must not be
+// group- or world-readable.
 func groupedArgv(argv []string, scratch string) []string {
 	wrapped := make([]string, 0, len(argv)+7)
 	wrapped = append(wrapped, "sh", "-c", runGroupScript, "rexec-run", runGroupLeaderScript, runGroupSentinel, scratch)
@@ -1184,7 +1206,7 @@ func (rc *runContext) commandEnv(a worker.Activation, paths runPaths, jobs jobsD
 	scoped := worker.Activation{PathEntries: a.PathEntries, WorkspaceDir: paths.workspace, CacheDir: paths.cache}
 	maps.Copy(env, scoped.ExpandEnv(rc.root.Env))
 	maps.Copy(env, envMap(forwarded))
-	env["TMPDIR"] = path.Join(scratchRoot, "rexec-"+rc.invocationID)
+	env["TMPDIR"] = path.Join(paths.scratch, "rexec-"+rc.invocationID)
 	return env, nil
 }
 

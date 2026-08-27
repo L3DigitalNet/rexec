@@ -1936,3 +1936,89 @@ func TestReportMissingToolShapes(t *testing.T) {
 		})
 	}
 }
+
+// The invocation scratch root lives on the workspace volume, never on the
+// worker's /tmp. The worker's /tmp is a tmpfs, so scratch written there was
+// charged to container memory and a runaway test suite OOM-killed the whole
+// worker container on 2026-08-27 (GitHub #12). This pins the placement that
+// makes the same runaway produce ENOSPC instead.
+func TestWorkerPathsPlacesScratchBesideTheMirror(t *testing.T) {
+	t.Parallel()
+
+	paths, err := workerPaths(worker.Activation{WorkspaceDir: "/srv/rexec/workspaces/repo-abc", CacheDir: "/srv/rexec/cache"}, "sub")
+	if err != nil {
+		t.Fatalf("workerPaths: %v", err)
+	}
+	if want := "/srv/rexec/workspaces/repo-abc/scratch"; paths.scratch != want {
+		t.Errorf("scratch = %q, want %q", paths.scratch, want)
+	}
+	if filepath.Dir(paths.scratch) != paths.workspace {
+		t.Errorf("scratch %q is not a child of the workspace %q", paths.scratch, paths.workspace)
+	}
+}
+
+// The scratch parent is workspace state that no earlier phase creates and that
+// `clean` may have removed, so the wrapper has to build the whole chain and
+// still leave nothing behind.
+func TestRunWrapperCreatesTheScratchParentAndRemovesTheInvocationDirectory(t *testing.T) {
+	workspace := t.TempDir()
+	scratchParent := filepath.Join(workspace, "scratch")
+	scratch := filepath.Join(scratchParent, "rexec-inv-1")
+	probe := filepath.Join(workspace, "seen")
+
+	argv := groupedArgv([]string{"sh", "-c", `printf '%s' "$TMPDIR" > "$0"; test -d "$TMPDIR"`, probe}, scratch)
+	cmd := exec.Command(argv[0], argv[1:]...) // #nosec G204 -- the argv is built by the code under test.
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("wrapped command failed: %v (output %q)", err, out)
+	}
+
+	seen, err := os.ReadFile(probe) // #nosec G304 -- path is this test's own temp directory.
+	if err != nil {
+		t.Fatalf("read observed TMPDIR: %v", err)
+	}
+	if string(seen) != scratch {
+		t.Errorf("command TMPDIR = %q, want %q", seen, scratch)
+	}
+	if _, err := os.Stat(scratch); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("invocation scratch directory = %v, want removed by the wrapper's trap", err)
+	}
+	mustExist(t, scratchParent, "the wrapper removed the shared scratch parent instead of its own directory")
+}
+
+// Scratch left behind by an untrapped termination is reclaimed by the same rule
+// as any other mutable state beside the mirror: `clean --cache` and `--all`
+// remove it, a default `clean` (mirror only) keeps it.
+func TestCleanVariantsTreatLeakedScratchAsWorkspaceState(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		args        []string
+		wantScratch bool
+	}{
+		{name: "default", args: []string{"clean"}, wantScratch: true},
+		{name: "cache", args: []string{"clean", "--cache"}},
+		{name: "all", args: []string{"clean", "--all"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newInproc(t)
+			p.rootConfig(t, "")
+			w := installFakeWorker(t)
+			workerDirs(t, w)
+			f := newCleanFixture(t, w)
+			leaked := filepath.Join(f.workspace, scratchDirName, "rexec-leaked")
+			if err := os.MkdirAll(leaked, 0o700); err != nil {
+				t.Fatalf("create leaked scratch: %v", err)
+			}
+
+			if code := run(tc.args); code != 0 {
+				stdout, stderr := p.output()
+				t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+			}
+
+			if tc.wantScratch {
+				mustExist(t, leaked, "default clean removed scratch, which is not the mirror")
+			} else {
+				mustBeGone(t, leaked, tc.name+" clean left leaked scratch behind")
+			}
+		})
+	}
+}
