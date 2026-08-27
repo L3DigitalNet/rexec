@@ -1036,7 +1036,8 @@ decision, so keep them opt-in per repository.
 
 [env] values reach the remote command only. Nothing from your local environment is
 forwarded implicitly; use --env NAME=value for a one-off, and never put a secret in a
-committed .rexec.toml.
+committed .rexec.toml. TMPDIR is reserved: rexec gives each command a private directory
+under /tmp and removes it when the command exits.
 
   rexec path           print this workspace's mirror path
   rexec clean          remove the mirror (rebuilt on the next run)

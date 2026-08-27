@@ -721,7 +721,8 @@ func TestCommandStdoutKeepsExactlyItsOwnBytes(t *testing.T) {
 // `setsid sh -c '<one simple command>'` reproduces the position exactly, because
 // a shell execs a lone simple command in -c form rather than forking for it.
 func TestRunWrapperKeepsCommandStatusUnderASessionLeader(t *testing.T) {
-	wrapped := shell.QuoteCommand(groupedArgv([]string{"sh", "-c", `printf 'out\n'; exit 7`}))
+	scratch := filepath.Join(t.TempDir(), "scratch")
+	wrapped := shell.QuoteCommand(groupedArgv([]string{"sh", "-c", `test -d "$TMPDIR"; printf 'out\n'; exit 7`}, scratch))
 
 	var out strings.Builder
 	preamble := &groupPreamble{dst: &out}
@@ -744,6 +745,9 @@ func TestRunWrapperKeepsCommandStatusUnderASessionLeader(t *testing.T) {
 	}
 	if preamble.groupID() <= 1 {
 		t.Errorf("reported process group = %d, want a real group", preamble.groupID())
+	}
+	if _, err := os.Stat(scratch); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("scratch directory after groupedArgv(..., %q) = %v, want removed", scratch, err)
 	}
 }
 
@@ -811,7 +815,9 @@ func TestCancellationAfterPossibleStartTerminatesTheProcessGroup(t *testing.T) {
 	p.rootConfig(t, "")
 	installFakeWorker(t)
 
-	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
+	testDir := t.TempDir()
+	pidFile := filepath.Join(testDir, "grandchild.pid")
+	tmpdirFile := filepath.Join(testDir, "tmpdir")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
@@ -821,7 +827,7 @@ func TestCancellationAfterPossibleStartTerminatesTheProcessGroup(t *testing.T) {
 
 	// The remote command forks a grandchild and waits: only a signal delivered
 	// to the whole process group reaches it.
-	expr := "sh -c 'sleep 30 & printf %s $! > " + pidFile + "; wait' "
+	expr := "sh -c 'printf %s \"$TMPDIR\" > " + tmpdirFile + "; sleep 30 & printf %s $! > " + pidFile + "; wait' "
 	code, err := cmdRunTarget(ctx, targetInvocation{
 		opts: targetOptions{shell: expr, shellSet: true, pull: []string{"dist"}},
 	})
@@ -836,6 +842,17 @@ func TestCancellationAfterPossibleStartTerminatesTheProcessGroup(t *testing.T) {
 	}
 	if pid := readPID(t, pidFile); pid > 0 && processAlive(pid) {
 		t.Errorf("remote process %d survived cancellation; the process group was not terminated", pid)
+	}
+	// #nosec G304 -- tmpdirFile is created under this test's private t.TempDir.
+	scratchBytes, readErr := os.ReadFile(tmpdirFile)
+	if readErr != nil {
+		t.Fatalf("read command TMPDIR: %v", readErr)
+	}
+	if scratch := string(scratchBytes); scratch == "" {
+		t.Error("command TMPDIR is empty, want invocation-scoped scratch")
+		// #nosec G703 -- scratch is rexec's own TMPDIR value, captured from the fake worker.
+	} else if _, statErr := os.Stat(scratch); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("scratch directory after cancellation = %v, want removed", statErr)
 	}
 	rec := onlyRecord(t, p)
 	if rec.Outcome != string(reasonCompletionUnknownCancelled) || rec.RemoteExecution != "possibly-started" {

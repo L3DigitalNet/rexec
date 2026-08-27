@@ -246,7 +246,7 @@ Every worker directory is reported by the worker and validated by the client, wh
 
 The workspace id is derived from the source hostname and the canonical path of the repository root, so separate clones and source machines never collide. The mirror is disposable. Everything shared lives outside every workspace, so no ordinary run and no `clean` variant can remove it.
 
-Configured `[env]` values reach only the remote command; nothing from the caller's local environment is forwarded implicitly. `{remote_state}` expands to this workspace's directory on the worker and `{remote_cache}` to the worker's shared download cache root, both after the worker reports its roots. Do not commit secrets in `.rexec.toml`; use `--env` for a one-off value.
+Configured `[env]` values reach only the remote command; nothing from the caller's local environment is forwarded implicitly. `{remote_state}` expands to this workspace's directory on the worker and `{remote_cache}` to the worker's shared download cache root, both after the worker reports its roots. `TMPDIR` is reserved: rexec assigns each command a private `/tmp/rexec-<invocation-id>` directory and removes it on normal exit or cancellation, while the worker's age-based cleanup covers an untrapped termination. Do not commit secrets in `.rexec.toml`; use `--env` for a one-off value.
 
 ## AUTOMATIC PARALLELISM
 
@@ -302,7 +302,7 @@ The pipeline is: validate configuration, validate worker compatibility, converge
 | --- | --- |
 | `--jobs N` | Worker job count (N >= 1); overrides detection and `[execution] jobs`. |
 | `--no-auto-parallel` | Export `REXEC_JOBS` but do not rewrite argv to inject a parallelism flag. |
-| `--env NAME=value` | Forward one environment entry to the remote command (repeatable). |
+| `--env NAME=value` | Forward one environment entry to the remote command (repeatable); `TMPDIR` remains rexec-owned. |
 | `--shell 'expr'` | Run `expr` through the worker's shell instead of an argv after `--`. |
 | `--pull path` | Copy a worker artifact back after execution (repeatable). `.git` and paths beneath it are always refused. |
 | `--no-wait` | Fail immediately when the workspace lock is held; valid for run, `sync`, and `clean`. |

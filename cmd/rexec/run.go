@@ -54,6 +54,11 @@ const (
 // named child rather than the root itself (SPEC-8T82 FR-010).
 const worktreeDirName = "worktree"
 
+// scratchRoot is host-ephemeral storage rather than workspace state: every run
+// removes its own child, and the worker's age-based /tmp cleanup can reclaim
+// contents left when SIGKILL or host loss prevents the shell trap from firing.
+const scratchRoot = "/tmp"
+
 // newWorkerTransport builds the protocol transport for a validated client.
 //
 // It is a variable so that the lifecycle tests can drive the whole phase
@@ -395,7 +400,7 @@ func (rc *runContext) execute(
 	code, runErr := rc.client.Run(ctx, remote.Command{
 		Dir:    paths.workDir,
 		Env:    env,
-		Argv:   groupedArgv(activated),
+		Argv:   groupedArgv(activated, env["TMPDIR"]),
 		Stdin:  os.Stdin,
 		Stdout: stdout,
 		Stderr: os.Stderr,
@@ -486,8 +491,24 @@ exit "$status"`
 
 	runGroupLeaderScript = `pgid=$$
 ( printf '%s%s\n' "$1" "$pgid" )
-shift
-exec "$@"`
+scratch=$2
+shift 2
+mkdir -m 700 -- "$scratch" || exit 70
+TMPDIR=$scratch
+export TMPDIR
+cleanup() {
+  status=$?
+  trap - EXIT HUP INT TERM
+  rm -rf -- "$scratch"
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+"$@"
+status=$?
+exit "$status"`
 )
 
 // groupedArgv wraps argv in the process-group reporter above.
@@ -495,11 +516,12 @@ exec "$@"`
 // setsid is baseline-guaranteed: the compatibility probe refuses a worker
 // without it (internal/worker, SPEC-8T82 FR-001). Argument boundaries survive
 // because argv arrives as separate operands and is passed on and re-executed
-// with "$@" at both levels, and stdin is untouched because neither shell
-// redirects it and the inner one execs the command in place.
-func groupedArgv(argv []string) []string {
-	wrapped := make([]string, 0, len(argv)+6)
-	wrapped = append(wrapped, "sh", "-c", runGroupScript, "rexec-run", runGroupLeaderScript, runGroupSentinel)
+// with "$@" at both levels. The inner shell stays alive instead of exec'ing the
+// command so its EXIT and signal traps can remove the invocation-scoped TMPDIR;
+// the outer shell still propagates the requested command's status unchanged.
+func groupedArgv(argv []string, scratch string) []string {
+	wrapped := make([]string, 0, len(argv)+7)
+	wrapped = append(wrapped, "sh", "-c", runGroupScript, "rexec-run", runGroupLeaderScript, runGroupSentinel, scratch)
 	return append(wrapped, argv...)
 }
 
@@ -1147,7 +1169,8 @@ func (rc *runContext) probeXdist(ctx context.Context, probe []string, activation
 
 // commandEnv assembles the remote environment: the effective job count, the
 // configured [env] entries with their worker-reported placeholders expanded,
-// and finally the caller's --env forwarding, which wins over configuration.
+// and the caller's --env forwarding. TMPDIR is applied last because its
+// invocation-scoped lifecycle is owned by rexec rather than repository input.
 //
 // Nothing from the local process environment is forwarded implicitly, so a
 // secret in the caller's shell never reaches the worker (NFR-004).
@@ -1161,6 +1184,7 @@ func (rc *runContext) commandEnv(a worker.Activation, paths runPaths, jobs jobsD
 	scoped := worker.Activation{PathEntries: a.PathEntries, WorkspaceDir: paths.workspace, CacheDir: paths.cache}
 	maps.Copy(env, scoped.ExpandEnv(rc.root.Env))
 	maps.Copy(env, envMap(forwarded))
+	env["TMPDIR"] = path.Join(scratchRoot, "rexec-"+rc.invocationID)
 	return env, nil
 }
 

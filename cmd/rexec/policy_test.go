@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"syscall"
@@ -247,7 +248,7 @@ func TestXdistProbeArgv(t *testing.T) {
 func TestCommandEnv(t *testing.T) {
 	t.Parallel()
 
-	rc := &runContext{root: config.Root{Env: map[string]string{
+	rc := &runContext{invocationID: "inv-1", root: config.Root{Env: map[string]string{
 		"UV_CACHE_DIR":           "{remote_cache}/uv",
 		"UV_PROJECT_ENVIRONMENT": "{remote_cache}/python-env",
 		"REXEC_STATE":            "{remote_state}",
@@ -255,7 +256,7 @@ func TestCommandEnv(t *testing.T) {
 	}}}
 	paths := runPaths{workspace: "/w/ws/repo-abc", worktree: "/w/ws/repo-abc/worktree", cache: "/w/cache"}
 
-	env, err := rc.commandEnv(worker.Activation{}, paths, jobsDecision{Count: 24, ExportJobs: true}, []string{"OVERRIDDEN=from-flag", "EXTRA=1"})
+	env, err := rc.commandEnv(worker.Activation{}, paths, jobsDecision{Count: 24, ExportJobs: true}, []string{"OVERRIDDEN=from-flag", "EXTRA=1", "TMPDIR=/caller/tmp"})
 	if err != nil {
 		t.Fatalf("commandEnv: %v", err)
 	}
@@ -267,6 +268,7 @@ func TestCommandEnv(t *testing.T) {
 		"REXEC_STATE":            "/w/ws/repo-abc",
 		"OVERRIDDEN":             "from-flag",
 		"EXTRA":                  "1",
+		"TMPDIR":                 "/tmp/rexec-inv-1",
 	}
 	for name, value := range want {
 		if env[name] != value {
@@ -283,13 +285,13 @@ func TestCommandEnv(t *testing.T) {
 func TestCommandEnvOmitsJobsWhenUnknown(t *testing.T) {
 	t.Parallel()
 
-	rc := &runContext{}
+	rc := &runContext{invocationID: "inv-2"}
 	env, err := rc.commandEnv(worker.Activation{}, runPaths{}, jobsDecision{}, nil)
 	if err != nil {
 		t.Fatalf("commandEnv: %v", err)
 	}
-	if len(env) != 0 {
-		t.Errorf("env = %v, want it empty", env)
+	if want := map[string]string{"TMPDIR": "/tmp/rexec-inv-2"}; !maps.Equal(env, want) {
+		t.Errorf("env = %v, want %v", env, want)
 	}
 }
 
