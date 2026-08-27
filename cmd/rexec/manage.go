@@ -959,7 +959,11 @@ func doctorChecks(ctx context.Context, rc *runContext, c *checklist, rec *runRec
 	preflightErr := rc.client.Preflight(ctx)
 	rec.observePreflight(time.Since(preflightStart))
 	if preflightErr != nil {
-		c.fail("worker %s reachable: %v", rc.root.Remote.Host, preflightErr)
+		// The tailnet suffix is diagnosis only (see doctor_reach.go): it names
+		// the layer to investigate and is empty for non-connect-level
+		// failures, so the check's [fail] verdict and text are unchanged.
+		c.fail("worker %s reachable: %v%s", rc.root.Remote.Host, preflightErr,
+			tailnetNote(ctx, rc.root.Remote.Host, preflightErr))
 		c.skip("remaining worker checks (no usable ssh connection to %s)", rc.root.Remote.Host)
 		return
 	}
