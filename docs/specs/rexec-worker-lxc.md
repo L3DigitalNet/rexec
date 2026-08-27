@@ -26,6 +26,7 @@ related:
 | 0.1 | 2026-08-09 | Codex | Initial formal worker specification derived from the approved LXC toolchain design and live worker inventory. |
 | 0.2 | 2026-08-10 | Codex | Pin mise v2026.8.3, align the client/worker tool declaration grammar, and close the worker-owned compatibility decision. |
 | 0.3 | 2026-08-10 | Codex | Define the client-driven transaction executor, integrity tiers, lock liveness, baseline ownership, schema migration, capacity, and rollout compatibility. |
+| 0.4 | 2026-08-27 | Claude Code | Add the `doctor` capacity advisory (FR-017) that warns on low free space or a workspace-heavy volume without changing the verdict, and move invocation scratch off `/tmp` onto the workspace volume (FR-018), the root cause of the 2026-08-27 worker OOM group-kill (GitHub #12). §17.3 names the requirement-level tests for both. |
 
 This specification is living until approved. Together with [SPEC-IUFN](rexec-tool.md), it fully supersedes the former single-file remote execution specification.
 
@@ -153,6 +154,8 @@ The worker remains a long-lived, warm, agentless worker. Its maintained baseline
 | FR-014 | The worker baseline shall be reconstructable from maintained owning documentation and pinned inputs without relying on undocumented manual version choices. | Rebuilds must not drift. | A recovery rehearsal on a clean compatible LXC reaches the baseline and passes the same health checks. | Must |
 | FR-015 | Explicit setup shall reclaim inactive install residue only after the kernel mutation lock is acquired and metadata plus process-start checks prove no live owner; doctor/check report residue without removing it. | Failed installs must not grow without ownership while automatic tool/cache GC remains deferred. | Orphan residue is removed during setup, live-owner state is preserved, and ordinary execution/check/doctor never deletes residue. | Must |
 | FR-016 | Store/receipt schema changes shall use a new schema-versioned root. Prior-schema receipts are never interpreted as current: an incompatible client rejects them and a target client reinstalls into the new root. Candidate writes never mutate the prior root; rollback restores the prior baseline and ignores the candidate root, which remains until separately approved cleanup. | Schema evolution and rollback must not corrupt reusable state. | Golden old/new fixtures reject cross-schema reuse; candidate apply/rollback leaves prior receipts byte-identical and functional. | Must |
+| FR-017 | `rexec doctor` shall emit an advisory `[warn]` line when reported free space on the worker volume falls below four times the FR-013 5 GiB shared-mutation floor (20 GiB), or when workspaces hold more than half of the volume's total size. Each line names the number that triggered it and the reclaiming remedies (`rexec clean --all` per repository; `rexec reclaim` for workspaces no repository still claims). A `[warn]` line is advisory only: it never changes the verdict or the exit status. | Operators need a signal before free space reaches the FR-013 abort floor, without turning capacity guidance into a second verdict. | A worker below the headroom threshold, and a worker whose workspaces exceed the share threshold, each print `[warn]` naming the triggering number and both remedies; a run that trips either or both still ends `ready` with exit `0`; a worker comfortable on both measures emits neither line. | Should |
+| FR-018 | Invocation scratch (`TMPDIR` for the remote command) shall live at `<workspace>/scratch/rexec-<invocation-id>`, a sibling of the mirror on the worker-reported workspace volume, and never on `/tmp` or another tmpfs. The wrapper creates the directory with `mkdir -p` and its existing EXIT/signal traps remove it; a directory a trap could not remove is workspace state reclaimed by `clean --cache` or `clean --all`, while the default `clean` variant leaves it. | Worker-provisioned `/tmp` is a tmpfs backed by container memory, so command scratch charged against it competes with the container's memory cgroup rather than disk capacity; a runaway command's temporary output can OOM-kill the worker container instead of hitting ENOSPC. | A command's `TMPDIR` resolves under the workspace volume, not `/tmp`; the directory exists for the command's duration and is removed on normal exit and on a caught signal; a directory a trap missed survives default `clean` and is removed by `clean --cache` and `clean --all`. | Must |
 
 ### 7.2 Non-Functional Requirements
 
@@ -405,6 +408,8 @@ SSH credential material remains in OpenSSH-owned locations and is never stored i
 | FR-014 | Clean compatible LXC recovery rehearsal | Not Started |
 | FR-015 | Live-owner versus orphan residue reporting/reclamation | Not Started |
 | FR-016 | Old/new store schema isolation and rollback | Not Started |
+| FR-017 | Headroom and workspace-share threshold cases, and the warn-does-not-change-verdict case: `TestCapacityWarnings` and `TestChecklistWarnKeepsVerdictReady` (`cmd/rexec/doctor_storage_test.go`) | Recorded |
+| FR-018 | Scratch placement, creation/removal, and clean-variant residue cases: `TestWorkerPathsPlacesScratchBesideTheMirror`, `TestRunWrapperCreatesTheScratchParentAndRemovesTheInvocationDirectory`, and `TestCleanVariantsTreatLeakedScratchAsWorkspaceState` (`cmd/rexec/run_test.go`); the workspace-directory removal `--all` relies on is pinned by `TestCleanAllRemovesTheWorkspaceDirectoryItself` (`cmd/rexec/clean_test.go`) | Recorded |
 | NFR-001 | Cross-owner containment, traversal, and symlink cases | Not Started |
 | NFR-002 | Interruption/timeout idempotency matrix | Not Started |
 | NFR-003 | Warm activation bypasses held mutation lock | Not Started |
@@ -543,7 +548,7 @@ Not applicable: integrated fleet acceptance in MS-4 includes the required operat
 | --- | --- | --- | --- | --- | --- | --- |
 | OQ-001 | Which exact mise release is the initial compatibility pin? | Pin immutable mise v2026.8.3 and its bundled core/registry grammar. | No | Owner | MS-0 | Answered |
 | OQ-002 | Should the root volume grow before cutover? | Keep the current allocation unless acceptance measurements justify expansion; capacity is independently expandable. | No | Infrastructure owner | MS-3 | Open |
-| OQ-003 | What measured pressure should trigger future cleanup policy design? | No automatic GC in this release. | No | Owner | Post-release | Deferred |
+| OQ-003 | What measured pressure should trigger future cleanup policy design? | No automatic GC in this release; FR-017's compiled `doctor` thresholds are an operator-facing advisory trigger, not the automatic policy this question asks about. | No | Owner | Post-release | Deferred |
 
 ## Deviations Log
 

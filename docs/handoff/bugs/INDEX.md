@@ -11,3 +11,4 @@
 | 007 | client-failure-evidence-was-overwritten | Exit-21 reasons were absent and later runs replaced diagnostics |
 | 008 | git-context-treated-rsync-refs-churn-as-fatal | Concurrent ref deletion aborted an unrelated remote gate |
 | 009 | mirror-exclude-rules-protected-content-from-delete | rsync excludes protected stale receiver content from `--delete` (#9/#10/#11) |
+| 010 | tmp-tmpfs-scratch-oom-killed-worker | `/tmp` tmpfs scratch OOM-killed worker; scratch moved to the workspace volume (#12) |

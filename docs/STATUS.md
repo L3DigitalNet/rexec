@@ -2,7 +2,7 @@
 
 ## Current snapshot
 
-- `rexec` v0.4.1 is released and installed: each command owns private `/tmp/rexec-*` scratch removed on exit or cancellation.
+- `rexec` v0.4.1 is released and installed: each command owns private `/tmp/rexec-*` scratch removed on exit or cancellation. Since `rev-061` (unreleased on main), that scratch lives at `<workspace>/scratch/rexec-<invocation-id>` on the workspace volume instead, because `/tmp` is a tmpfs that charged worker scratch to the container's memory cgroup and OOM-killed worker (GitHub #12); `clean --cache`/`--all` now reclaim a leaked directory.
 - All 28 fleet repositories migrated in the 2026-08-10 cutover; rollback assets retained.
 - The full CLI and failure matrix is live-verified on `rexec` (Debian 13, 40 CPUs), including provisioning, transport loss, logging, and cleanup.
 - Installed for use: `laptop` has `~/.local/bin/rexec` symlinked to this repo's `bin/rexec` (clone+symlink install model).
