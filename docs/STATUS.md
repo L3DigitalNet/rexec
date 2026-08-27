@@ -16,7 +16,7 @@
 - Documented policy flags and exit codes remain part of the CLI contract; see `docs/usage.md`.
 - Repo-local logs use rotating `history.jsonl` plus append-only correlated `diagnostics.log`; records include phases, reasons, outcomes, and timings.
 - The race-enabled suite is green; package coverage ranges from 81.2% (`internal/runlog`) to 100%.
-- legacy tooling 5.19.0 is adopted with ADR 1.6, Markdown Tooling 1.15, Project Spec 1.9, CLI Documentation 1.6, and maintainer handoff 1.12.
+- legacy tooling 5.24.0 is adopted with ADR 1.6, Markdown Tooling 1.15, Project Spec 1.9, CLI Documentation 1.6, and maintainer handoff 1.15.
 - The Go tooling lane uses Go 1.26.5, Make targets, golangci-lint 2.12.2, and govulncheck 1.6.0.
 - The format-3 plan `docs/plans/2026-08-09-rexec-v0-2.md` executed to completion (T1-T13, five live-discovered corrections).
 - Release evidence lives under `docs/evidence/rexec-v0.2/`; v0.4.0 release acceptance is recorded under `docs/evidence/rexec-v0.4/`.
