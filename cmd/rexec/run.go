@@ -211,7 +211,7 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 	}()
 
 	rec.enterPhase(phaseLayout)
-	if err := rc.client.EnsureDirs(ctx, paths.worktree); err != nil {
+	if err := rc.client.EnsureWorkspace(ctx, paths.workspace, paths.worktree); err != nil {
 		if cancelled := rc.cancellation(ctx, rec, phaseLayout); cancelled != nil {
 			return rc.fail(rec, reasonPreCommandCancelled, cancelled)
 		}

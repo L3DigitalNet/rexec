@@ -192,6 +192,13 @@ SUBCOMMANDS
         workspace. Shared tools, receipts and the shared cache are never removed. Every
         path is printed before removal, and declared project requirements a removal
         destroys are named with their remedy first.
+  reclaim [--older-than D] [--dry-run] [--yes]
+        Report every workspace on the worker that has been idle longer than D (default
+        14d, minimum 1h) with its size and idle age, then remove them after confirmation.
+        --dry-run reports and removes nothing; --yes skips the prompt, and is required
+        when standard input is not a terminal. This repository's own workspace is listed
+        but never removed. Shared tools, receipts, caches and install residue are outside
+        its reach.
   config init [--force] | config show
         init writes the annotated schema-1 <repository-root>/.rexec.toml; show prints the
         effective configuration, naming each value's source.
@@ -279,6 +286,7 @@ var subcommandHelp = map[string]string{
 	"sync":    helpSync,
 	"path":    helpPath,
 	"clean":   helpClean,
+	"reclaim": helpReclaim,
 	"config":  helpConfig,
 	"help":    helpHelp(),
 	"version": helpVersion,
@@ -399,6 +407,38 @@ Removing workspace state discards project dependencies and build state, such as 
 environment placed there through [env], so the next run is slower but no less correct. A
 declared [project.requirements] path that a removal would destroy is named first, with the
 remedy that recreates it. The remedy is printed and never executed.
+`
+
+const helpReclaim = `usage: rexec reclaim [--older-than D] [--dry-run] [--yes] [-v|-vv]
+
+Remove workspaces on the worker that no local checkout is using any more. A workspace
+outlives the branch, worktree or checkout that created it, and rexec clean cannot reach
+one whose repository root is gone, so without this command they accumulate until the
+worker's volume fills.
+
+  --older-than D  Idle threshold: a Go duration, or days with a d suffix. Default 14d,
+                  minimum 1h.
+  --dry-run       Print the candidates and the totals, then exit without removing.
+  --yes           Remove without prompting. Required when standard input is not a
+                  terminal; without it a non-interactive invocation refuses with exit 2.
+  -v, -vv         Diagnostics on stderr at info and debug level.
+
+Every candidate is printed before anything is removed, one row per workspace with its
+idle age, size and the signal that dated it. The signal is stamp when the workspace
+carries the last-used marker every run and sync refreshes, and subtree when it does not
+and the age came from the newest file anywhere below it. The workspace directory's own
+timestamp is never used: it does not change when synchronization writes deeper in the
+tree, so trusting it would delete mirrors that are in active use.
+
+This repository's own workspace is listed like any other but is never removed, because
+this invocation is using it. Nothing outside the worker's workspaces root is reachable:
+the shared tool store, its receipts, the shared download cache and the install-residue
+root are never touched, and every name is checked to be a single component inside that
+root before any removal command is built.
+
+The workspace lock is local to the workstation that holds a checkout, so the worker
+cannot prove another machine is idle. The idle threshold is the safety property; keep it
+comfortably longer than the longest break you take from a branch.
 `
 
 const helpConfig = `usage: rexec config init [--force]

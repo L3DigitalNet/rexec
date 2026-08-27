@@ -371,7 +371,7 @@ func cmdSyncTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		defer release()
 
 		rec.enterPhase(phaseLayout)
-		if err := rc.client.EnsureDirs(ctx, view.worktree); err != nil {
+		if err := rc.client.EnsureWorkspace(ctx, view.workspace, view.worktree); err != nil {
 			return rc.fail(rec, reasonWorkerUnavailable, err)
 		}
 

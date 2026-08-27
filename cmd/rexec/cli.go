@@ -32,6 +32,8 @@ subcommands:
   path                        print this workspace's path on the worker
   clean [--cache|--all] [--no-wait]
                               remove workspace state on the worker
+  reclaim [--older-than D] [--dry-run] [--yes]
+                              remove worker workspaces idle longer than D
   config init [--force]       write the annotated root configuration file
   config show                 print the effective configuration and each value's source
   help [topic]                print the full manual, or one topic
@@ -484,6 +486,14 @@ type targetOptions struct {
 	cleanAll     bool
 	configForce  bool
 
+	// reclaim options. reclaimOlderThan is kept as the caller's text rather
+	// than a parsed duration so that the report can echo the threshold exactly
+	// as it was requested; parseReclaimAge owns its interpretation and is run
+	// once here at validation time and once by the command.
+	reclaimOlderThan string
+	reclaimDryRun    bool
+	reclaimYes       bool
+
 	historyLast int
 	historyJSON bool
 }
@@ -510,7 +520,7 @@ type targetInvocation struct {
 func (inv targetInvocation) isRun() bool { return inv.sub == "" }
 
 // targetSubcommands is the complete target subcommand inventory (IR-001).
-var targetSubcommands = []string{"setup", "doctor", "sync", "path", "clean", "config", "help", "version", "status", "routing", "history"}
+var targetSubcommands = []string{"setup", "doctor", "sync", "path", "clean", "reclaim", "config", "help", "version", "status", "routing", "history"}
 
 // removedFlags names each v0.1 option the hard cut deletes, with the guidance
 // its rejection must carry. They are matched before flag parsing so the error
@@ -567,6 +577,10 @@ func newTargetSubcommandFlagSet(sub string, o *targetOptions) (*flag.FlagSet, bo
 		fs.BoolVar(&o.cleanCache, "cache", false, "remove the workspace cache directory")
 		fs.BoolVar(&o.cleanAll, "all", false, "remove both worktree and cache")
 		fs.BoolVar(&o.noWait, "no-wait", false, "fail when the workspace is busy")
+	case "reclaim":
+		fs.StringVar(&o.reclaimOlderThan, "older-than", reclaimDefaultAge, "idle threshold, such as 14d or 36h")
+		fs.BoolVar(&o.reclaimDryRun, "dry-run", false, "report the candidates and remove nothing")
+		fs.BoolVar(&o.reclaimYes, "yes", false, "remove without the confirmation prompt")
 	case "config":
 		fs.BoolVar(&o.configForce, "force", false, "replace an existing root configuration")
 	case "history":
@@ -777,6 +791,12 @@ func validateTargetSubcommand(inv *targetInvocation) error {
 		}
 		if _, ok := lookupTopic(inv.topic); !ok {
 			return usagef("unknown help topic %q (expected one of: %s)", inv.topic, strings.Join(topicNames(), ", "))
+		}
+	case "reclaim":
+		// The threshold is interpreted before any worker contact, so a mistyped
+		// duration is a usage error rather than a connection followed by one.
+		if _, err := parseReclaimAge(inv.opts.reclaimOlderThan); err != nil {
+			return err
 		}
 	case "history":
 		if inv.opts.historyLast <= 0 {

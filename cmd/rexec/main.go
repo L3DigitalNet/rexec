@@ -98,6 +98,8 @@ func dispatch(ctx context.Context, inv targetInvocation) (int, error) {
 		return cmdPathTarget(ctx, inv)
 	case "clean":
 		return cmdCleanTarget(ctx, inv)
+	case "reclaim":
+		return cmdReclaimTarget(ctx, inv)
 	case "config":
 		return cmdConfigTarget(ctx, inv)
 	case "help":
