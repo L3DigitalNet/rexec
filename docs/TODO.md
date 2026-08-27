@@ -19,7 +19,7 @@ Recommendations 1-5, 7, 8 (version-alias and history reader), 9-12, plus follow-
   - Not done this session; each repo's own change.
 - `legacy spec checker validate docs/specs/rexec-tool.md` fails `SV-APX-FULLONLY`: Appendix C is Full-profile-only under the declared `standard` profile.
   - Resolve by widening the profile in `the old tool configuration`, moving Appendix C out of the affected section, or filing a package exception — owner decision.
-- Worker residue is workspaces never cleaned, or cleaned only with the default variant (`--cache` also keeps the workspace directory); `clean --all` removes the directory itself, pinned by tests 2026-08-27 (GitHub #13's premise — that `--all` left it behind — was wrong). Reclaiming orphaned workspaces no repository still claims is `rexec reclaim` (GitHub #14), landing this session.
+- Worker residue is workspaces never cleaned, or cleaned only with the default variant (`--cache` also keeps the workspace directory); `clean --all` removes the directory itself, pinned by tests 2026-08-27 (GitHub #13's premise — that `--all` left it behind — was wrong). Reclaiming orphaned workspaces no repository still claims is `rexec reclaim` (GitHub #14), landed 2026-08-27; see `docs/usage.md`'s `rexec reclaim` section.
 
 - Migration commit inventory: `docs/evidence/rexec-v0.2/external-checkpoints.md` (all listed repositories are now published).
 - Fix the host root umask 0027 defect breaking CLI unprivileged `pct create`/`start` (recorded in EV-001).

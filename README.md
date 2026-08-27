@@ -56,6 +56,7 @@ rexec -- uv run pytest
 - **Opt-in disposable Git context**: `[sync] git_context = true` materializes a sanitized, non-authoritative Git context on the worker, so `git rev-parse`, `git ls-files`, and `git log --follow` succeed there and whole-repository verification gates become remotable. It is off by default, `.git/config` and hooks are never transferred, and worker-side Git writes are never pulled back and are discarded on the next sync.
 - **Repository-local execution log**: `<repo>/.rexec/history.jsonl` records one redacted JSON line per invocation, including correlation, phase, reason, outcomes, and timings. `diagnostics.log` appends correlated redacted debug diagnostics instead of overwriting prior evidence. The directory ignores itself and is never synchronized.
 - **`rexec doctor` / `rexec setup`**: an environment checklist and a converge step for the worker's declared package and tool baseline, useful for unattended agent or VS Code execution.
+- **`rexec reclaim`**: workspaces outlive the checkout that created them, so they accumulate on the worker until an operator reclaims them; `doctor` warns when they're holding too large a share of the volume, and `reclaim [--older-than D] [--dry-run] [--yes]` is the operator-invoked reaper.
 
 `rexec --help` prints the complete manual, and `rexec help <topic>` covers `config`, `tools`, `migrate`, `exclusions`, `git-context`, `parallel`, `caches`, `logging`, and `exit-codes`; the binary carries its own documentation.
 

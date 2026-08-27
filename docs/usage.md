@@ -348,6 +348,8 @@ Removes workspaces on the worker that no local checkout is using any more. A wor
 
 The workspace lock is a local sidecar on the workstation holding the checkout, so the worker cannot prove that another machine is idle. The idle threshold is the safety property; keep it comfortably longer than the longest break taken from a branch.
 
+Run `--dry-run` first to review the candidate list, then rerun with `--yes` (or answer the prompt) once it looks right.
+
 ### `rexec config init [--force]` and `rexec config show`
 
 `init` writes the annotated schema-1 `.rexec.toml` at the discovered repository root and prints the path written; the current directory must therefore be inside a Git repository. An existing regular file is never replaced without `--force`, and a symbolic-link target is always refused, including with `--force`. Every key appears with its compiled default and a one-line explanation, so the file doubles as the reference; only `schema` and `[remote] host` are active, and the host line restates the compiled default so the destination stays greppable. There is no user-level file to write.
