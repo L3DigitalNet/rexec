@@ -2,6 +2,8 @@ package main
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -286,5 +288,76 @@ func TestReclaimRecordsArgv(t *testing.T) {
 	want := "rexec reclaim --older-than 14d --dry-run"
 	if got != want {
 		t.Errorf("argv = %q, want %q", got, want)
+	}
+}
+
+// stageStaleWorkspace creates a real workspace directory under the fake
+// worker's workspaces root with a stamp file aged well past any threshold
+// these tests use. The listing control op is answered by the compiled
+// workspaceListScript itself (fakeSSH's default branch `eval`s the remote
+// command), so a real aged directory — not a canned response — is what makes
+// it a reclaim candidate.
+func stageStaleWorkspace(t *testing.T, w *fakeWorker, name string) {
+	t.Helper()
+	dir := filepath.Join(w.layout.Workspaces, name)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("create stale workspace %s: %v", name, err)
+	}
+	stamp := filepath.Join(dir, remote.WorkspaceStampName)
+	if err := os.WriteFile(stamp, nil, 0o600); err != nil {
+		t.Fatalf("write stamp %s: %v", stamp, err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(stamp, old, old); err != nil {
+		t.Fatalf("age stamp %s: %v", stamp, err)
+	}
+}
+
+// reclaimOpMarker is reclaimWorkspaces' argv[3] (see reclaimWorkspacesScript's
+// callers), the literal token that only the removal control op's command line
+// carries. Asserting its absence from the transport log is the "no
+// reclaim-workspaces control op reached the transport" check the brief calls
+// for: sshCommands records exactly what reached ssh, independent of anything
+// cmdReclaimTarget printed to stdout.
+const reclaimOpMarker = "rexec-reclaim-workspaces"
+
+// A pipe or CI job with a stale candidate and no --yes must be refused before
+// any removal control op is even built, per confirmReclaim's contract (see the
+// comment above that function). newInproc's redirected stdin is a regular
+// file, not a character device, so it already reads as non-interactive.
+func TestReclaimTargetRefusesUnattendedRemovalWithoutYes(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	baselineDebianWorker(t)
+	stageStaleWorkspace(t, w, "stale-workspace-0123456789ab")
+
+	if code := run([]string{"reclaim", "--older-than", "1h"}); code != statusUsage {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want %d\nstdout: %s\nstderr: %s", code, statusUsage, stdout, stderr)
+	}
+	if got := p.sshCommands(t); strings.Contains(got, reclaimOpMarker) {
+		t.Errorf("a removal control op reached the transport without confirmation: %q", got)
+	}
+}
+
+// --dry-run reports the same stale candidate but must never build the removal
+// control op at all (cmdReclaimTarget returns before confirmReclaim or
+// reclaimWorkspaces run).
+func TestReclaimTargetDryRunSkipsRemoval(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	baselineDebianWorker(t)
+	stageStaleWorkspace(t, w, "stale-workspace-0123456789ab")
+
+	if code := run([]string{"reclaim", "--older-than", "1h", "--dry-run"}); code != 0 {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	if got := p.sshCommands(t); strings.Contains(got, reclaimOpMarker) {
+		t.Errorf("--dry-run reached the removal control op: %q", got)
 	}
 }

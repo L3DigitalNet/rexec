@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -172,6 +173,45 @@ func TestTailnetNoteSilentOffConnectPath(t *testing.T) {
 	authErr := errors.New("ssh exited 255: Permission denied (publickey)")
 	if got := tailnetNote(t.Context(), "rexec", authErr); got != "" {
 		t.Fatalf("tailnetNote(auth failure) = %q, want empty", got)
+	}
+}
+
+// withLookPath overrides the lookPath seam (doctor_reach.go) for the rest of
+// the test, restoring the production osexec.LookPath on cleanup.
+func withLookPath(t *testing.T, fn func(string) (string, error)) {
+	t.Helper()
+	previous := lookPath
+	lookPath = fn
+	t.Cleanup(func() { lookPath = previous })
+}
+
+// tailscale absent: lookPath itself fails, so tailnetDiagnosis must not even
+// attempt to run the binary.
+func TestTailnetDiagnosisBinaryAbsent(t *testing.T) {
+	withLookPath(t, func(string) (string, error) {
+		return "", exec.ErrNotFound
+	})
+	if got := tailnetDiagnosis(t.Context(), "rexec"); got != "tailnet: tailscale not installed" {
+		t.Fatalf("tailnetDiagnosis() = %q, want the not-installed clause", got)
+	}
+}
+
+// tailscale present per lookPath but not actually runnable: PATH is emptied so
+// `tailscale status --json` fails at exec time regardless of what is
+// installed on the machine running this test, reaching the exec-failure
+// branch deterministically.
+func TestTailnetDiagnosisExecFailure(t *testing.T) {
+	withLookPath(t, func(string) (string, error) {
+		return "/nonexistent/tailscale", nil
+	})
+	t.Setenv("PATH", t.TempDir())
+
+	got := tailnetDiagnosis(t.Context(), "rexec")
+	if !strings.HasPrefix(got, "tailnet: status unavailable (") {
+		t.Fatalf("tailnetDiagnosis() = %q, want a status-unavailable clause", got)
+	}
+	if strings.Contains(got, "\n") {
+		t.Fatalf("tailnetDiagnosis() = %q, want a single line", got)
 	}
 }
 

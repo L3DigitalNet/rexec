@@ -39,6 +39,12 @@ import (
 // the daemon's own (unbounded) patience.
 const tailscaleStatusTimeout = 5 * time.Second
 
+// lookPath resolves the tailscale binary. It is a package-level seam purely so
+// tests can drive the "not installed" branch below without depending on the
+// test host's real PATH; production always runs it unmodified as
+// osexec.LookPath.
+var lookPath = osexec.LookPath
+
 // connectLevelMarkers are the lowercased ssh/OS phrases that mean no session
 // was ever established. They are matched against the whole error text because
 // the phrase arrives nested inside rexec's own wrapping ("remote-unavailable:
@@ -122,7 +128,7 @@ func isConnectLevelFailure(text string) bool {
 // configured host's peer state in one clause. It never returns an empty
 // string: a probe that cannot answer says so.
 func tailnetDiagnosis(ctx context.Context, host string) string {
-	if _, err := osexec.LookPath("tailscale"); err != nil {
+	if _, err := lookPath("tailscale"); err != nil {
 		return "tailnet: tailscale not installed"
 	}
 	ctx, cancel := context.WithTimeout(ctx, tailscaleStatusTimeout)
