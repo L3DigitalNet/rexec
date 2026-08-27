@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/L3DigitalNet/remote-execution/internal/remote"
+	"github.com/L3DigitalNet/remote-execution/internal/runlog"
 	"github.com/L3DigitalNet/remote-execution/internal/safety"
 	"github.com/L3DigitalNet/remote-execution/internal/worker"
 )
@@ -70,12 +71,6 @@ const (
 	// above), so the flag refuses to express that request at all.
 	reclaimMinimumAge = time.Hour
 )
-
-// modeReclaim is the runlog mode recorded for this subcommand. It extends the
-// management mode set the same way the others do: [runlog.Record.Mode] is a
-// plain string, so a reader that predates this command decodes the record and
-// simply meets a mode it does not know.
-const modeReclaim = "reclaim"
 
 // parseReclaimAge interprets the --older-than value: any Go duration, plus a
 // `d` (day) suffix Go itself does not accept.
@@ -473,7 +468,7 @@ func (rc *runContext) reclaimWorkspaces(ctx context.Context, l worker.Layout, na
 // all show the operator the same table; and the threshold is parsed before the
 // worker is contacted, so a mistyped duration costs no SSH connection.
 func cmdReclaimTarget(ctx context.Context, inv targetInvocation) (int, error) {
-	return runManaged(ctx, inv, modeReclaim, func(ctx context.Context, rc *runContext, rec *runRecorder) (int, error) {
+	return runManaged(ctx, inv, runlog.ModeReclaim, func(ctx context.Context, rc *runContext, rec *runRecorder) (int, error) {
 		threshold, err := parseReclaimAge(inv.opts.reclaimOlderThan)
 		if err != nil {
 			return rc.fail(rec, reasonUsage, err)

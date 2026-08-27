@@ -110,10 +110,11 @@ const (
 // decoding these records and simply sees a mode it does not recognize, which is
 // what lets the set grow without a schema version.
 const (
-	ModeSync   = "sync"
-	ModeClean  = "clean"
-	ModeSetup  = "setup"
-	ModeDoctor = "doctor"
+	ModeSync    = "sync"
+	ModeClean   = "clean"
+	ModeSetup   = "setup"
+	ModeDoctor  = "doctor"
+	ModeReclaim = "reclaim"
 )
 
 // Record is one invocation's history entry.
@@ -321,7 +322,7 @@ func (l *Logger) Append(rec Record) error {
 	// summarize argv before constructing the record. Management argv is rebuilt
 	// from valueless flags by cmd/rexec and its mode already names the command.
 	switch rec.Mode {
-	case ModeSync, ModeClean, ModeSetup, ModeDoctor:
+	case ModeSync, ModeClean, ModeSetup, ModeDoctor, ModeReclaim:
 	default:
 		rec.Argv = SafeArgv(rec.Argv)
 	}

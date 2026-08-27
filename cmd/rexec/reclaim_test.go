@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/L3DigitalNet/remote-execution/internal/remote"
+	"github.com/L3DigitalNet/remote-execution/internal/runlog"
 	"github.com/L3DigitalNet/remote-execution/internal/worker"
 )
 
@@ -254,5 +255,36 @@ func TestReclaimWorkspacesRejectsUncontainedNames(t *testing.T) {
 	// nil-client receiver above prove the refusal happened before any I/O.
 	if got, err := rc.reclaimWorkspaces(t.Context(), testLayout(), nil); got != nil || err != nil {
 		t.Errorf("reclaimWorkspaces(nil) = %v, %v; want no work and no error", got, err)
+	}
+}
+
+// TestReclaimRecordsArgv proves the runlog record for `rexec reclaim` carries
+// its real switches rather than the generic argument-count redaction other
+// modes get. --older-than's value is included on purpose (see
+// manageTargetArgv): it is a bounded, pre-validated duration, not free-form
+// caller text, and runlog.ModeReclaim is in Append's un-redacted mode set the
+// same way sync/clean/setup/doctor are.
+func TestReclaimRecordsArgv(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	baselineDebianWorker(t)
+
+	// --dry-run keeps this deterministic regardless of what the fake worker
+	// reports for workspaces: no removal path, no confirmation prompt.
+	if code := run([]string{"reclaim", "--older-than", "14d", "--dry-run"}); code != 0 {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+
+	rec := onlyRecord(t, p)
+	if rec.Mode != runlog.ModeReclaim {
+		t.Errorf("mode = %q, want %q", rec.Mode, runlog.ModeReclaim)
+	}
+	got := strings.Join(rec.Argv, " ")
+	want := "rexec reclaim --older-than 14d --dry-run"
+	if got != want {
+		t.Errorf("argv = %q, want %q", got, want)
 	}
 }

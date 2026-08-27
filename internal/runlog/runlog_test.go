@@ -112,6 +112,52 @@ func TestAppendSanitizesArgvAtThePersistenceBoundary(t *testing.T) {
 	}
 }
 
+func TestAppendKeepsManagementArgvUnredacted(t *testing.T) {
+	t.Parallel()
+
+	// Mirrors the mode set in Append's own switch: every management mode
+	// keeps its rebuilt, valueless-flags-only argv, while an ordinary run
+	// mode still gets summarized. Reclaim is the newest member — its argv
+	// carries a caller value (--older-than) but that value is a threshold
+	// validated by parseReclaimAge before it ever reaches here, not
+	// free-form caller text, so it is exempt for the same reason the other
+	// management modes are.
+	cases := []struct {
+		name      string
+		mode      string
+		unredacts bool
+	}{
+		{name: "sync", mode: ModeSync, unredacts: true},
+		{name: "clean", mode: ModeClean, unredacts: true},
+		{name: "setup", mode: ModeSetup, unredacts: true},
+		{name: "doctor", mode: ModeDoctor, unredacts: true},
+		{name: "reclaim", mode: ModeReclaim, unredacts: true},
+		{name: "remote", mode: ModeRemote, unredacts: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			l, err := New(t.TempDir(), 0)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			rec := sample()
+			rec.Mode = tc.mode
+			rec.Argv = []string{"rexec", tc.name, "--older-than", "14d"}
+			if err := l.Append(rec); err != nil {
+				t.Fatalf("Append: %v", err)
+			}
+			line := historyLines(t, l)[0]
+			gotUnredacted := strings.Contains(line, "14d")
+			if gotUnredacted != tc.unredacts {
+				t.Errorf("mode %q: history contains unredacted argv = %v, want %v: %q",
+					tc.mode, gotUnredacted, tc.unredacts, line)
+			}
+		})
+	}
+}
+
 func TestSafeReasonIsSingleLineAndBounded(t *testing.T) {
 	t.Parallel()
 

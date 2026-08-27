@@ -54,7 +54,11 @@ import (
 
 // manageTargetArgv describes a management invocation as its subcommand plus the
 // switches that changed what it did. Only valueless flags appear, so a record
-// written into a working tree carries no caller-supplied string (NFR-004).
+// written into a working tree carries no caller-supplied string (NFR-004) —
+// except reclaim's --older-than, which is a bounded duration validated by
+// [parseReclaimAge] before this ever runs, not free-form caller text, and
+// [runlog.Append] only leaves reclaim's argv unredacted because its mode is in
+// the same un-redacted set as sync/clean/setup/doctor.
 func manageTargetArgv(inv targetInvocation) []string {
 	argv := []string{"rexec", inv.sub}
 	if inv.action != "" {
@@ -73,6 +77,15 @@ func manageTargetArgv(inv targetInvocation) []string {
 	} {
 		if f.set {
 			argv = append(argv, f.name)
+		}
+	}
+	if inv.sub == "reclaim" {
+		argv = append(argv, "--older-than", inv.opts.reclaimOlderThan)
+		if inv.opts.reclaimDryRun {
+			argv = append(argv, "--dry-run")
+		}
+		if inv.opts.reclaimYes {
+			argv = append(argv, "--yes")
 		}
 	}
 	return argv
