@@ -721,8 +721,10 @@ func TestCommandStdoutKeepsExactlyItsOwnBytes(t *testing.T) {
 // `setsid sh -c '<one simple command>'` reproduces the position exactly, because
 // a shell execs a lone simple command in -c form rather than forking for it.
 func TestRunWrapperKeepsCommandStatusUnderASessionLeader(t *testing.T) {
-	scratch := filepath.Join(t.TempDir(), "scratch")
-	wrapped := shell.QuoteCommand(groupedArgv([]string{"sh", "-c", `test -d "$TMPDIR"; printf 'out\n'; exit 7`}, scratch))
+	workspace := t.TempDir()
+	scratch := filepath.Join(workspace, "scratch", "rexec-inv-1")
+	stamp := filepath.Join(workspace, remote.WorkspaceStampName)
+	wrapped := shell.QuoteCommand(groupedArgv([]string{"sh", "-c", `test -d "$TMPDIR"; printf 'out\n'; exit 7`}, scratch, stamp))
 
 	var out strings.Builder
 	preamble := &groupPreamble{dst: &out}
@@ -1966,7 +1968,7 @@ func TestRunWrapperCreatesTheScratchParentAndRemovesTheInvocationDirectory(t *te
 	scratch := filepath.Join(scratchParent, "rexec-inv-1")
 	probe := filepath.Join(workspace, "seen")
 
-	argv := groupedArgv([]string{"sh", "-c", `printf '%s' "$TMPDIR" > "$0"; test -d "$TMPDIR"`, probe}, scratch)
+	argv := groupedArgv([]string{"sh", "-c", `printf '%s' "$TMPDIR" > "$0"; test -d "$TMPDIR"`, probe}, scratch, filepath.Join(workspace, remote.WorkspaceStampName))
 	cmd := exec.Command(argv[0], argv[1:]...) // #nosec G204 -- the argv is built by the code under test.
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("wrapped command failed: %v (output %q)", err, out)
@@ -1983,6 +1985,146 @@ func TestRunWrapperCreatesTheScratchParentAndRemovesTheInvocationDirectory(t *te
 		t.Errorf("invocation scratch directory = %v, want removed by the wrapper's trap", err)
 	}
 	mustExist(t, scratchParent, "the wrapper removed the shared scratch parent instead of its own directory")
+}
+
+// The wrapper leases the workspace for as long as the command runs, and dates
+// the stamp by the command's end rather than its start.
+//
+// Without the lease a workspace ages while a long command is still working, so
+// `reclaim` can delete the mirror out from under it; the exclusive probe below
+// is exactly the one cmd/rexec/reclaim.go's removal script must make.
+func TestRunWrapperLeasesTheWorkspaceWhileTheCommandRuns(t *testing.T) {
+	workspace := t.TempDir()
+	scratch := filepath.Join(workspace, scratchDirName, "rexec-inv-1")
+	stamp := filepath.Join(workspace, remote.WorkspaceStampName)
+	probe := filepath.Join(workspace, "seen")
+
+	if err := os.WriteFile(stamp, nil, 0o600); err != nil {
+		t.Fatalf("create stamp: %v", err)
+	}
+	stale := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(stamp, stale, stale); err != nil {
+		t.Fatalf("age stamp: %v", err)
+	}
+	start := time.Now()
+
+	argv := groupedArgv([]string{
+		"sh", "-c",
+		`flock -n -x "$0" true && printf UNLOCKED > "$1" || printf LEASED > "$1"`,
+		stamp, probe,
+	}, scratch, stamp)
+	cmd := exec.Command(argv[0], argv[1:]...) // #nosec G204 -- the argv is built by the code under test.
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("wrapped command failed: %v (output %q)", err, out)
+	}
+
+	seen, err := os.ReadFile(probe) // #nosec G304 -- path is this test's own temp directory.
+	if err != nil {
+		t.Fatalf("read lease probe: %v", err)
+	}
+	if string(seen) != "LEASED" {
+		t.Errorf("exclusive probe of %s during the run = %q, want LEASED", stamp, seen)
+	}
+
+	info, err := os.Stat(stamp)
+	if err != nil {
+		t.Fatalf("stat stamp: %v", err)
+	}
+	if info.ModTime().Before(start) {
+		t.Errorf("stamp mtime = %v, want refreshed by the EXIT trap (at or after %v)", info.ModTime(), start)
+	}
+
+	if err := exec.Command("flock", "-n", "-x", stamp, "true").Run(); err != nil { // #nosec G204 -- fixed argv over this test's temp path.
+		t.Errorf("lease still held after the wrapper exited: %v", err)
+	}
+}
+
+// A hostile or stale `<workspace>/scratch` must never be written through or
+// removed through. The parent is refused when it is a symlink, and a
+// pre-existing leaf fails closed because the invocation directory is created
+// without -p — either way the symlink target keeps its contents, which is what
+// stops the wrapper's `rm -rf` from deleting an unrelated worker directory.
+func TestRunWrapperRefusesSymlinkedScratchPaths(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// link is the scratch path component replaced by a symlink to victim.
+		link func(t *testing.T, workspace, victim string) (scratch string)
+	}{
+		{
+			name: "parent",
+			link: func(t *testing.T, workspace, victim string) string {
+				t.Helper()
+				parent := filepath.Join(workspace, scratchDirName)
+				if err := os.Symlink(victim, parent); err != nil {
+					t.Fatalf("symlink scratch parent: %v", err)
+				}
+				return filepath.Join(parent, "rexec-inv-1")
+			},
+		},
+		{
+			name: "leaf",
+			link: func(t *testing.T, workspace, victim string) string {
+				t.Helper()
+				parent := filepath.Join(workspace, scratchDirName)
+				if err := os.MkdirAll(parent, 0o700); err != nil {
+					t.Fatalf("create scratch parent: %v", err)
+				}
+				scratch := filepath.Join(parent, "rexec-inv-1")
+				if err := os.Symlink(victim, scratch); err != nil {
+					t.Fatalf("symlink scratch leaf: %v", err)
+				}
+				return scratch
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workspace := t.TempDir()
+			victim := t.TempDir()
+			keep := filepath.Join(victim, "keep")
+			if err := os.WriteFile(keep, []byte("precious"), 0o600); err != nil {
+				t.Fatalf("seed victim: %v", err)
+			}
+			scratch := tc.link(t, workspace, victim)
+			stamp := filepath.Join(workspace, remote.WorkspaceStampName)
+
+			argv := groupedArgv([]string{"sh", "-c", "exit 0"}, scratch, stamp)
+			cmd := exec.Command(argv[0], argv[1:]...) // #nosec G204 -- the argv is built by the code under test.
+			out, err := cmd.CombinedOutput()
+
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) {
+				t.Fatalf("wrapped command returned %v (output %q), want the scratch refusal", err, out)
+			}
+			if exitErr.ExitCode() != 70 {
+				t.Errorf("exit status = %d, want 70 (output %q)", exitErr.ExitCode(), out)
+			}
+			mustExist(t, keep, "the wrapper wrote or cleaned through the scratch symlink")
+			mustExist(t, victim, "the wrapper removed the scratch symlink's target directory")
+		})
+	}
+}
+
+// The cleanup re-checks the invocation directory instead of trusting the path
+// it created: the command runs as a writer of that directory's parent, so it
+// can replace its own TMPDIR with a symlink and, without the check, make the
+// EXIT trap's `rm -rf` delete the target instead.
+func TestRunWrapperCleanupDoesNotRemoveThroughASwappedSymlink(t *testing.T) {
+	workspace := t.TempDir()
+	scratch := filepath.Join(workspace, scratchDirName, "rexec-inv-1")
+	stamp := filepath.Join(workspace, remote.WorkspaceStampName)
+	victim := t.TempDir()
+	keep := filepath.Join(victim, "keep")
+	if err := os.WriteFile(keep, []byte("precious"), 0o600); err != nil {
+		t.Fatalf("seed victim: %v", err)
+	}
+
+	argv := groupedArgv([]string{"sh", "-c", `rmdir "$TMPDIR" && ln -s "$0" "$TMPDIR"`, victim}, scratch, stamp)
+	cmd := exec.Command(argv[0], argv[1:]...) // #nosec G204 -- the argv is built by the code under test.
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("wrapped command failed: %v (output %q)", err, out)
+	}
+
+	mustExist(t, keep, "the wrapper's cleanup removed the swapped symlink's target")
 }
 
 // Scratch left behind by an untrapped termination is reclaimed by the same rule

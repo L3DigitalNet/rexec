@@ -416,7 +416,7 @@ func (rc *runContext) execute(
 	code, runErr := rc.client.Run(ctx, remote.Command{
 		Dir:    paths.workDir,
 		Env:    env,
-		Argv:   groupedArgv(activated, env["TMPDIR"]),
+		Argv:   groupedArgv(activated, env["TMPDIR"], path.Join(paths.workspace, remote.WorkspaceStampName)),
 		Stdin:  os.Stdin,
 		Stdout: stdout,
 		Stderr: os.Stderr,
@@ -493,10 +493,48 @@ func (rc *runContext) execute(
 // a process exit, which no shell can lose the way an unflushed stdio buffer can
 // be lost across exec.
 //
+// The leader script holds the workspace lease for the command's whole lifetime.
+//
+// internal/remote/stamp.go only touches [remote.WorkspaceStampName] before
+// synchronization, so a command that runs for hours leaves a stamp that ages
+// the whole time it is working and the workspace becomes reclaimable underneath
+// it; a workspace re-activated after `reclaim` listed it could likewise be
+// deleted between the listing and the removal. The wrapper therefore opens the
+// stamp on fd 9 and takes a SHARED flock before the command starts, and never
+// closes it: the lock is released by process exit, including SIGKILL and host
+// loss, which is exactly the set of endings no trap can cover. It is shared so
+// that concurrent invocations from one checkout can hold the lease together.
+// The EXIT trap touches the stamp again so its mtime records when the command
+// ended rather than when it started.
+//
+// Cross-file contract with the removal script in cmd/rexec/reclaim.go: that
+// script must probe the same file with `flock -n -x` and skip any workspace
+// whose probe fails, in addition to re-checking the stamp against the cutoff.
+// A shared lock here with no exclusive probe there buys nothing, and a name
+// change on either side (the basename comes from [remote.WorkspaceStampName],
+// declared in internal/remote/stamp.go) silently disables the lease.
+//
+// fd 9 is inherited by the requested command and by everything it forks. That
+// is accepted deliberately: a command that closes or rewrites fd 9 forfeits its
+// own lease and nothing else, whereas dropping the lock before exec would
+// reopen the whole reclaim race the lease exists to close.
+//
+// Scratch creation and removal are symlink-safe because both run through
+// ancestors the command itself can write. The parent is refused outright when it
+// exists as a symlink or a non-directory, the invocation directory is created
+// WITHOUT -p so a pre-existing leaf fails closed instead of being adopted, and
+// the cleanup removes the leaf only when it is still a real directory whose
+// resolved path is under the resolved parent — otherwise `rm -rf` would follow a
+// symlink planted mid-run and delete somewhere else entirely on the worker.
+//
 // Cross-file contract with [groupPreamble], which strips exactly this line from
 // the command's stdout, and with [remote.Client.TerminateGroup], which signals
 // the reported id as a group. Changing the sentinel, the field order or the
 // stream requires changing both counterparts in the same commit.
+//
+// Requirements beyond the POSIX shell: util-linux `flock(1)` for the lease and
+// GNU `readlink -f` for the cleanup containment check, both guaranteed by the
+// Debian worker baseline the compatibility probe validates.
 const (
 	runGroupSentinel = "rexec-run-pgid "
 
@@ -508,14 +546,41 @@ exit "$status"`
 	runGroupLeaderScript = `pgid=$$
 ( printf '%s%s\n' "$1" "$pgid" )
 scratch=$2
-shift 2
-mkdir -p -m 700 -- "$scratch" || exit 70
+stamp=$3
+parent=${scratch%/*}
+shift 3
+# Probe the stamp before exec redirects onto it: a redirection failure on the
+# special builtin exec kills a non-interactive shell outright, so the caller
+# would get a bare status with no explanation of which path was unusable.
+if ! : >>"$stamp" 2>/dev/null; then
+  printf 'rexec: cannot open the workspace lease %s\n' "$stamp" >&2
+  exit 70
+fi
+exec 9>>"$stamp"
+if ! flock -s 9; then
+  printf 'rexec: cannot lease the workspace through %s\n' "$stamp" >&2
+  exit 70
+fi
+if [ -L "$parent" ] || { [ -e "$parent" ] && [ ! -d "$parent" ]; }; then
+  printf 'rexec: refusing to use %s: the scratch parent is a symlink or not a directory\n' "$parent" >&2
+  exit 70
+fi
+mkdir -p -m 700 -- "$parent" || exit 70
+mkdir -m 700 -- "$scratch" || exit 70
+chmod 700 -- "$scratch" || exit 70
 TMPDIR=$scratch
 export TMPDIR
 cleanup() {
   status=$?
   trap - EXIT HUP INT TERM
-  rm -rf -- "$scratch"
+  real=$(readlink -f -- "$scratch" 2>/dev/null || :)
+  realparent=$(readlink -f -- "$parent" 2>/dev/null || :)
+  if [ -n "$real" ] && [ -n "$realparent" ] && [ ! -L "$scratch" ] && [ -d "$scratch" ]; then
+    case "$real" in
+      "$realparent"/?*) rm -rf -- "$real" ;;
+    esac
+  fi
+  touch -- "$stamp" 2>/dev/null || :
   exit "$status"
 }
 trap cleanup EXIT
@@ -537,13 +602,18 @@ exit "$status"`
 // the outer shell still propagates the requested command's status unchanged.
 //
 // scratch is the invocation's own directory under the workspace scratch parent
-// (see [scratchDirName]). The mkdir is -p because no earlier phase creates that
-// parent and `clean` may have removed it since the last run; -m still applies to
-// the invocation directory itself, which is the only component that must not be
-// group- or world-readable.
-func groupedArgv(argv []string, scratch string) []string {
-	wrapped := make([]string, 0, len(argv)+7)
-	wrapped = append(wrapped, "sh", "-c", runGroupScript, "rexec-run", runGroupLeaderScript, runGroupSentinel, scratch)
+// (see [scratchDirName]); the parent is created with -p because no earlier phase
+// creates it and `clean` may have removed it since the last run, while the
+// invocation directory itself is created without -p and is the only component
+// that must not be group- or world-readable.
+//
+// stamp is the workspace's [remote.WorkspaceStampName] file, passed as a path
+// rather than derived in the shell so the basename never becomes a literal the
+// worker and internal/remote/stamp.go could disagree about. The wrapper leases
+// the workspace through it for the command's whole lifetime.
+func groupedArgv(argv []string, scratch, stamp string) []string {
+	wrapped := make([]string, 0, len(argv)+8)
+	wrapped = append(wrapped, "sh", "-c", runGroupScript, "rexec-run", runGroupLeaderScript, runGroupSentinel, scratch, stamp)
 	return append(wrapped, argv...)
 }
 
