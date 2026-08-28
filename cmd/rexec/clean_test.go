@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -164,4 +165,43 @@ func TestCleanRemovalRefusesTargetsOutsideTheReportedWorkspacesRoot(t *testing.T
 	}
 	mustExist(t, w.layout.Receipts, "a refused removal destroyed shared worker state")
 	mustExist(t, f.workspace, "a refused removal destroyed the workspace")
+}
+
+// M5: `clean --cache` enumerates the workspace's children remotely and removes
+// each one by name, so the enumeration protocol decides which directory is
+// deleted. The old line-oriented, TrimSpace-ing parser collapsed " victim " onto
+// "victim" — removing the wrong directory twice and leaving the padded one — and
+// dropped names carrying a newline. Every one of these names is legal on the
+// worker's filesystem, and each must be removed as itself.
+func TestCleanCacheRemovesEntriesWithHostileNames(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	f := newCleanFixture(t, w)
+
+	hostile := []string{" victim ", "victim", ".venv"}
+	// A name carrying a control byte is deliberately NOT removed: internal/remote
+	// refuses a removal path containing a newline outright, so the only two
+	// options are "leave it" and "aim the removal somewhere else", and leaving it
+	// is the recoverable one.
+	const unremovable = "line\nbreak"
+	for _, name := range append(hostile, unremovable) {
+		if err := os.MkdirAll(filepath.Join(f.workspace, name), 0o750); err != nil {
+			t.Fatalf("create %q: %v", name, err)
+		}
+	}
+
+	if code := run([]string{"clean", "--cache"}); code != 0 {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+
+	for _, name := range hostile {
+		mustBeGone(t, filepath.Join(f.workspace, name), "clean --cache left "+strconv.Quote(name)+" behind")
+	}
+	mustExist(t, filepath.Join(f.workspace, unremovable),
+		"clean --cache removed a name the transport refuses to address")
+	mustExist(t, f.worktree, "clean --cache removed the mirror")
+	mustExist(t, f.neighbour, "clean --cache reached another workspace")
 }

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -65,21 +66,36 @@ func TestParseReclaimAge(t *testing.T) {
 	}
 }
 
+// nulRecords frames fields the way the listing script does: every field NUL
+// terminated, records implied by position.
+func nulRecords(fields ...string) string {
+	var b strings.Builder
+	for _, f := range fields {
+		b.WriteString(f)
+		b.WriteByte(0)
+	}
+	return b.String()
+}
+
 func TestParseWorkspaceListing(t *testing.T) {
 	t.Parallel()
 
-	out := strings.Join([]string{
-		"#now\t1000000",
-		"alpha\t2048\t990000\tstamp",
-		"beta\t512\t900000\tsubtree",
-		// Rows a wrong or hostile worker could produce: a name with a slash, a
-		// truncated row, and an unknown signal word. None may become a
-		// removal candidate.
-		"../escape\t1\t1\tstamp",
-		"gamma\t7",
-		"delta\t1\t1\tguessed",
-		"",
-	}, "\n")
+	out := nulRecords(
+		"#now", "1000000", "", "",
+		"alpha", "2048", "990000", "stamp",
+		"beta", "512", "900000", "subtree",
+		// Records a wrong or hostile worker could produce. None may become a
+		// removal candidate: a traversal name, a name carrying the framing of
+		// the old line/TAB protocol, an unknown signal word, and a size that
+		// is not a number — which must drop the record rather than coerce to
+		// the "idle since 1970" zero the old parser produced.
+		"../escape", "1", "1", "stamp",
+		"aaa\nvictim\t1\t0\tstamp\nzzz", "1", "1", "stamp",
+		"delta", "1", "1", "guessed",
+		"epsilon", "not-a-number", "990000", "stamp",
+		// An unmeasurable workspace is reported, never selected.
+		"zeta", "", "", "unmeasured",
+	)
 
 	listing, err := parseWorkspaceListing(out)
 	if err != nil {
@@ -97,20 +113,80 @@ func TestParseWorkspaceListing(t *testing.T) {
 	if listing.rows[1].signal != signalSubtree {
 		t.Errorf("second row signal = %q, want %q", listing.rows[1].signal, signalSubtree)
 	}
+	if len(listing.unmeasured) != 1 || listing.unmeasured[0] != "zeta" {
+		t.Errorf("unmeasured = %v, want [zeta]", listing.unmeasured)
+	}
+	if listing.unreadable != 4 {
+		t.Errorf("unreadable = %d, want 4 (escape, forged name, unknown signal, bad number)", listing.unreadable)
+	}
+}
+
+// The forgery H1 describes: a directory whose *name* carries the old protocol's
+// separators plus a complete row for an innocent sibling. Under NUL framing the
+// whole name stays one field, so the sibling it names is never selected, and the
+// name itself is refused by the identity grammar.
+func TestParseWorkspaceListingRefusesForgedRows(t *testing.T) {
+	t.Parallel()
+
+	listing, err := parseWorkspaceListing(nulRecords(
+		"#now", "1000000", "", "",
+		"aaa\nvictim\t1\t0\tstamp\nzzz", "4", "999999", "stamp",
+		"victim", "4", "999999", "stamp",
+	))
+	if err != nil {
+		t.Fatalf("parseWorkspaceListing: %v", err)
+	}
+	if len(listing.rows) != 1 || listing.rows[0].name != "victim" {
+		t.Fatalf("rows = %+v, want only the real victim row", listing.rows)
+	}
+	if listing.rows[0].idleEpoch != 999999 {
+		t.Errorf("victim was dated %d, want its own 999999 rather than a forged epoch", listing.rows[0].idleEpoch)
+	}
+	if listing.unreadable != 1 {
+		t.Errorf("unreadable = %d, want the hostile name counted once", listing.unreadable)
+	}
+}
+
+// A repeated name can only come from a forged listing, and there is no way to
+// tell the forgery from the original — so neither copy is trusted.
+func TestParseWorkspaceListingDropsDuplicateNames(t *testing.T) {
+	t.Parallel()
+
+	listing, err := parseWorkspaceListing(nulRecords(
+		"#now", "1000000", "", "",
+		"alpha", "1", "999999", "stamp",
+		"dup", "1", "999999", "stamp",
+		"dup", "1", "1", "stamp",
+		"other", "1", "1", "unmeasured",
+		"other", "1", "1", "unmeasured",
+	))
+	if err != nil {
+		t.Fatalf("parseWorkspaceListing: %v", err)
+	}
+	if len(listing.rows) != 1 || listing.rows[0].name != "alpha" {
+		t.Fatalf("rows = %+v, want only alpha", listing.rows)
+	}
+	if len(listing.unmeasured) != 0 {
+		t.Errorf("unmeasured = %v, want the duplicated name dropped as well", listing.unmeasured)
+	}
 }
 
 // An empty workspaces root is a legitimate answer and must not be an error; a
 // listing with rows but no clock is, because every threshold decision depends
-// on that clock.
-func TestParseWorkspaceListingClockRequirement(t *testing.T) {
+// on that clock. Broken framing is refused outright: a stream that does not
+// divide into whole records may have shifted a name into a number's column.
+func TestParseWorkspaceListingClockAndFramingRequirements(t *testing.T) {
 	t.Parallel()
 
 	empty, err := parseWorkspaceListing("")
 	if err != nil || len(empty.rows) != 0 {
 		t.Errorf("parseWorkspaceListing(\"\") = %+v, %v; want an empty listing and no error", empty, err)
 	}
-	if _, err := parseWorkspaceListing("alpha\t1\t1\tstamp\n"); err == nil {
-		t.Error("parseWorkspaceListing without a clock line succeeded, want an error")
+	if _, err := parseWorkspaceListing(nulRecords("alpha", "1", "1", "stamp")); err == nil {
+		t.Error("parseWorkspaceListing without a clock record succeeded, want an error")
+	}
+	if _, err := parseWorkspaceListing(nulRecords("#now", "1000000", "", "", "alpha", "1", "1")); err == nil {
+		t.Error("parseWorkspaceListing accepted a truncated record, want a framing error")
 	}
 }
 
@@ -123,6 +199,9 @@ func TestSelectReclaimCandidates(t *testing.T) {
 		now: now,
 		rows: []workspaceRow{
 			{name: "fresh", kiB: 10, idleEpoch: now - 2*hour, signal: signalStamp},
+			// Exactly at the threshold has not been idle *longer than* it,
+			// which is what every line of help and usage promises (L10).
+			{name: "boundary", kiB: 60, idleEpoch: now - 24*hour, signal: signalStamp},
 			{name: "old", kiB: 20, idleEpoch: now - 100*hour, signal: signalStamp},
 			{name: "oldest", kiB: 30, idleEpoch: now - 500*hour, signal: signalSubtree},
 			{name: "mine", kiB: 40, idleEpoch: now - 50*hour, signal: signalStamp},
@@ -139,7 +218,7 @@ func TestSelectReclaimCandidates(t *testing.T) {
 	}
 	want := []string{"oldest", "old", "mine"}
 	if strings.Join(names, ",") != strings.Join(want, ",") {
-		t.Fatalf("candidates = %v, want %v (oldest first)", names, want)
+		t.Fatalf("candidates = %v, want %v (oldest first, boundary excluded)", names, want)
 	}
 	if !got[2].current {
 		t.Error("this invocation's own workspace was not marked current")
@@ -163,18 +242,24 @@ func TestWriteReclaimReportAnnotatesTheCurrentWorkspace(t *testing.T) {
 		{workspaceRow: workspaceRow{name: "oldest", kiB: 2 * 1024 * 1024, signal: signalSubtree}, idle: 480 * time.Hour},
 		{workspaceRow: workspaceRow{name: "mine", kiB: 1024, signal: signalStamp}, idle: 48 * time.Hour, current: true},
 	}
+	listing := workspaceListing{unmeasured: []string{"unreadable-ws"}, unreadable: 2}
 	var b strings.Builder
-	writeReclaimReport(&b, "worker", candidates, "14d")
+	writeReclaimReport(&b, "worker", listing, candidates, "14d")
 	out := b.String()
 
-	for _, want := range []string{"oldest", "20d 0h", "2.0 GiB", "subtree", "mine", "never removed", "1 removable"} {
+	for _, want := range []string{
+		"oldest", "20d 0h", "2.0 GiB", "subtree", "mine", "never removed", "1 removable",
+		// Space the command cannot free is still space the operator is looking
+		// for, so the skips are part of the account (H3).
+		"could not measure", "unreadable-ws", "2 unreadable",
+	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("report does not contain %q:\n%s", want, out)
 		}
 	}
 
 	var empty strings.Builder
-	writeReclaimReport(&empty, "worker", nil, "14d")
+	writeReclaimReport(&empty, "worker", workspaceListing{}, nil, "14d")
 	if !strings.Contains(empty.String(), "no workspace on worker") {
 		t.Errorf("empty report = %q", empty.String())
 	}
@@ -231,11 +316,102 @@ func TestReclaimScriptsPinTheirGuards(t *testing.T) {
 	if !strings.Contains(reclaimWorkspacesScript, `rm -rf -- "$target"`) || !strings.Contains(reclaimWorkspacesScript, `target="$root/$base"`) {
 		t.Error("the removal script no longer builds its target from the reported root plus one base name")
 	}
+	// The pre-removal recheck is the whole of H2: without the lock probe a run
+	// that started after the listing loses its workspace mid-rsync, and without
+	// the re-stat a workspace touched in that window is removed anyway.
+	if !strings.Contains(reclaimWorkspacesScript, `flock -n -x "$stamp" true`) {
+		t.Error("the removal script no longer probes the workspace lease before removing")
+	}
+	if !strings.Contains(reclaimWorkspacesScript, `[ "$idle" -ge "$cutoff" ]`) {
+		t.Error("the removal script no longer rechecks the age against the cutoff before removing")
+	}
 	if strings.Contains(workspaceListScript, "rm ") || strings.Contains(workspaceListScript, "mkdir") {
 		t.Error("the listing script must stay read-only")
 	}
-	if !strings.Contains(workspaceListScript, "/"+remote.WorkspaceStampName+`"`) {
-		t.Error("the listing script no longer reads the stamp internal/remote writes")
+	for _, script := range []string{workspaceListScript, reclaimWorkspacesScript} {
+		if !strings.Contains(script, "/"+remote.WorkspaceStampName+`"`) {
+			t.Errorf("a reclaim script no longer reads the stamp internal/remote writes:\n%s", script)
+		}
+	}
+	// Both protocols must stay NUL framed: a line-oriented one lets a directory
+	// name forge records (H1).
+	if strings.Contains(workspaceListScript, `\n' "$base"`) || !strings.Contains(workspaceListScript, `\0%s\0' "$base"`) {
+		t.Error("the listing script no longer NUL-frames its records")
+	}
+	if !strings.Contains(reclaimWorkspacesScript, `\0%s\0' "$base"`) {
+		t.Error("the removal script no longer NUL-frames its outcomes")
+	}
+}
+
+// The outcome vocabulary is shared between the removal script's printf calls
+// and the client's classification, and a token that drifts on one side must not
+// read as a success on the other.
+func TestReclaimOutcomeClassification(t *testing.T) {
+	t.Parallel()
+
+	for _, token := range []string{outcomeRemoved, outcomeAbsent, outcomeActive, outcomeSkippedNewer, outcomeFailed} {
+		if !strings.Contains(reclaimWorkspacesScript, "'"+token+`\0%s\0'`) {
+			t.Errorf("the removal script never prints the %q outcome the client expects", token)
+		}
+	}
+	for outcome, wantGone := range map[string]bool{
+		outcomeRemoved: true, outcomeAbsent: true,
+		outcomeActive: false, outcomeSkippedNewer: false, outcomeFailed: false,
+		"": false, "something-new": false,
+	} {
+		r := reclaimResult{name: "ws", outcome: outcome}
+		if got := r.removed(); got != wantGone {
+			t.Errorf("reclaimResult{%q}.removed() = %v, want %v", outcome, got, wantGone)
+		}
+		if !strings.Contains(r.explain(), "ws") {
+			t.Errorf("explain(%q) does not name the workspace: %q", outcome, r.explain())
+		}
+	}
+}
+
+// Outcomes are paired with names by name, not position, and an authorized name
+// the worker said nothing about must not read as removed (M8).
+func TestMatchReclaimOutcomes(t *testing.T) {
+	t.Parallel()
+
+	names := []string{"a", "b", "c"}
+	got := matchReclaimOutcomes(names, nulRecords("removed", "a", "active", "c", "removed", "unauthorized"))
+	want := map[string]string{"a": outcomeRemoved, "b": "", "c": outcomeActive}
+	if len(got) != len(names) {
+		t.Fatalf("results = %+v, want one per authorized name", got)
+	}
+	for _, r := range got {
+		if r.outcome != want[r.name] {
+			t.Errorf("%s outcome = %q, want %q", r.name, r.outcome, want[r.name])
+		}
+	}
+
+	// Broken framing shifts outcomes onto the wrong names, so the whole
+	// response is discarded rather than partly believed.
+	for _, r := range matchReclaimOutcomes(names, nulRecords("removed", "a", "active")) {
+		if r.outcome != "" {
+			t.Errorf("%s outcome = %q, want nothing from a malformed response", r.name, r.outcome)
+		}
+	}
+}
+
+// The recheck boundary on the worker must be the same boundary the report used,
+// or a workspace could be listed as a candidate and then refused, or worse,
+// removed after being reported as not idle enough.
+func TestReclaimCutoffMatchesSelection(t *testing.T) {
+	t.Parallel()
+
+	const now = 1_000_000
+	threshold := 24 * time.Hour
+	cutoff := reclaimCutoff(now, threshold)
+
+	for _, epoch := range []int64{now - 24*3600, now - 24*3600 - 1} {
+		selected := len(selectReclaimCandidates(
+			workspaceListing{now: now, rows: []workspaceRow{{name: "ws", idleEpoch: epoch, signal: signalStamp}}},
+			threshold, "")) == 1
+		if removable := epoch < cutoff; removable != selected {
+			t.Errorf("epoch %d: selection = %v but the worker recheck would remove = %v", epoch, selected, removable)
+		}
 	}
 }
 
@@ -245,8 +421,8 @@ func TestReclaimWorkspacesRejectsUncontainedNames(t *testing.T) {
 	t.Parallel()
 
 	rc := &runContext{}
-	for _, bad := range []string{"..", "../elsewhere", "/etc", "a/b"} {
-		if _, err := rc.reclaimWorkspaces(t.Context(), testLayout(), []string{bad}); err == nil {
+	for _, bad := range []string{"..", "../elsewhere", "/etc", "a/b", "aaa\nvictim", "with space", ".hidden"} {
+		if _, err := rc.reclaimWorkspaces(t.Context(), testLayout(), []string{bad}, 0); err == nil {
 			t.Errorf("reclaimWorkspaces(%q) succeeded, want a containment refusal", bad)
 		} else if !strings.Contains(err.Error(), "refusing to remove workspace") {
 			t.Errorf("reclaimWorkspaces(%q) error = %v", bad, err)
@@ -255,7 +431,7 @@ func TestReclaimWorkspacesRejectsUncontainedNames(t *testing.T) {
 
 	// An empty name list makes no connection at all, which is what lets the
 	// nil-client receiver above prove the refusal happened before any I/O.
-	if got, err := rc.reclaimWorkspaces(t.Context(), testLayout(), nil); got != nil || err != nil {
+	if got, err := rc.reclaimWorkspaces(t.Context(), testLayout(), nil, 0); got != nil || err != nil {
 		t.Errorf("reclaimWorkspaces(nil) = %v, %v; want no work and no error", got, err)
 	}
 }
@@ -360,4 +536,101 @@ func TestReclaimTargetDryRunSkipsRemoval(t *testing.T) {
 	if got := p.sshCommands(t); strings.Contains(got, reclaimOpMarker) {
 		t.Errorf("--dry-run reached the removal control op: %q", got)
 	}
+}
+
+// H1 end to end, on real disk: a directory whose name carries a complete forged
+// row for its sibling. The listing control op is answered by the compiled
+// script itself (fakeSSH evals the remote command), so this exercises the shell
+// framing and the Go parser together — which is the only way to prove the
+// protocol survives a name the filesystem actually accepts.
+func TestReclaimTargetIgnoresForgedRowsFromAHostileWorkspaceName(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	baselineDebianWorker(t)
+
+	const victim = "victim-0123456789ab"
+	stageStaleWorkspace(t, w, victim)
+	// The forged row claims epoch 0 for the sibling, which under the old
+	// line/TAB protocol sorted it to the top of the removal list.
+	stageStaleWorkspace(t, w, "aaa\n"+victim+"\t1\t0\tstamp\nzzz")
+
+	if code := run([]string{"reclaim", "--older-than", "1h", "--dry-run"}); code != 0 {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	stdout, _ := p.output()
+	if n := strings.Count(stdout, victim); n != 1 {
+		t.Errorf("the victim workspace appears %d times, want exactly its own row:\n%s", n, stdout)
+	}
+	if !strings.Contains(stdout, "unreadable") {
+		t.Errorf("the hostile entry was not reported as skipped:\n%s", stdout)
+	}
+	if strings.Contains(stdout, "aaa") {
+		t.Errorf("the hostile name was echoed back into the report:\n%s", stdout)
+	}
+}
+
+// H2: a workspace whose lease is held must be reported active and kept, and the
+// invocation must not claim success. The shared lock stands in for the run
+// wrapper holding it for a run's lifetime.
+func TestReclaimTargetKeepsALeasedWorkspaceAndFails(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	baselineDebianWorker(t)
+
+	const name = "leased-workspace-0123456789ab"
+	stageStaleWorkspace(t, w, name)
+	dir := filepath.Join(w.layout.Workspaces, name)
+	lease, err := os.Open(filepath.Join(dir, remote.WorkspaceStampName)) // #nosec G304 -- the stamp is inside the test's own fake worker root.
+	if err != nil {
+		t.Fatalf("open stamp: %v", err)
+	}
+	t.Cleanup(func() { _ = lease.Close() })
+	if err := syscall.Flock(int(lease.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		t.Fatalf("hold the workspace lease: %v", err)
+	}
+
+	code := run([]string{"reclaim", "--older-than", "1h", "--yes"})
+	stdout, stderr := p.output()
+	if code != statusWorkerUnavailable {
+		t.Fatalf("exit status = %d, want %d\nstdout: %s\nstderr: %s", code, statusWorkerUnavailable, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "in use by a run") || !strings.Contains(stdout, "reclaimed 0 of 1") {
+		t.Errorf("the leased workspace was not reported as kept:\n%s", stdout)
+	}
+	mustExist(t, dir, "a leased workspace was removed")
+}
+
+// M8: a removal the worker could not perform must not exit 0. A read-only
+// workspaces root makes the rm fail exactly the way a permission or busy-mount
+// failure would on the real worker.
+func TestReclaimTargetFailsWhenARemovalDoesNot(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	baselineDebianWorker(t)
+
+	const name = "stuck-workspace-0123456789ab"
+	stageStaleWorkspace(t, w, name)
+	if err := os.Chmod(w.layout.Workspaces, 0o500); err != nil { // #nosec G302 -- deliberately unwritable so the removal fails, not a production permission.
+		t.Fatalf("make the workspaces root read-only: %v", err)
+	}
+	// Restored before the temporary directory is cleaned up, or the harness
+	// cannot remove the fixture it created.
+	t.Cleanup(func() { _ = os.Chmod(w.layout.Workspaces, 0o750) }) // #nosec G302 -- restoring the write bit for t.TempDir() cleanup.
+
+	code := run([]string{"reclaim", "--older-than", "1h", "--yes"})
+	stdout, stderr := p.output()
+	if code != statusWorkerUnavailable {
+		t.Fatalf("exit status = %d, want %d\nstdout: %s\nstderr: %s", code, statusWorkerUnavailable, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "could not remove") || !strings.Contains(stdout, "reclaimed 0 of 1") {
+		t.Errorf("the failed removal was not reported:\n%s", stdout)
+	}
+	mustExist(t, filepath.Join(w.layout.Workspaces, name), "the workspace was reported unremovable but is gone")
 }

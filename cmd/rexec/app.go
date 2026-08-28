@@ -377,16 +377,18 @@ func (a *app) sshBase(interactive bool) []string {
 // stdinIsTerminal reports whether this process's standard input is attached to
 // a terminal.
 //
-// It is deliberately a mode check rather than an isatty(3) call through a new
-// dependency: a character device is exactly the condition that distinguishes an
-// operator sitting at a prompt from a pipe, a file or a CI runner, and rexec
-// only needs the answer to decide whether a password prompt could be answered
-// at all. An unreadable stdin is treated as non-interactive, because failing
-// fast is the safe direction.
+// Two decisions ride on it: whether to ask ssh for a tty so a remote sudo
+// password prompt is readable, and whether `rexec reclaim` may prompt for
+// confirmation instead of demanding --yes. The second is destructive, which is
+// why this is a real isatty(3) ([isTerminal]) rather than the character-device
+// mode test it used to be: /dev/null is a character device, so `</dev/null`
+// counted as an operator, reached the prompt, read EOF and exited 0 where the
+// documented answer is to refuse with exit 2 (M9). A closed or unusable stdin
+// answers false for the same reason — failing towards "nobody is watching" is
+// the safe direction.
 func stdinIsTerminal() bool {
-	info, err := os.Stdin.Stat()
-	if err != nil {
+	if os.Stdin == nil {
 		return false
 	}
-	return info.Mode()&os.ModeCharDevice != 0
+	return isTerminal(os.Stdin.Fd())
 }

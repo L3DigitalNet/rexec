@@ -428,7 +428,16 @@ idle age, size and the signal that dated it. The signal is stamp when the worksp
 carries the last-used marker every run and sync refreshes, and subtree when it does not
 and the age came from the newest file anywhere below it. The workspace directory's own
 timestamp is never used: it does not change when synchronization writes deeper in the
-tree, so trusting it would delete mirrors that are in active use.
+tree, so trusting it would delete mirrors that are in active use. A workspace the worker
+could not date or size at all is reported as skipped, never as a candidate, and so is any
+directory under the workspaces root whose name is not a workspace identity.
+
+Idle age must be strictly longer than the threshold; a workspace idle for exactly the
+threshold is kept. Immediately before removing a workspace the worker rechecks it: one
+held by a run in progress is reported as in use and kept, and one used again since the
+listing is reported and kept. If any workspace named for removal is still there
+afterwards, the reason is printed per workspace and the command exits 20, so a partial
+reclamation is never reported as success.
 
 This repository's own workspace is listed like any other but is never removed, because
 this invocation is using it. Nothing outside the worker's workspaces root is reachable:

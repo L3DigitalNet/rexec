@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -119,19 +120,37 @@ func parseReclaimAge(s string) (time.Duration, error) {
 // workspaceListScript enumerates and measures every workspace in one control
 // op.
 //
-// Output is one tab-separated row per immediate child directory of the
-// workspaces root — name, size in KiB, idle epoch, signal — preceded by a
-// single "#now" line carrying the worker's clock. Idle age is computed against
-// that clock rather than the workstation's: the two disagree by seconds to
-// minutes in practice, and a threshold evaluated across the skew would classify
-// a workspace differently depending on which machine asked. "#now" cannot
-// collide with a workspace name because a workspace identity must begin with a
-// letter or digit ([worker.Layout.WorkspacePath]).
+// Output is a flat stream of NUL-terminated fields in groups of four — name,
+// size in KiB, idle epoch, signal — one group per immediate child directory of
+// the workspaces root, preceded by a group whose name field is "#now" and whose
+// size field carries the worker's clock. The framing is NUL rather than
+// line/TAB because the name field is a raw directory basename that the worker's
+// filesystem accepts verbatim: a directory named
+// "aaa<LF>victim<TAB>1<TAB>0<TAB>stamp<LF>zzz" printed into a line/TAB protocol
+// parses as several well-formed rows, one of which forges an ancient entry for
+// the innocent sibling "victim" and puts it on the removal list. NUL is the one
+// byte a POSIX filename cannot contain, so no name can close its own field or
+// open another (H1).
+//
+// Idle age is computed against the worker's clock rather than the
+// workstation's: the two disagree by seconds to minutes in practice, and a
+// threshold evaluated across the skew would classify a workspace differently
+// depending on which machine asked. "#now" cannot collide with a workspace name
+// because a workspace identity must begin with a letter or digit
+// ([worker.Layout.WorkspacePath]), which is what [validWorkspaceName] enforces
+// on this end.
 //
 // The idle signal per workspace: the stamp's mtime when the stamp file exists,
 // otherwise the newest mtime anywhere in the subtree. The workspace directory's
 // own mtime is never used — it does not move when synchronization writes deeper
 // in the tree, and trusting it would classify live mirrors as idle (issue #14).
+//
+// Measurement is fail-closed. A failed stat, find or du used to collapse into
+// an epoch or a size of 0, and an epoch of 0 reads as "idle since 1970", which
+// sorts an unmeasurable workspace to the very top of the removal list. Such a
+// workspace is now reported with the `unmeasured` signal and empty numbers, and
+// the parser keeps it out of the candidates entirely: an unknown age is not
+// evidence of idleness (H3).
 //
 // It is strictly read-only. Nothing here creates, moves or removes anything, so
 // `--dry-run` is a client-side decision about a report this script has already
@@ -143,7 +162,8 @@ func parseReclaimAge(s string) (time.Duration, error) {
 const workspaceListScript = `set -u
 root="$1"
 [ -d "$root" ] || exit 0
-printf '#now\t%s\n' "$(date +%s)"
+now=$(date +%s) || exit 1
+printf '#now\0%s\0\0\0' "$now"
 for d in "$root"/*; do
   [ -d "$d" ] || continue
   base=${d##*/}
@@ -152,14 +172,24 @@ for d in "$root"/*; do
   signal=subtree
   stamp="$d/` + remote.WorkspaceStampName + `"
   if [ -f "$stamp" ]; then
-    idle=$(stat -c %Y -- "$stamp" 2>/dev/null || :)
-    [ -n "$idle" ] && signal=stamp
+    if idle=$(stat -c %Y -- "$stamp" 2>/dev/null) && [ -n "$idle" ]; then
+      signal=stamp
+    else
+      idle=
+    fi
   fi
-  if [ -z "$idle" ]; then
-    idle=$(find "$d" -printf '%Ts\n' 2>/dev/null | awk 'BEGIN {m = 0} {if ($1 + 0 > m) m = $1 + 0} END {print m}')
+  if [ -z "$idle" ] && scan=$(find "$d" -printf '%Ts\n' 2>/dev/null); then
+    idle=$(printf '%s\n' "$scan" | awk 'BEGIN {m = 0} {if ($1 + 0 > m) m = $1 + 0} END {print m}')
   fi
-  size=$(du -sk -- "$d" 2>/dev/null | awk 'END {print $1 + 0}')
-  printf '%s\t%s\t%s\t%s\n' "$base" "$size" "${idle:-0}" "$signal"
+  if size=$(du -sk -- "$d" 2>/dev/null); then
+    size=$(printf '%s\n' "$size" | awk 'END {print $1 + 0}')
+  else
+    size=
+  fi
+  if [ -z "$idle" ] || [ -z "$size" ]; then
+    signal=unmeasured
+  fi
+  printf '%s\0%s\0%s\0%s\0' "$base" "$size" "$idle" "$signal"
 done`
 
 // Idle-signal names as the listing script reports them. They are printed
@@ -168,7 +198,35 @@ done`
 const (
 	signalStamp   = "stamp"
 	signalSubtree = "subtree"
+
+	// signalUnmeasured marks a workspace the worker could not date or size. It
+	// is reported to the operator and never selected for removal.
+	signalUnmeasured = "unmeasured"
 )
+
+// workspaceNamePattern is the shape a workspace directory name must have to be
+// reported or removed at all.
+//
+// Cross-file contract: it is the grammar internal/worker's unexported
+// workspaceSegment enforces in [worker.Layout.WorkspacePath], which is the only
+// place rexec ever creates a workspace directory. A name outside it was not
+// created by rexec — a stray directory, a legacy layout, or the planted name
+// this check exists for — so it is reported as skipped rather than measured or
+// removed. Widening the grammar in internal/worker without widening it here
+// makes newly legal workspaces silently unreclaimable; narrowing it there
+// without narrowing it here leaves this end trusting names the worker itself
+// would refuse to create.
+var workspaceNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+// validWorkspaceName reports whether name can be a workspace identity: a single
+// contained path component with no control bytes and nothing that could
+// traverse out of the workspaces root.
+func validWorkspaceName(name string) bool {
+	if name == "." || name == ".." {
+		return false
+	}
+	return workspaceNamePattern.MatchString(name)
+}
 
 // workspaceRow is one workspace as the worker reported it.
 type workspaceRow struct {
@@ -179,61 +237,157 @@ type workspaceRow struct {
 }
 
 // workspaceListing is one complete enumeration, carrying the worker clock the
-// rows must be dated against.
+// rows must be dated against plus everything the enumeration could not turn
+// into a usable row.
 type workspaceListing struct {
 	now  int64
 	rows []workspaceRow
+
+	// unmeasured names the directories the worker reported but could not date
+	// or size. They are printed so an operator sees that the workspaces root
+	// holds more than the candidate table shows — silence here would read as
+	// "nothing else is there".
+	unmeasured []string
+
+	// unreadable counts records dropped before they became rows: a name outside
+	// the workspace grammar, a duplicate, an unknown signal word, or a number
+	// that would not parse. Only the count is kept, because the very thing that
+	// makes such a record unusable makes its name unsafe to echo.
+	unreadable int
 }
 
-// parseWorkspaceListing decodes the listing script's output.
+// parseWorkspaceListing decodes the listing script's NUL-framed output.
 //
-// A malformed row is skipped rather than guessed at: a name containing a tab or
-// a newline cannot survive a line-oriented protocol, and inventing an idle age
-// for a row we cannot read would put an unidentified directory on the removal
-// list. A listing that reports workspaces without a clock is refused outright,
+// Fields arrive in groups of four, each NUL-terminated, so the trailing element
+// of the split is always the empty remainder after the final terminator. A
+// stream that does not divide into whole groups means the framing itself broke
+// — a truncated transfer, or a worker running something other than the compiled
+// script — and is refused outright rather than parsed as far as it goes: half a
+// record cannot be told from a record whose fields shifted by one, and a
+// shifted record is exactly how a name ends up in the epoch column.
+//
+// A record is dropped, never guessed at, when its name is not a workspace
+// identity, when it repeats a name already seen, when its signal word is
+// unknown, or when its numbers do not parse. Duplicates drop *both* copies: a
+// second row for one name can only come from a forged listing, and there is no
+// way to tell the forgery from the original, so neither is trusted. Coercing an
+// unparsable number to zero was the old behaviour and is precisely the bug —
+// zero is the most dangerous value in this file, because it means "idle since
+// 1970" (H1, H3).
+//
+// A listing that reports workspaces without a clock is refused outright,
 // because every threshold decision below depends on that clock.
 func parseWorkspaceListing(out string) (workspaceListing, error) {
 	var listing workspaceListing
-	for line := range strings.SplitSeq(out, "\n") {
-		line = strings.TrimRight(line, "\r")
-		if line == "" {
+	fields := strings.Split(out, "\x00")
+	if len(fields) > 0 && fields[len(fields)-1] == "" {
+		fields = fields[:len(fields)-1]
+	}
+	if len(fields)%4 != 0 {
+		return workspaceListing{}, fmt.Errorf(
+			"the worker's workspace listing is not whole records (%d NUL-separated fields, expected a multiple of 4)", len(fields))
+	}
+
+	seen := make(map[string]int, len(fields)/4)
+	for i := 0; i < len(fields); i += 4 {
+		name, sizeText, idleText, signal := fields[i], fields[i+1], fields[i+2], fields[i+3]
+		if name == "#now" {
+			listing.now = parseEpoch(sizeText)
 			continue
 		}
-		fields := strings.Split(line, "\t")
-		if len(fields) == 2 && fields[0] == "#now" {
-			listing.now = parseEpoch(fields[1])
+		if !validWorkspaceName(name) {
+			listing.unreadable++
 			continue
 		}
-		if len(fields) != 4 {
+		if _, ok := seen[name]; ok {
+			seen[name]++
+			listing.unreadable++
 			continue
 		}
-		name := fields[0]
-		if name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
+		seen[name] = 1
+		if signal == signalUnmeasured {
+			listing.unmeasured = append(listing.unmeasured, name)
 			continue
 		}
-		signal := fields[3]
 		if signal != signalStamp && signal != signalSubtree {
+			listing.unreadable++
+			continue
+		}
+		kiB, sizeOK := parseNonNegative(sizeText)
+		idle, idleOK := parseNonNegative(idleText)
+		if !sizeOK || !idleOK {
+			listing.unreadable++
 			continue
 		}
 		listing.rows = append(listing.rows, workspaceRow{
 			name:      name,
-			kiB:       parseKiB(fields[1]),
-			idleEpoch: parseEpoch(fields[2]),
+			kiB:       kiB,
+			idleEpoch: idle,
 			signal:    signal,
 		})
 	}
+
+	// A name that appeared twice was counted as unreadable above but is still on
+	// the candidate list from its first appearance; drop that copy too, so a
+	// forged duplicate cannot select the workspace it impersonates.
+	if hasDuplicates(seen) {
+		listing.rows, listing.unmeasured = dropDuplicates(seen, listing.rows, listing.unmeasured)
+	}
+
 	if len(listing.rows) > 0 && listing.now <= 0 {
 		return workspaceListing{}, errors.New("the worker did not report its clock, so idle age cannot be computed")
 	}
 	return listing, nil
 }
 
+func hasDuplicates(seen map[string]int) bool {
+	for _, n := range seen {
+		if n > 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// dropDuplicates removes every row and unmeasured entry whose name the worker
+// reported more than once. It runs after the whole stream is read, because a
+// duplicate is only visible once its second copy has arrived.
+func dropDuplicates(seen map[string]int, rows []workspaceRow, unmeasured []string) ([]workspaceRow, []string) {
+	keptRows := rows[:0]
+	for _, row := range rows {
+		if seen[row.name] == 1 {
+			keptRows = append(keptRows, row)
+		}
+	}
+	var keptNames []string
+	for _, name := range unmeasured {
+		if seen[name] == 1 {
+			keptNames = append(keptNames, name)
+		}
+	}
+	return keptRows, keptNames
+}
+
+// parseEpoch reads a clock value, treating anything unreadable as "no clock",
+// which the caller turns into a refusal.
 func parseEpoch(s string) int64 {
-	n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
-	if err != nil || n < 0 {
+	n, ok := parseNonNegative(s)
+	if !ok {
 		return 0
 	}
 	return n
+}
+
+// parseNonNegative reads one of the worker's numeric fields. The ok result is
+// what keeps a bad number from being silently coerced to zero: callers drop the
+// record instead (H3). No trimming is done — a numeric field carrying spaces
+// did not come from the compiled script.
+func parseNonNegative(s string) (int64, bool) {
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // listWorkspaces runs the enumeration against the worker's own workspaces
@@ -268,11 +422,18 @@ type reclaimCandidate struct {
 // failing to reclaim something is recoverable, removing a live mirror is not.
 // The order is oldest first, so the rows an operator most wants to see come
 // first and truncated output loses the least interesting end.
+//
+// The comparison is strictly greater than the threshold because every word this
+// command prints and documents says "idle longer than": at exactly the
+// threshold the workspace has not yet been idle longer than it, and the safe
+// reading of a boundary in a destructive command is the one that removes less
+// (L10). Callers that recheck the age on the worker must use the matching
+// boundary — see [reclaimCutoff].
 func selectReclaimCandidates(listing workspaceListing, threshold time.Duration, currentWorkspace string) []reclaimCandidate {
 	var out []reclaimCandidate
 	for _, row := range listing.rows {
 		idle := time.Duration(listing.now-row.idleEpoch) * time.Second
-		if idle < threshold {
+		if idle <= threshold {
 			continue
 		}
 		out = append(out, reclaimCandidate{
@@ -334,8 +495,20 @@ func formatIdleAge(d time.Duration) string {
 //
 // Every candidate is printed before anything is removed, including the one this
 // invocation holds, so the report is a complete account of what the threshold
-// selected rather than of what the command happens to be able to delete.
-func writeReclaimReport(w io.Writer, host string, candidates []reclaimCandidate, ageText string) {
+// selected rather than of what the command happens to be able to delete. The
+// skipped directories are printed for the same reason from the other side: a
+// workspace that could not be measured or whose record could not be read is
+// still occupying the volume the operator is trying to free, and a report that
+// mentioned only the candidates would read as an all-clear (H3).
+func writeReclaimReport(w io.Writer, host string, listing workspaceListing, candidates []reclaimCandidate, ageText string) {
+	if len(listing.unmeasured) > 0 {
+		_, _ = fmt.Fprintf(w, "skipped %d workspace(s) the worker could not measure: %s\n",
+			len(listing.unmeasured), strings.Join(listing.unmeasured, " "))
+	}
+	if listing.unreadable > 0 {
+		_, _ = fmt.Fprintf(w, "skipped %d unreadable directory entr(ies) under the workspaces root on %s\n",
+			listing.unreadable, host)
+	}
 	if len(candidates) == 0 {
 		_, _ = fmt.Fprintf(w, "no workspace on %s has been idle longer than %s\n", host, ageText)
 		return
@@ -367,10 +540,11 @@ func writeReclaimReport(w io.Writer, host string, candidates []reclaimCandidate,
 // so in its own command line.
 //
 // Anything other than y/yes declines, so an interrupted or empty answer keeps
-// the workspaces. interactive comes from [stdinIsTerminal], which answers on
-// the character-device bit rather than isatty(3): stdin redirected from
-// /dev/null therefore reaches the prompt and declines at EOF instead of being
-// refused. Both outcomes remove nothing, which is the direction that matters.
+// the workspaces. interactive comes from [stdinIsTerminal], which is a real
+// isatty(3): stdin redirected from /dev/null is a character device but not a
+// terminal, and treating it as one made `rexec reclaim </dev/null` print a
+// prompt nobody could answer and then exit 0 — contradicting the exit-2 promise
+// in --help and docs/usage.md (M9).
 func confirmReclaim(yes, interactive bool, in io.Reader, out io.Writer, count int, kiB int64) (bool, error) {
 	if yes {
 		return true, nil
@@ -407,40 +581,176 @@ func confirmReclaim(yes, interactive bool, in io.Reader, out io.Writer, count in
 // behind an unrelated cold install (or the reverse) would violate NFR-003 for
 // no gain.
 //
-// Each successful removal prints its name, so the client reports what actually
-// went rather than what it asked for.
+// Removal is NOT the listing's decision replayed. Between the enumeration and
+// this script a run can have started in one of the selected workspaces, and the
+// old script removed whatever the client named, so a workspace that became busy
+// in that window was destroyed under a live rsync. Each name is therefore
+// rechecked here, immediately before its own `rm -rf` (H2):
+//
+//   - flock: a run wrapper holds a shared lock on the workspace's stamp file for
+//     its whole lifetime, so an exclusive non-blocking lock that cannot be taken
+//     proves someone is using the workspace right now — reported as `active`.
+//     The probe deliberately fails closed: if `flock` is missing the command
+//     fails, no lock is taken, and the workspace is reported active and kept.
+//   - age: the stamp is re-stated (or the subtree rescanned when there is no
+//     stamp) and compared against the cutoff epoch the client computed from the
+//     same listing clock, so a workspace touched since the listing is reported
+//     `skipped-newer` instead of removed. A stamp whose mtime cannot be read or
+//     is not a plain number is `failed`, never removed on a guess.
+//
+// A residual window remains between releasing the probe lock and the `rm`; it
+// is bounded by the age recheck that follows it, and closing it fully would
+// mean holding a lock across the removal of the very file the lock is on. What
+// makes this safe overall is still the threshold, not the probe.
+//
+// The containment discipline mirrors the residue reclamation in manage.go and
+// is structural rather than advisory: a name that is empty, ".", ".." or that
+// carries a slash is skipped, so even a listing that was wrong or a response
+// that was tampered with cannot make the removal leave the workspaces root. The
+// root itself never comes from the client.
+//
+// The worker's own mutation lock is deliberately NOT taken. It serializes the
+// shared tool store; workspaces are per-client state, and queueing reclamation
+// behind an unrelated cold install (or the reverse) would violate NFR-003 for
+// no gain.
+//
+// Output is NUL-framed pairs — outcome, then name — for the same reason the
+// listing is (see [workspaceListScript]): the name is echoed back from the
+// argument list, and a line protocol would let a planted name forge outcomes
+// for its neighbours. A name skipped by the containment guard produces no pair
+// at all, which the client reports as an unaccounted-for target rather than as
+// a success.
+//
+// Requirements: a POSIX shell, GNU coreutils `stat`, GNU `find` (for -printf)
+// and util-linux `flock`, all part of the Debian worker baseline the
+// compatibility probe validates.
 const reclaimWorkspacesScript = `set -u
 root="$1"
-shift
+cutoff="$2"
+shift 2
 for base in "$@"; do
   case "$base" in ''|.|..|*/*) continue ;; esac
   target="$root/$base"
-  [ -d "$target" ] || continue
-  rm -rf -- "$target" && printf 'rexec-reclaimed %s\n' "$base"
+  if [ ! -d "$target" ]; then
+    printf 'absent\0%s\0' "$base"
+    continue
+  fi
+  stamp="$target/` + remote.WorkspaceStampName + `"
+  idle=
+  if [ -f "$stamp" ]; then
+    if ! flock -n -x "$stamp" true; then
+      printf 'active\0%s\0' "$base"
+      continue
+    fi
+    idle=$(stat -c %Y -- "$stamp" 2>/dev/null) || idle=
+  elif scan=$(find "$target" -printf '%Ts\n' 2>/dev/null); then
+    idle=$(printf '%s\n' "$scan" | awk 'BEGIN {m = 0} {if ($1 + 0 > m) m = $1 + 0} END {print m}')
+  fi
+  case "$idle" in
+    ''|*[!0-9]*)
+      printf 'failed\0%s\0' "$base"
+      continue
+      ;;
+  esac
+  if [ "$idle" -ge "$cutoff" ]; then
+    printf 'skipped-newer\0%s\0' "$base"
+    continue
+  fi
+  if rm -rf -- "$target"; then
+    printf 'removed\0%s\0' "$base"
+  else
+    printf 'failed\0%s\0' "$base"
+  fi
 done`
 
-// reclaimWorkspaces removes the named workspaces and reports which ones went.
+// Per-name removal outcomes, exactly as reclaimWorkspacesScript prints them.
+// Cross-file contract: the script's printf calls and this set are the two ends
+// of one vocabulary; an outcome the client does not recognize is treated as a
+// failure rather than ignored.
+const (
+	outcomeRemoved      = "removed"
+	outcomeAbsent       = "absent"
+	outcomeActive       = "active"
+	outcomeSkippedNewer = "skipped-newer"
+	outcomeFailed       = "failed"
+)
+
+// reclaimResult is one authorized target's fate.
+type reclaimResult struct {
+	name string
+
+	// outcome is one of the tokens above, or empty when the worker reported
+	// nothing for a name the client authorized.
+	outcome string
+}
+
+// removed reports whether the workspace is gone: either this invocation removed
+// it, or it had already disappeared between the listing and the removal.
+func (r reclaimResult) removed() bool {
+	return r.outcome == outcomeRemoved || r.outcome == outcomeAbsent
+}
+
+// explain renders the outcome for the operator. Every non-removal is explained,
+// because "reclaimed 3 of 5" without the two reasons is exactly the report that
+// makes an operator rerun the command instead of looking at the workspace.
+func (r reclaimResult) explain() string {
+	switch r.outcome {
+	case outcomeAbsent:
+		return fmt.Sprintf("%s: already gone", r.name)
+	case outcomeActive:
+		return fmt.Sprintf("%s: in use by a run on the worker, kept", r.name)
+	case outcomeSkippedNewer:
+		return fmt.Sprintf("%s: used again since the listing, kept", r.name)
+	case outcomeFailed:
+		return fmt.Sprintf("%s: the worker could not remove it", r.name)
+	case "":
+		return fmt.Sprintf("%s: the worker reported no outcome", r.name)
+	default:
+		return fmt.Sprintf("%s: unrecognized worker outcome %q", r.name, r.outcome)
+	}
+}
+
+// reclaimCutoff is the epoch a workspace must be older than to stay removable.
+//
+// It is derived from the listing's own worker clock rather than from a fresh
+// one, so the recheck on the worker applies exactly the boundary
+// [selectReclaimCandidates] applied to the report the operator approved: a
+// workspace is removable when its mtime is strictly below the cutoff, which is
+// the same "idle longer than the threshold" test seen from the other side
+// (L10).
+func reclaimCutoff(now int64, threshold time.Duration) int64 {
+	return now - int64(threshold/time.Second)
+}
+
+// reclaimWorkspaces removes the named workspaces and reports the fate of every
+// one of them, in the order they were authorized.
 //
 // Each name is validated against the reported root locally before any command
-// exists, using the same containment helper the clean path removes with, so a
-// name that could not be a contained child never reaches the script's own
-// guard. The two checks are redundant on purpose: this is the one command that
-// deletes state belonging to checkouts it cannot see.
-func (rc *runContext) reclaimWorkspaces(ctx context.Context, l worker.Layout, names []string) ([]string, error) {
+// exists — against the workspace identity grammar and then the containment
+// helper the clean path removes with — so a name that could not be a contained
+// child never reaches the script's own guard. The checks are redundant on
+// purpose: this is the one command that deletes state belonging to checkouts it
+// cannot see.
+//
+// Every authorized name gets a result even when the worker reported nothing for
+// it, because a silent omission and a success are indistinguishable to a caller
+// that only counts removals — which is how a partial failure used to exit 0
+// (M8).
+func (rc *runContext) reclaimWorkspaces(ctx context.Context, l worker.Layout, names []string, cutoff int64) ([]reclaimResult, error) {
 	if len(names) == 0 {
 		return nil, nil
 	}
-	argv := make([]string, 0, len(names)+5)
-	argv = append(argv, "sh", "-c", reclaimWorkspacesScript, "rexec-reclaim-workspaces", l.Workspaces)
+	argv := make([]string, 0, len(names)+6)
+	argv = append(argv, "sh", "-c", reclaimWorkspacesScript, "rexec-reclaim-workspaces",
+		l.Workspaces, strconv.FormatInt(cutoff, 10))
 	for _, name := range names {
-		// Single-component first, containment second. ValidateUnderRoot alone
-		// accepts a nested relative path ("a/b") because it does resolve inside
-		// the root, but the script's own guard skips any name carrying a slash
-		// — so a nested name would be silently dropped instead of removed.
-		// Refusing it here keeps the two boundaries agreeing on what a
-		// workspace name is.
-		if name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
-			return nil, fmt.Errorf("refusing to remove workspace %q: not a single path component", name)
+		// Identity first, containment second. ValidateUnderRoot alone accepts a
+		// nested relative path ("a/b") because it does resolve inside the root,
+		// but the script's own guard skips any name carrying a slash — so a
+		// nested name would be silently dropped instead of removed. Refusing it
+		// here keeps the two boundaries agreeing on what a workspace name is.
+		if !validWorkspaceName(name) {
+			return nil, fmt.Errorf("refusing to remove workspace %q: not a workspace identity", name)
 		}
 		if _, err := safety.ValidateUnderRoot(l.Workspaces, name); err != nil {
 			return nil, fmt.Errorf("refusing to remove workspace %q: %w", name, err)
@@ -451,13 +761,36 @@ func (rc *runContext) reclaimWorkspaces(ctx context.Context, l worker.Layout, na
 	if err != nil {
 		return nil, err
 	}
-	var reclaimed []string
-	for line := range strings.SplitSeq(out, "\n") {
-		if name, ok := strings.CutPrefix(strings.TrimSpace(line), "rexec-reclaimed "); ok {
-			reclaimed = append(reclaimed, name)
+	return matchReclaimOutcomes(names, out), nil
+}
+
+// matchReclaimOutcomes pairs each authorized name with the outcome the worker
+// reported for it.
+//
+// Outcomes are looked up by name rather than by position: the script skips a
+// name its containment guard rejects, so positions do not necessarily line up,
+// and an outcome for a name that was never authorized is discarded instead of
+// being allowed to stand in for one that was.
+// A stream that does not divide into whole pairs is discarded entirely rather
+// than read as far as it goes: a shift of one field swaps outcomes onto the
+// wrong names, and "removed" reported for the wrong workspace is a false
+// success. Every name then reports no outcome, which is a failure.
+func matchReclaimOutcomes(names []string, out string) []reclaimResult {
+	fields := strings.Split(out, "\x00")
+	if len(fields) > 0 && fields[len(fields)-1] == "" {
+		fields = fields[:len(fields)-1]
+	}
+	reported := make(map[string]string, len(names))
+	if len(fields)%2 == 0 {
+		for i := 0; i < len(fields); i += 2 {
+			reported[fields[i+1]] = fields[i]
 		}
 	}
-	return reclaimed, nil
+	results := make([]reclaimResult, 0, len(names))
+	for _, name := range names {
+		results = append(results, reclaimResult{name: name, outcome: reported[name]})
+	}
+	return results
 }
 
 // cmdReclaimTarget implements `rexec reclaim`: report every workspace idle
@@ -486,7 +819,7 @@ func cmdReclaimTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		}
 
 		candidates := selectReclaimCandidates(listing, threshold, rc.workspaceID)
-		writeReclaimReport(os.Stdout, rc.root.Remote.Host, candidates, inv.opts.reclaimOlderThan)
+		writeReclaimReport(os.Stdout, rc.root.Remote.Host, listing, candidates, inv.opts.reclaimOlderThan)
 
 		if inv.opts.reclaimDryRun {
 			fmt.Println("dry run: nothing was removed")
@@ -511,14 +844,39 @@ func cmdReclaimTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		for _, c := range removable {
 			names = append(names, c.name)
 		}
-		reclaimed, err := rc.reclaimWorkspaces(ctx, view.compat.Layout, names)
+		results, err := rc.reclaimWorkspaces(ctx, view.compat.Layout, names,
+			reclaimCutoff(listing.now, threshold))
 		if err != nil {
 			return rc.fail(rec, reasonWorkerUnavailable, err)
 		}
-		for _, name := range reclaimed {
-			fmt.Printf("removed %s:%s\n", rc.root.Remote.Host, path.Join(view.compat.Layout.Workspaces, name))
+
+		removed := 0
+		var kept []string
+		for _, r := range results {
+			if r.outcome == outcomeRemoved {
+				removed++
+				fmt.Printf("removed %s:%s\n", rc.root.Remote.Host, path.Join(view.compat.Layout.Workspaces, r.name))
+				continue
+			}
+			if r.removed() {
+				removed++
+			} else {
+				kept = append(kept, r.name)
+			}
+			fmt.Println(r.explain())
 		}
-		fmt.Printf("reclaimed %d of %d workspace(s)\n", len(reclaimed), len(removable))
+		fmt.Printf("reclaimed %d of %d workspace(s)\n", removed, len(removable))
+
+		// An authorized workspace that is still on the worker means the command
+		// did not do what it was asked to do, whether the worker refused it (a
+		// run holds it, it was touched again) or failed at it. Exiting 0 there
+		// tells a script the volume was freed when it was not, which is the
+		// defect this reports (M8). The reasons are already printed above.
+		if len(kept) > 0 {
+			return rc.fail(rec, reasonWorkerUnavailable, fmt.Errorf(
+				"%d of %d workspace(s) were not removed: %s",
+				len(kept), len(removable), strings.Join(kept, " ")))
+		}
 		return 0, nil
 	})
 }

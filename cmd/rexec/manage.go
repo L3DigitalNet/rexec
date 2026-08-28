@@ -515,17 +515,53 @@ func (rc *runContext) cleanTargets(ctx context.Context, inv targetInvocation, vi
 }
 
 // workspaceEntriesScript lists the immediate children of one workspace
-// directory, one name per line. Names carrying a newline are impossible to
-// report in a line-oriented protocol, so they are skipped rather than
-// misreported; a missing workspace lists nothing.
+// directory as NUL-terminated names; a missing workspace lists nothing.
+//
+// The framing is NUL, not a line per name, because these names are created by
+// whatever commands the repository runs remotely and are echoed straight back
+// into a removal list. A line protocol read with TrimSpace made " victim " and
+// "victim" the same name and let a name containing a newline inject a second
+// entry, so a directory could nominate a sibling it does not own for removal
+// (M5). NUL is the one byte a POSIX filename cannot contain, so no name can end
+// its own field or begin another.
 const workspaceEntriesScript = `set -u
 dir="$1"
 [ -d "$dir" ] || exit 0
 for entry in "$dir"/* "$dir"/.[!.]*; do
   [ -e "$entry" ] || continue
-  printf '%s\n' "${entry##*/}"
+  printf '%s\0' "${entry##*/}"
 done`
 
+// safeEntryName reports whether name may be treated as one child of a
+// workspace.
+//
+// It is deliberately laxer than reclaim's [validWorkspaceName]: a workspace
+// child is an ordinary directory name a project's own tooling created, and
+// dotfile names like ".venv" are exactly what `clean --cache` exists to remove,
+// so a leading dot is legal here where it is not for a workspace identity. What
+// it refuses is anything that could not be a single contained child: the
+// traversal names, a slash, and control bytes.
+//
+// Cross-file contract on the control bytes: [remote.Client.RemoveUnderRoot]
+// refuses any removal path containing a newline, so such an entry could never
+// be removed anyway — dropping it here leaves it in place instead of failing
+// the whole clean, and no caller may "fix" this by trimming or rewriting the
+// name into one the transport accepts, which would aim the removal at a
+// different directory.
+func safeEntryName(name string) bool {
+	if name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
+		return false
+	}
+	return !strings.ContainsFunc(name, func(r rune) bool { return r < 0x20 || r == 0x7f })
+}
+
+// workspaceEntries returns the workspace's children, sorted.
+//
+// Names are used verbatim — no trimming — because trimming invents a name the
+// worker never reported and would aim a removal at the wrong directory when
+// both " x " and "x" exist. A name that fails [safeEntryName] is dropped: the
+// entry is left in place, which is the recoverable direction for a cleanup
+// command.
 func (rc *runContext) workspaceEntries(ctx context.Context, view workerView) ([]string, error) {
 	out, err := rc.control(ctx, "workspace-entries",
 		[]string{"sh", "-c", workspaceEntriesScript, "rexec-workspace-entries", view.workspace})
@@ -533,9 +569,8 @@ func (rc *runContext) workspaceEntries(ctx context.Context, view workerView) ([]
 		return nil, err
 	}
 	var entries []string
-	for line := range strings.SplitSeq(out, "\n") {
-		name := strings.TrimSpace(line)
-		if name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
+	for name := range strings.SplitSeq(out, "\x00") {
+		if !safeEntryName(name) {
 			continue
 		}
 		entries = append(entries, name)

@@ -14,11 +14,13 @@ import (
 // last opened for a run or a sync.
 //
 // Cross-file contract: it is written here by [Client.EnsureWorkspace] and read
-// by the `reclaim` listing script in cmd/rexec/reclaim.go, which treats a
-// workspace carrying it as having a `stamp` idle signal and falls back to a
-// subtree scan when it is absent. Renaming it in one place silently downgrades
-// every workspace to the expensive fallback rather than failing, so both ends
-// must move together.
+// by both `reclaim` scripts in cmd/rexec/reclaim.go — the listing script treats
+// a workspace carrying it as having a `stamp` idle signal and falls back to a
+// subtree scan when it is absent, and the removal script re-stats it and takes
+// an exclusive `flock` on it to prove no run holds the workspace. Renaming it
+// in one place silently downgrades every workspace to the expensive fallback
+// and disarms the lock probe rather than failing, so all ends must move
+// together.
 //
 // It lives beside the mirror rather than inside it, because rsync owns the
 // mirror's contents and would delete a file the local tree does not have.
@@ -34,11 +36,15 @@ const WorkspaceStampName = "last-used"
 // moment of use here costs nothing: this control op already runs before every
 // run and every sync.
 //
-// The stamp write is deliberately best effort. A workspace whose stamp cannot
-// be written is still reclaimable through the subtree fallback, and refusing to
-// run a caller's command because a zero-byte marker could not be touched would
-// trade a cheap degradation for an outage. The directory creation is not best
-// effort: without it synchronization has nowhere to write.
+// Both halves are mandatory, and the stamp deliberately stopped being best
+// effort. A workspace whose stamp cannot be refreshed keeps whatever mtime it
+// last had, so `rexec reclaim` reads a stale timestamp as proof of idleness and
+// removes a mirror that is in use right now; the subtree fallback does not save
+// it, because that fallback only applies when the stamp file is *absent*. The
+// failure is also the one the reclamation lease depends on: the wrapper holds a
+// shared lock on this same file for the run's lifetime, so a stamp that cannot
+// be written is a workspace that cannot be protected. Failing the invocation
+// here is loud and recoverable; a silently unrefreshed stamp is neither.
 func (c *Client) EnsureWorkspace(ctx context.Context, workspace, worktree string) error {
 	if strings.TrimSpace(workspace) == "" || strings.TrimSpace(worktree) == "" {
 		return &Error{
@@ -56,6 +62,6 @@ func (c *Client) EnsureWorkspace(ctx context.Context, workspace, worktree string
 	}
 	stamp := path.Join(workspace, WorkspaceStampName)
 	cmd := shell.QuoteCommand([]string{"mkdir", "-p", "--", worktree}) +
-		" && { " + shell.QuoteCommand([]string{"touch", "--", stamp}) + " || :; }"
+		" && " + shell.QuoteCommand([]string{"touch", "--", stamp})
 	return c.runControl(ctx, "workspace", cmd)
 }

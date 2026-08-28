@@ -264,15 +264,26 @@ func TestSSHBaseAllocatesATTYOnlyWhenInteractive(t *testing.T) {
 	}
 }
 
-// The terminal test drives both the tty request and the Interactive flag handed
-// to internal/provision, so it must answer for a real character device and for a
-// pipe alike.
+// The terminal test drives the tty request, the Interactive flag handed to
+// internal/provision, and — destructively — whether `rexec reclaim` may prompt
+// instead of demanding --yes. /dev/null is the case that matters: it is a
+// character device but not a terminal, and the mode-bit test this replaced said
+// yes to it, so an unattended `reclaim </dev/null` prompted nobody and exited 0
+// (M9).
 func TestStdinIsTerminal(t *testing.T) {
 	charDevice, err := os.Open(os.DevNull)
 	if err != nil {
 		t.Fatalf("open %s: %v", os.DevNull, err)
 	}
 	t.Cleanup(func() { _ = charDevice.Close() })
+
+	// A pty master is the only terminal a test can rely on having: the test
+	// binary's own stdin is a pipe or a file under `go test`.
+	terminal, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
+	if err != nil {
+		t.Skipf("no pty available to prove the positive case: %v", err)
+	}
+	t.Cleanup(func() { _ = terminal.Close() })
 
 	reader, writer, err := os.Pipe()
 	if err != nil {
@@ -296,9 +307,10 @@ func TestStdinIsTerminal(t *testing.T) {
 		stdin *os.File
 		want  bool
 	}{
-		// os.DevNull is a character device, which is what a terminal is too:
-		// the mode bit is the property rexec actually depends on.
-		{name: "character device", stdin: charDevice, want: true},
+		{name: "terminal", stdin: terminal, want: true},
+		// A character device that is not a terminal. Nobody can answer a
+		// prompt on it, so it must not be treated as an operator.
+		{name: "character device", stdin: charDevice, want: false},
 		{name: "pipe", stdin: reader, want: false},
 		{name: "unusable descriptor", stdin: closed, want: false},
 	} {

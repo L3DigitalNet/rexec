@@ -233,14 +233,18 @@ func setStdin(t *testing.T, f *os.File) {
 	t.Cleanup(func() { os.Stdin = previous })
 }
 
-// terminalStdin makes stdin look like an operator's terminal: os.DevNull is a
-// character device, which is the property rexec tests for, and it reads as EOF
-// so nothing can block on it.
+// terminalStdin gives the test an operator's terminal on stdin.
+//
+// It must be a real terminal, not os.DevNull: stdinIsTerminal is an isatty(3)
+// since M9, and /dev/null — a character device that no operator can answer on —
+// is exactly the case that must now read as unattended. A pty master is the
+// only terminal a `go test` process can rely on being able to open; nothing
+// ever reads from it, so no test can block on it.
 func terminalStdin(t *testing.T) {
 	t.Helper()
-	f, err := os.Open(os.DevNull)
+	f, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
 	if err != nil {
-		t.Fatalf("open %s: %v", os.DevNull, err)
+		t.Skipf("no pty available to stand in for an operator's terminal: %v", err)
 	}
 	t.Cleanup(func() { _ = f.Close() })
 	setStdin(t, f)
