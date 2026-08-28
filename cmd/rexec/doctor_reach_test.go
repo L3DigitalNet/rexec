@@ -414,3 +414,76 @@ func TestProbeOutputBoundedByDeadlineDespiteLingeringChild(t *testing.T) {
 		t.Fatal("probeOutput() did not return: the deadline is not a bound")
 	}
 }
+
+// The documented bound in FR-028 and docs/usage.md is a total, and os/exec's
+// WaitDelay runs *after* the deadline fires, so the two constants add. Pinning
+// the sum is the only thing that stops a future edit to either one from making
+// the published number quietly false.
+func TestDiagnosisBudgetMatchesTheDocumentedBound(t *testing.T) {
+	t.Parallel()
+
+	if got := diagnosisTimeout + probeWaitDelay; got != diagnosisBudget {
+		t.Errorf("diagnosisTimeout + probeWaitDelay = %v, want the documented %v", got, diagnosisBudget)
+	}
+}
+
+// collidingStatus is the shape M7 is about: two peers whose MagicDNS shortname
+// is the same label, on different tailnets, one of which is also identified by
+// the exact address `ssh -G` resolved the alias to. Only the address makes the
+// choice unambiguous, and the states are made opposite so the clause names
+// which peer won.
+const collidingStatus = `{
+  "Peer": {
+    "nodekey:aaaa": {
+      "DNSName": "rexec.team-a.example.",
+      "TailscaleIPs": ["192.0.2.42"],
+      "Online": true,
+      "CurAddr": "203.0.113.7:41641",
+      "LastSeen": "2026-08-27T22:59:30Z",
+      "LastHandshake": "2026-08-27T22:59:30Z"
+    },
+    "nodekey:bbbb": {
+      "DNSName": "rexec.team-b.example.",
+      "TailscaleIPs": ["192.0.2.43"],
+      "Online": false,
+      "LastSeen": "2026-08-27T22:00:00Z",
+      "LastHandshake": "0001-01-01T00:00:00Z"
+    }
+  }
+}`
+
+// An exact tailnet-IP match must beat a short-label match on another peer, and
+// the answer must not depend on Go's randomized map iteration order (M7).
+func TestClassifyTailnetPeerPrefersTheStrongestMatch(t *testing.T) {
+	t.Parallel()
+
+	now := mustTime(t, fixtureNow)
+	// hostCandidates order: the configured alias first, the ssh-resolved
+	// destination second. The alias label matches both peers; the resolved
+	// address matches only the second.
+	hosts := []string{"rexec", "192.0.2.43"}
+
+	want := "tailnet: peer offline (last seen 1h ago)"
+	// Repeated because the bug this pins was intermittent by construction: a
+	// single pass could pick the right peer by luck.
+	for i := range 50 {
+		if got := classifyTailnetPeer([]byte(collidingStatus), hosts, now); got != want {
+			t.Fatalf("pass %d: classifyTailnetPeer() = %q, want %q", i, got, want)
+		}
+	}
+}
+
+// With no address to disambiguate them, two label-colliding peers must still
+// produce the same clause on every run: an operator cannot act on a diagnosis
+// that names a different host each time they retry.
+func TestClassifyTailnetPeerIsStableAcrossRuns(t *testing.T) {
+	t.Parallel()
+
+	now := mustTime(t, fixtureNow)
+	first := classifyTailnetPeer([]byte(collidingStatus), []string{"rexec"}, now)
+	for i := range 50 {
+		if got := classifyTailnetPeer([]byte(collidingStatus), []string{"rexec"}, now); got != first {
+			t.Fatalf("pass %d: classifyTailnetPeer() = %q, want the stable %q", i, got, first)
+		}
+	}
+}

@@ -33,21 +33,31 @@ import (
 //     propagates an error, because a diagnostic aid must not be able to break
 //     the diagnostic it decorates.
 
-// diagnosisTimeout is the hard bound on everything this file does: the
-// `ssh -G` alias resolution and the `tailscale status --json` probe share one
-// deadline, so the clause can never add more than this to a failure line the
-// operator is already waiting out. Sharing rather than budgeting per probe is
-// what keeps the documented "bounded to 5 seconds" (docs/usage.md) literally
-// true; a slow resolver simply spends the tailscale probe's budget and the
-// clause degrades to "status unavailable".
-const diagnosisTimeout = 5 * time.Second
-
+// The wall-clock ceiling on everything this file does, split between the
+// deadline and the post-cancellation grace so that the two together are the
+// number FR-028 and docs/usage.md state ("bounded to 5 seconds in total").
+//
+// diagnosisTimeout is shared, not budgeted per probe: the `ssh -G` alias
+// resolution and the `tailscale status --json` probe run under one deadline, so
+// a slow resolver simply spends the tailscale probe's share and the clause
+// degrades to "status unavailable" rather than extending the wait.
+//
 // probeWaitDelay is the grace os/exec gets after cancellation before it closes
-// the probe's output plumbing. Without it a descendant that inherited the
-// stdout pipe can hold Output() open past the deadline; see
-// isolateProbeProcessGroup (doctor_probe_unix.go) for the other half of the
-// bound.
-const probeWaitDelay = time.Second
+// the probe's output plumbing; without it a descendant that inherited the
+// stdout pipe can hold Output() open past the deadline (see
+// isolateProbeProcessGroup in doctor_probe_unix.go for the other half of the
+// bound). It is therefore additive: a probe cancelled at the deadline can still
+// hold the caller for probeWaitDelay afterwards, which is why the deadline is 4
+// seconds and not 5. Raising either constant without lowering the other makes
+// the documented total false — [TestDiagnosisBudgetMatchesTheDocumentedBound]
+// pins the sum.
+const (
+	diagnosisTimeout = 4 * time.Second
+	probeWaitDelay   = time.Second
+
+	// diagnosisBudget is the documented total the two constants must sum to.
+	diagnosisBudget = 5 * time.Second
+)
 
 // lookPath resolves a probe binary (tailscale, ssh). It is a package-level
 // seam purely so tests can drive the "not installed" branches below without
@@ -241,7 +251,8 @@ func parseSSHConfigHostname(raw []byte) string {
 // classifyTailnetPeer turns a `tailscale status --json` document into the
 // operator-facing clause for the worker, which hosts names in the order
 // hostCandidates built them (configured host first, ssh-resolved destination
-// second); any one of them matching is the peer.
+// second). Which peer those names select, when more than one could, is
+// [selectTailnetPeer]'s contract.
 //
 // It is pure so the whole decision table is testable from fixtures with no
 // tailnet and no network; `now` is a parameter for the same reason. Malformed
@@ -253,68 +264,135 @@ func classifyTailnetPeer(raw []byte, hosts []string, now time.Time) string {
 	if err := json.Unmarshal(raw, &status); err != nil {
 		return fmt.Sprintf("tailnet: status unavailable (%s)", firstLine(err.Error()))
 	}
-	for _, peer := range status.Peer {
-		if !peerMatchesAnyHost(peer, hosts) {
-			continue
-		}
-		if !peer.Online {
-			return fmt.Sprintf("tailnet: peer offline (last seen %s)", relativeLastSeen(peer.LastSeen, now))
-		}
-		// A handshake dated in the future makes every age below meaningless
-		// and would otherwise read as "0 seconds old", i.e. a healthy
-		// datapath, on a machine whose clock is simply wrong (Codex review
-		// L11). Refusing to judge is the only honest answer.
-		if peer.LastHandshake.After(now) {
-			return "tailnet: peer handshake time is in the future (clock skew?) — layer cannot be judged"
-		}
-		if peer.LastHandshake.IsZero() || now.Sub(peer.LastHandshake) > staleHandshake {
-			return fmt.Sprintf(
-				"tailnet: peer advertised online but %s — datapath likely dead (host/container down); ssh layer cannot be judged",
-				handshakePhrase(peer.LastHandshake, now))
-		}
-		return fmt.Sprintf("tailnet: peer active via %s — ssh layer (sshd/host) is the suspect", peerPath(peer))
+	peer, ok := selectTailnetPeer(status, hosts)
+	if !ok {
+		return "tailnet: host is not a tailnet peer"
 	}
-	return "tailnet: host is not a tailnet peer"
+	if !peer.Online {
+		return fmt.Sprintf("tailnet: peer offline (last seen %s)", relativeLastSeen(peer.LastSeen, now))
+	}
+	// A handshake dated in the future makes every age below meaningless and
+	// would otherwise read as "0 seconds old", i.e. a healthy datapath, on a
+	// machine whose clock is simply wrong (Codex review L11). Refusing to judge
+	// is the only honest answer.
+	if peer.LastHandshake.After(now) {
+		return "tailnet: peer handshake time is in the future (clock skew?) — layer cannot be judged"
+	}
+	if peer.LastHandshake.IsZero() || now.Sub(peer.LastHandshake) > staleHandshake {
+		return fmt.Sprintf(
+			"tailnet: peer advertised online but %s — datapath likely dead (host/container down); ssh layer cannot be judged",
+			handshakePhrase(peer.LastHandshake, now))
+	}
+	return fmt.Sprintf("tailnet: peer active via %s — ssh layer (sshd/host) is the suspect", peerPath(peer))
 }
 
-// peerMatchesAnyHost decides whether a peer is the configured worker under any
-// of its candidate names.
-func peerMatchesAnyHost(peer tailnetPeer, hosts []string) bool {
-	for _, host := range hosts {
-		if peerMatchesHost(peer, host) {
-			return true
-		}
-	}
-	return false
-}
+// How strongly a candidate name identified a peer. The order is the selection
+// precedence, strongest last, and it is the whole point of the type: a tailnet
+// of any size contains short MagicDNS labels that collide with an unrelated
+// ssh alias, so a label hit must never outrank an exact address or FQDN hit
+// (Codex review M7).
+type peerMatch int
 
-// peerMatchesHost decides whether a peer is the configured worker under one
-// candidate name.
+const (
+	matchNone peerMatch = iota
+	matchLabel
+	matchFQDN
+	matchIP
+)
+
+// selectTailnetPeer picks the one peer the configured worker refers to, or
+// reports that no peer matches.
 //
-// A candidate may be an ssh alias, a bare tailnet name, a full MagicDNS name
-// or a tailnet IP. Matching is textual on both shapes tailscale reports: an
-// exact IP, or the first DNSName label case-insensitively, which is what
-// MagicDNS shortnames and a matching alias both look like. An alias that
-// resembles nothing in the tailnet is handled upstream by hostCandidates
-// asking ssh what it resolves to. A miss costs only the weaker "not a tailnet
-// peer" clause, never a wrong verdict.
-func peerMatchesHost(peer tailnetPeer, host string) bool {
+// Selection used to be "the first peer a Go map range happened to yield that
+// matched any candidate under any rule". Both halves of that were bugs (M7):
+// map iteration order is randomized per run, so a tailnet with two matching
+// peers produced a different diagnosis clause on each `doctor` invocation, and
+// a weak short-label match on one peer could beat an exact tailnet-IP match on
+// another. Either makes the clause point the operator at the wrong host, which
+// is worse than the missing clause this file exists to replace.
+//
+// The order is therefore total and explicit: strongest match kind first
+// (exact tailnet IP, then exact MagicDNS FQDN, then short label), candidates
+// within a kind in the order hostCandidates built them (the configured host as
+// written, then the destination `ssh -G` resolved it to), and peers within that
+// in a sorted order that does not depend on the map.
+func selectTailnetPeer(status tailnetStatus, hosts []string) (tailnetPeer, bool) {
+	peers := sortedPeers(status)
+	for _, want := range []peerMatch{matchIP, matchFQDN, matchLabel} {
+		for _, host := range hosts {
+			for _, peer := range peers {
+				if peerMatchStrength(peer, host) == want {
+					return peer, true
+				}
+			}
+		}
+	}
+	return tailnetPeer{}, false
+}
+
+// sortedPeers flattens the status document's peer map into a stable order.
+//
+// The sort keys are the two fields a match can be made on, with the map key
+// (the node's public key, unique per peer) as the final tiebreak so the order
+// is total even for peers that share a name or report no addresses at all.
+func sortedPeers(status tailnetStatus) []tailnetPeer {
+	keys := make([]string, 0, len(status.Peer))
+	for key := range status.Peer {
+		keys = append(keys, key)
+	}
+	slices.SortFunc(keys, func(a, b string) int {
+		pa, pb := status.Peer[a], status.Peer[b]
+		if c := strings.Compare(pa.DNSName, pb.DNSName); c != 0 {
+			return c
+		}
+		if c := strings.Compare(firstIP(pa), firstIP(pb)); c != 0 {
+			return c
+		}
+		return strings.Compare(a, b)
+	})
+	peers := make([]tailnetPeer, 0, len(keys))
+	for _, key := range keys {
+		peers = append(peers, status.Peer[key])
+	}
+	return peers
+}
+
+func firstIP(peer tailnetPeer) string {
+	if len(peer.TailscaleIPs) == 0 {
+		return ""
+	}
+	return peer.TailscaleIPs[0]
+}
+
+// peerMatchStrength reports how a peer is identified by one candidate name, or
+// matchNone.
+//
+// A candidate may be an ssh alias, a bare tailnet name, a full MagicDNS name or
+// a tailnet IP. Matching is textual on both shapes tailscale reports. The short
+// label is included because a MagicDNS shortname and a matching alias both look
+// like it, but it is the weakest rule — see [peerMatch] — precisely because it
+// is the one that collides. An alias that resembles nothing in the tailnet is
+// handled upstream by hostCandidates asking ssh what it resolves to. A miss
+// costs only the weaker "not a tailnet peer" clause, never a wrong verdict.
+func peerMatchStrength(peer tailnetPeer, host string) peerMatch {
 	host = strings.TrimSuffix(strings.TrimSpace(host), ".")
 	if host == "" {
-		return false
+		return matchNone
 	}
 	if slices.Contains(peer.TailscaleIPs, host) {
-		return true
+		return matchIP
 	}
 	name := strings.TrimSuffix(peer.DNSName, ".")
 	if name == "" {
-		return false
+		return matchNone
 	}
 	if strings.EqualFold(name, host) {
-		return true
+		return matchFQDN
 	}
-	label, _, _ := strings.Cut(name, ".")
-	return label != "" && strings.EqualFold(label, host)
+	if label, _, _ := strings.Cut(name, "."); label != "" && strings.EqualFold(label, host) {
+		return matchLabel
+	}
+	return matchNone
 }
 
 // peerPath reports how traffic to an online peer currently flows. CurAddr is

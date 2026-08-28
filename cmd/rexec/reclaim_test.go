@@ -313,14 +313,32 @@ func TestReclaimScriptsPinTheirGuards(t *testing.T) {
 	if !strings.Contains(reclaimWorkspacesScript, `case "$base" in ''|.|..|*/*) continue ;; esac`) {
 		t.Error("the removal script no longer rejects empty, dot and slash-bearing names")
 	}
-	if !strings.Contains(reclaimWorkspacesScript, `rm -rf -- "$target"`) || !strings.Contains(reclaimWorkspacesScript, `target="$root/$base"`) {
-		t.Error("the removal script no longer builds its target from the reported root plus one base name")
+	if !strings.Contains(reclaimWorkspacesScript, `grave="$root/.reclaim-$base.$$"`) || !strings.Contains(reclaimWorkspacesScript, `target="$root/$base"`) {
+		t.Error("the removal script no longer builds its target and grave from the reported root plus one base name")
 	}
-	// The pre-removal recheck is the whole of H2: without the lock probe a run
-	// that started after the listing loses its workspace mid-rsync, and without
-	// the re-stat a workspace touched in that window is removed anyway.
-	if !strings.Contains(reclaimWorkspacesScript, `flock -n -x "$stamp" true`) {
-		t.Error("the removal script no longer probes the workspace lease before removing")
+	// The pre-removal recheck is the whole of H2: without a lock HELD across the
+	// rename a run that started after the listing loses its workspace mid-rsync,
+	// and without the re-stat a workspace touched in that window is removed
+	// anyway. `flock -n -x "$stamp" true` — the version this replaced — released
+	// the lock before any of that ran.
+	if !strings.Contains(reclaimWorkspacesScript, `exec 8>>"$stamp"`) ||
+		!strings.Contains(reclaimWorkspacesScript, "flock -E 75 -n -x 8") {
+		t.Error("the removal script no longer holds the workspace lease on its own fd with a distinct conflict code")
+	}
+	if strings.Contains(reclaimWorkspacesScript, `flock -n -x "$stamp" true`) {
+		t.Error("the removal script is back to a lock it releases before it acts on the answer (H2)")
+	}
+	// Rename first, delete after: an in-place `rm -rf` leaves a half-emptied tree
+	// that a starting run would still adopt as its workspace.
+	if !strings.Contains(reclaimWorkspacesScript, `mv -- "$target" "$grave"`) ||
+		!strings.Contains(reclaimWorkspacesScript, `rm -rf -- "$grave"`) {
+		t.Error("the removal script no longer renames the workspace aside before deleting it")
+	}
+	if strings.Contains(reclaimWorkspacesScript, `rm -rf -- "$target"`) {
+		t.Error("the removal script deletes the live workspace path in place again")
+	}
+	if !strings.Contains(reclaimWorkspacesScript, `for leftover in "$root"/.reclaim-*`) {
+		t.Error("the removal script no longer sweeps graves left by an interrupted run")
 	}
 	if !strings.Contains(reclaimWorkspacesScript, `[ "$idle" -ge "$cutoff" ]`) {
 		t.Error("the removal script no longer rechecks the age against the cutoff before removing")
@@ -651,4 +669,171 @@ func TestReclaimTargetFailsWhenARemovalDoesNot(t *testing.T) {
 		t.Errorf("the failed removal was not reported:\n%s", stdout)
 	}
 	mustExist(t, filepath.Join(w.layout.Workspaces, name), "the workspace was reported unremovable but is gone")
+}
+
+// H2's other half: the workspace must leave through a rename, and the renamed
+// tree must not survive the invocation. The transient `.reclaim-<base>.<pid>`
+// name is deliberately not observable from here — it exists only while the
+// removal script holds the lock — so what is asserted is its absence
+// afterwards: a grave left behind would be invisible to every listing (its
+// leading dot fails the identity grammar) and would occupy the volume the
+// operator ran this command to free.
+func TestReclaimTargetRemovesThroughARenamedGrave(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	baselineDebianWorker(t)
+
+	const name = "doomed-workspace-0123456789ab"
+	stageStaleWorkspace(t, w, name)
+
+	code := run([]string{"reclaim", "--older-than", "1h", "--yes"})
+	stdout, stderr := p.output()
+	if code != 0 {
+		t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "reclaimed 1 of 1") {
+		t.Errorf("the workspace was not reported reclaimed:\n%s", stdout)
+	}
+	mustBeGone(t, filepath.Join(w.layout.Workspaces, name), "the reclaimed workspace")
+	for _, leftover := range graves(t, w) {
+		t.Errorf("a renamed grave survived the removal: %s", leftover)
+	}
+}
+
+// A grave from an invocation that died between the rename and the delete is
+// swept by the next removal. Without the sweep such a tree is unreachable
+// forever: no listing reports it, so no operator can ever be told to remove it.
+func TestReclaimSweepsAGraveLeftByAnInterruptedRun(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	baselineDebianWorker(t)
+
+	const name = "doomed-workspace-0123456789ab"
+	stageStaleWorkspace(t, w, name)
+	orphan := filepath.Join(w.layout.Workspaces, ".reclaim-earlier-workspace.4242")
+	if err := os.MkdirAll(filepath.Join(orphan, "deep"), 0o750); err != nil {
+		t.Fatalf("stage an orphaned grave: %v", err)
+	}
+
+	if code := run([]string{"reclaim", "--older-than", "1h", "--yes"}); code != 0 {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	mustBeGone(t, orphan, "an orphaned grave")
+}
+
+// graves lists the transient removal directories under the workspaces root.
+func graves(t *testing.T, w *fakeWorker) []string {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(w.layout.Workspaces, ".reclaim-*"))
+	if err != nil {
+		t.Fatalf("scan for graves: %v", err)
+	}
+	return matches
+}
+
+// M1: only a lock conflict may report `active`. Every other flock failure is an
+// operational fault, and classifying it as contention would keep the workspace
+// and exit 0 — a worker with a broken or absent flock would look permanently
+// busy and never be reclaimed, silently, forever.
+//
+// The stub shadows the real flock on the PATH the fake transport executes the
+// remote command with, so the removal script runs against it exactly as it
+// would against a worker whose util-linux is missing (exit 127) or too old to
+// understand `-E` (a usage exit).
+func TestReclaimTargetFailsWhenTheLeaseProbeIsBroken(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stub string
+	}{
+		{name: "flock rejects its options", stub: "#!/bin/sh\nexit 1\n"},
+		{name: "flock is not installed", stub: "#!/bin/sh\nexit 127\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newInproc(t)
+			p.rootConfig(t, "")
+			w := installFakeWorker(t)
+			workerDirs(t, w)
+			baselineDebianWorker(t)
+			p.script(t, "flock", tc.stub)
+
+			const name = "stale-workspace-0123456789ab"
+			stageStaleWorkspace(t, w, name)
+
+			code := run([]string{"reclaim", "--older-than", "1h", "--yes"})
+			stdout, stderr := p.output()
+			if code != statusWorkerUnavailable {
+				t.Fatalf("exit status = %d, want %d\nstdout: %s\nstderr: %s", code, statusWorkerUnavailable, stdout, stderr)
+			}
+			if strings.Contains(stdout, "in use by a run") {
+				t.Errorf("a broken flock was reported as contention:\n%s", stdout)
+			}
+			if !strings.Contains(stdout, "could not remove") {
+				t.Errorf("the broken lease probe was not reported as a failure:\n%s", stdout)
+			}
+			mustExist(t, filepath.Join(w.layout.Workspaces, name), "a workspace whose lease could not be probed")
+		})
+	}
+}
+
+// M2: the clock is a positional record, so a directory an operator really did
+// name "#now" is just another entry outside the workspace grammar. Read by name
+// instead, its size field would have replaced the worker's clock and moved
+// every idle age in the report at once.
+func TestParseWorkspaceListingRejectsALaterClockRecord(t *testing.T) {
+	t.Parallel()
+
+	listing, err := parseWorkspaceListing(nulRecords(
+		workspaceClockName, "1000000", "", "",
+		"alpha", "1", "990000", "stamp",
+		workspaceClockName, "5", "990000", "stamp",
+	))
+	if err != nil {
+		t.Fatalf("parseWorkspaceListing: %v", err)
+	}
+	if listing.now != 1000000 {
+		t.Errorf("now = %d, want the first record's 1000000", listing.now)
+	}
+	if len(listing.rows) != 1 || listing.rows[0].name != "alpha" {
+		t.Errorf("rows = %+v, want only alpha", listing.rows)
+	}
+	if listing.unreadable != 1 {
+		t.Errorf("unreadable = %d, want the second clock-shaped record counted once", listing.unreadable)
+	}
+}
+
+// The same thing on real disk, which is the only way to prove the shell script
+// and the parser agree about it: a directory the filesystem genuinely accepts
+// under the name the protocol reserves.
+func TestReclaimTargetIgnoresAWorkspaceNamedLikeTheClock(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	baselineDebianWorker(t)
+
+	const real = "stale-workspace-0123456789ab"
+	stageStaleWorkspace(t, w, real)
+	stageStaleWorkspace(t, w, workspaceClockName)
+
+	if code := run([]string{"reclaim", "--older-than", "1h", "--dry-run"}); code != 0 {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	stdout, _ := p.output()
+	if !strings.Contains(stdout, real) {
+		t.Errorf("the real stale workspace was not reported:\n%s", stdout)
+	}
+	// A two-hour-old stamp against a threshold of one hour: if the planted
+	// directory had been read as the clock, its size field (a small kiB count)
+	// would have become "now" and every age would have gone negative, dropping
+	// the real candidate from the report entirely.
+	if !strings.Contains(stdout, "unreadable") {
+		t.Errorf("the clock-named directory was not reported as skipped:\n%s", stdout)
+	}
+	mustExist(t, filepath.Join(w.layout.Workspaces, workspaceClockName), "the clock-named directory")
 }

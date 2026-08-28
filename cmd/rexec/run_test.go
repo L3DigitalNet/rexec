@@ -2127,6 +2127,43 @@ func TestRunWrapperCleanupDoesNotRemoveThroughASwappedSymlink(t *testing.T) {
 	mustExist(t, keep, "the wrapper's cleanup removed the swapped symlink's target")
 }
 
+// H4: swapping an ANCESTOR of the invocation directory defeats every check that
+// only looks at the leaf. The command moves the real scratch parent aside and
+// puts a symlink in its place, so at cleanup time `<workspace>/scratch/rexec-…`
+// is a genuine directory, is not itself a symlink, and resolves cleanly — it
+// simply resolves somewhere else entirely.
+//
+// The victim is staged with a directory of that exact leaf name so the resolved
+// path really does exist: without it the `[ -d ]` check would refuse for the
+// wrong reason and the test would pass against the bug. Re-resolving the parent
+// at cleanup, which is what the code did before, made the swapped link its own
+// authority and deleted the victim's contents.
+func TestRunWrapperCleanupDoesNotRemoveThroughASwappedAncestor(t *testing.T) {
+	workspace := t.TempDir()
+	scratch := filepath.Join(workspace, scratchDirName, "rexec-inv-1")
+	stamp := filepath.Join(workspace, remote.WorkspaceStampName)
+
+	victim := t.TempDir()
+	decoy := filepath.Join(victim, "rexec-inv-1")
+	if err := os.MkdirAll(decoy, 0o700); err != nil {
+		t.Fatalf("stage the victim's decoy leaf: %v", err)
+	}
+	keep := filepath.Join(decoy, "keep")
+	if err := os.WriteFile(keep, []byte("precious"), 0o600); err != nil {
+		t.Fatalf("seed victim: %v", err)
+	}
+
+	swap := `cd "$0" && mv ` + scratchDirName + ` ` + scratchDirName + `.real && ln -s "$1" ` + scratchDirName
+	argv := groupedArgv([]string{"sh", "-c", swap, workspace, victim}, scratch, stamp)
+	cmd := exec.Command(argv[0], argv[1:]...) // #nosec G204 -- the argv is built by the code under test.
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("wrapped command failed: %v (output %q)", err, out)
+	}
+
+	mustExist(t, keep, "the wrapper's cleanup removed through a swapped scratch ancestor")
+	mustExist(t, decoy, "the wrapper's cleanup removed a directory outside the workspace")
+}
+
 // Scratch left behind by an untrapped termination is reclaimed by the same rule
 // as any other mutable state beside the mirror: `clean --cache` and `--all`
 // remove it, a default `clean` (mirror only) keeps it.

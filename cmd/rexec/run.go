@@ -519,13 +519,22 @@ func (rc *runContext) execute(
 // own lease and nothing else, whereas dropping the lock before exec would
 // reopen the whole reclaim race the lease exists to close.
 //
-// Scratch creation and removal are symlink-safe because both run through
-// ancestors the command itself can write. The parent is refused outright when it
-// exists as a symlink or a non-directory, the invocation directory is created
-// WITHOUT -p so a pre-existing leaf fails closed instead of being adopted, and
-// the cleanup removes the leaf only when it is still a real directory whose
-// resolved path is under the resolved parent — otherwise `rm -rf` would follow a
-// symlink planted mid-run and delete somewhere else entirely on the worker.
+// Scratch creation and removal are symlink-safe even though both run through
+// ancestors the requested command itself can write, which is the threat: the
+// command runs between setup and cleanup and can rearrange the tree underneath
+// its own TMPDIR. The parent is refused outright when it exists as a symlink or
+// a non-directory, the invocation directory is created WITHOUT -p so a
+// pre-existing leaf fails closed instead of being adopted, and the parent's
+// resolved path is captured once at setup.
+//
+// The cleanup then removes the leaf only when all of: the parent is still not a
+// symlink, the leaf is still not a symlink and is still a directory, and the
+// leaf's freshly resolved path lies under the SETUP-TIME resolved parent. The
+// last two conditions are what an ancestor swap defeats separately — `mv
+// scratch scratch.real && ln -s /elsewhere scratch` leaves a leaf that is a
+// real directory reached through a symlinked ancestor — so both are checked and
+// the parent is not re-resolved at cleanup (H4). Without them `rm -rf` follows
+// the planted link and deletes somewhere else entirely on the worker.
 //
 // Cross-file contract with [groupPreamble], which strips exactly this line from
 // the command's stdout, and with [remote.Client.TerminateGroup], which signals
@@ -566,6 +575,14 @@ if [ -L "$parent" ] || { [ -e "$parent" ] && [ ! -d "$parent" ]; }; then
   exit 70
 fi
 mkdir -p -m 700 -- "$parent" || exit 70
+# Resolve the parent ONCE, here, and never again: the cleanup below compares
+# against this value. Resolving it at cleanup time instead would ask the
+# question of whatever the parent has become, so a command that replaced the
+# parent with a symlink to /etc mid-run would have its own new answer accepted
+# and rm -rf run outside the workspace (H4). It has to come after the mkdir -p
+# because readlink -f needs every component but the last to exist.
+realparent=$(readlink -f -- "$parent" 2>/dev/null || :)
+[ -n "$realparent" ] || exit 70
 mkdir -m 700 -- "$scratch" || exit 70
 chmod 700 -- "$scratch" || exit 70
 TMPDIR=$scratch
@@ -574,8 +591,7 @@ cleanup() {
   status=$?
   trap - EXIT HUP INT TERM
   real=$(readlink -f -- "$scratch" 2>/dev/null || :)
-  realparent=$(readlink -f -- "$parent" 2>/dev/null || :)
-  if [ -n "$real" ] && [ -n "$realparent" ] && [ ! -L "$scratch" ] && [ -d "$scratch" ]; then
+  if [ -n "$real" ] && [ ! -L "$parent" ] && [ ! -L "$scratch" ] && [ -d "$scratch" ]; then
     case "$real" in
       "$realparent"/?*) rm -rf -- "$real" ;;
     esac

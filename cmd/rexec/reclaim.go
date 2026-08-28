@@ -117,6 +117,16 @@ func parseReclaimAge(s string) (time.Duration, error) {
 	return d, nil
 }
 
+// workspaceClockName is the name field of the listing's clock record.
+//
+// Cross-file contract, both ends in this file: [workspaceListScript] prints it
+// as the first record and [parseWorkspaceListing] requires it there. It cannot
+// collide with a real workspace because a workspace identity must begin with a
+// letter or digit ([workspaceNamePattern]), but the parser does not rely on
+// that — the record is recognized by position, so a directory an operator
+// literally names "#now" is just another entry outside the grammar (M2).
+const workspaceClockName = "#now"
+
 // workspaceListScript enumerates and measures every workspace in one control
 // op.
 //
@@ -135,10 +145,9 @@ func parseReclaimAge(s string) (time.Duration, error) {
 // Idle age is computed against the worker's clock rather than the
 // workstation's: the two disagree by seconds to minutes in practice, and a
 // threshold evaluated across the skew would classify a workspace differently
-// depending on which machine asked. "#now" cannot collide with a workspace name
-// because a workspace identity must begin with a letter or digit
-// ([worker.Layout.WorkspacePath]), which is what [validWorkspaceName] enforces
-// on this end.
+// depending on which machine asked. The clock record must be printed FIRST and
+// exactly once: the parser reads it by position, so moving this printf below the
+// loop makes every listing unreadable rather than merely reordered (M2).
 //
 // The idle signal per workspace: the stamp's mtime when the stamp file exists,
 // otherwise the newest mtime anywhere in the subtree. The workspace directory's
@@ -163,7 +172,7 @@ const workspaceListScript = `set -u
 root="$1"
 [ -d "$root" ] || exit 0
 now=$(date +%s) || exit 1
-printf '#now\0%s\0\0\0' "$now"
+printf '` + workspaceClockName + `\0%s\0\0\0' "$now"
 for d in "$root"/*; do
   [ -d "$d" ] || continue
   base=${d##*/}
@@ -275,8 +284,16 @@ type workspaceListing struct {
 // zero is the most dangerous value in this file, because it means "idle since
 // 1970" (H1, H3).
 //
-// A listing that reports workspaces without a clock is refused outright,
-// because every threshold decision below depends on that clock.
+// The clock record is positional, not addressed by name (M2). The script emits
+// it as the very first record and nothing else may claim it: a listing whose
+// first record is not the clock is refused outright, because every threshold
+// decision below depends on the clock and a listing that lost it must not be
+// read as "no workspaces are old enough". A later record calling itself "#now"
+// is not a clock at all but a directory the operator really did create with
+// that name — the name-addressed version of this loop let it overwrite the
+// worker's clock with its own size field, which moves every idle age at once —
+// so it is dropped like any other name outside the workspace grammar and
+// counted.
 func parseWorkspaceListing(out string) (workspaceListing, error) {
 	var listing workspaceListing
 	fields := strings.Split(out, "\x00")
@@ -287,14 +304,24 @@ func parseWorkspaceListing(out string) (workspaceListing, error) {
 		return workspaceListing{}, fmt.Errorf(
 			"the worker's workspace listing is not whole records (%d NUL-separated fields, expected a multiple of 4)", len(fields))
 	}
+	// An empty stream is the workspaces root not existing, which the script
+	// reports by printing nothing at all; that is a legitimate "no workspaces",
+	// not a lost clock.
+	if len(fields) == 0 {
+		return listing, nil
+	}
+	if fields[0] != workspaceClockName {
+		return workspaceListing{}, errors.New(
+			"the worker's workspace listing does not begin with its clock record, so idle age cannot be computed")
+	}
+	listing.now = parseEpoch(fields[1])
+	if listing.now <= 0 {
+		return workspaceListing{}, errors.New("the worker did not report its clock, so idle age cannot be computed")
+	}
 
 	seen := make(map[string]int, len(fields)/4)
-	for i := 0; i < len(fields); i += 4 {
+	for i := 4; i < len(fields); i += 4 {
 		name, sizeText, idleText, signal := fields[i], fields[i+1], fields[i+2], fields[i+3]
-		if name == "#now" {
-			listing.now = parseEpoch(sizeText)
-			continue
-		}
 		if !validWorkspaceName(name) {
 			listing.unreadable++
 			continue
@@ -332,10 +359,6 @@ func parseWorkspaceListing(out string) (workspaceListing, error) {
 	// forged duplicate cannot select the workspace it impersonates.
 	if hasDuplicates(seen) {
 		listing.rows, listing.unmeasured = dropDuplicates(seen, listing.rows, listing.unmeasured)
-	}
-
-	if len(listing.rows) > 0 && listing.now <= 0 {
-		return workspaceListing{}, errors.New("the worker did not report its clock, so idle age cannot be computed")
 	}
 	return listing, nil
 }
@@ -570,38 +593,54 @@ func confirmReclaim(yes, interactive bool, in io.Reader, out io.Writer, count in
 // reclaimWorkspacesScript removes the named workspaces, each addressed as a
 // single base name below the worker-reported root.
 //
-// The containment discipline mirrors the residue reclamation in manage.go and
-// is structural rather than advisory: a name that is empty, ".", ".." or that
-// carries a slash is skipped, so even a listing that was wrong or a response
-// that was tampered with cannot make the removal leave the workspaces root. The
-// root itself never comes from the client.
-//
-// The worker's own mutation lock is deliberately NOT taken. It serializes the
-// shared tool store; workspaces are per-client state, and queueing reclamation
-// behind an unrelated cold install (or the reverse) would violate NFR-003 for
-// no gain.
-//
 // Removal is NOT the listing's decision replayed. Between the enumeration and
 // this script a run can have started in one of the selected workspaces, and the
 // old script removed whatever the client named, so a workspace that became busy
 // in that window was destroyed under a live rsync. Each name is therefore
-// rechecked here, immediately before its own `rm -rf` (H2):
+// rechecked here, under a lock that is HELD across the removal (H2):
 //
-//   - flock: a run wrapper holds a shared lock on the workspace's stamp file for
-//     its whole lifetime, so an exclusive non-blocking lock that cannot be taken
-//     proves someone is using the workspace right now — reported as `active`.
-//     The probe deliberately fails closed: if `flock` is missing the command
-//     fails, no lock is taken, and the workspace is reported active and kept.
-//   - age: the stamp is re-stated (or the subtree rescanned when there is no
-//     stamp) and compared against the cutoff epoch the client computed from the
-//     same listing clock, so a workspace touched since the listing is reported
-//     `skipped-newer` instead of removed. A stamp whose mtime cannot be read or
-//     is not a plain number is `failed`, never removed on a guess.
+//   - lease: a run wrapper holds a shared flock on the workspace's stamp file
+//     for its whole lifetime (see runGroupLeaderScript in run.go), so an
+//     exclusive non-blocking lock that cannot be taken proves someone is using
+//     the workspace right now. The lock is taken on a spare fd rather than with
+//     `flock -n -x "$stamp" true`, which released the lock the instant the `true`
+//     exited and left every subsequent step racing a run that started in the
+//     window — the probe answered a question about the past.
+//   - age: the stamp is re-stated WHILE the lock is held (or the subtree
+//     rescanned when there is no stamp) and compared against the cutoff epoch
+//     the client computed from the same listing clock, so a workspace touched
+//     since the listing is reported `skipped-newer` instead of removed. A stamp
+//     whose mtime cannot be read or is not a plain number is `failed`, never
+//     removed on a guess.
 //
-// A residual window remains between releasing the probe lock and the `rm`; it
-// is bounded by the age recheck that follows it, and closing it fully would
-// mean holding a lock across the removal of the very file the lock is on. What
-// makes this safe overall is still the threshold, not the probe.
+// `flock -E 75` is what separates contention from breakage (M1). Without a
+// distinct conflict exit code every nonzero status — a missing flock binary, an
+// unusable fd, a flock too old to understand its own options — read as "someone
+// holds the lock", which reports a workspace `active`, keeps it, and exits 0:
+// a broken worker would look like a busy one forever and the volume would never
+// be reclaimed. Only 75 is contention (`active`); every other nonzero status,
+// and a stamp that cannot even be opened, is `failed` and fails the command.
+//
+// The removal itself is a rename-then-delete rather than an `rm -rf` in place,
+// because `rm -rf` is not atomic: a run that started midway through it would
+// find a half-emptied tree that still looks like a workspace. Under the lock
+// the workspace is renamed to `.reclaim-<base>.<pid>` — dot-prefixed, so it
+// fails the workspace identity grammar ([workspaceNamePattern]) and no listing
+// or removal can ever select it — and only then is the lock released and the
+// renamed tree deleted at leisure. A run that starts after the rename finds no
+// workspace, and EnsureWorkspace's `mkdir -p` builds it a fresh one that shares
+// nothing with the tree being deleted; a run that started before it holds the
+// shared lease and blocks the exclusive lock, so it is reported `active`. A
+// rename that succeeds and a delete that then fails is `failed`: the workspace
+// is gone from the operator's point of view but the space was not freed, and
+// reporting success there would tell a script the volume has room it does not
+// have.
+//
+// The leftover sweep at the top removes any `.reclaim-*` left by an invocation
+// that died between the rename and the delete. Those entries are always this
+// command's own — nothing else creates that name — so the sweep needs no
+// ownership check; a concurrent reclaim sweeping another's grave only helps,
+// since both are deleting a tree already condemned under its owner's lock.
 //
 // The containment discipline mirrors the residue reclamation in manage.go and
 // is structural rather than advisory: a name that is empty, ".", ".." or that
@@ -621,13 +660,26 @@ func confirmReclaim(yes, interactive bool, in io.Reader, out io.Writer, count in
 // at all, which the client reports as an unaccounted-for target rather than as
 // a success.
 //
-// Requirements: a POSIX shell, GNU coreutils `stat`, GNU `find` (for -printf)
-// and util-linux `flock`, all part of the Debian worker baseline the
-// compatibility probe validates.
+// Requirements: a POSIX shell, GNU coreutils `stat` and `mv` (the rename must
+// be atomic, which it is because the grave name is a sibling inside the same
+// directory and therefore the same filesystem), GNU `find` (for -printf) and a
+// util-linux `flock` new enough to accept `-E`, all part of the Debian worker
+// baseline the compatibility probe validates.
+//
+// Shell semantics trap: the stamp is probed with `: >>"$stamp"` before `exec
+// 8>>"$stamp"` because a redirection failure on the special builtin `exec` kills
+// a non-interactive shell outright, which would abandon every remaining name in
+// the argument list with no output at all — the client would then report "the
+// worker reported no outcome" for workspaces it never even looked at. The same
+// guard, for the same reason, appears in run.go's lease.
 const reclaimWorkspacesScript = `set -u
 root="$1"
 cutoff="$2"
 shift 2
+for leftover in "$root"/.reclaim-*; do
+  [ -e "$leftover" ] || continue
+  rm -rf -- "$leftover" || :
+done
 for base in "$@"; do
   case "$base" in ''|.|..|*/*) continue ;; esac
   target="$root/$base"
@@ -637,9 +689,24 @@ for base in "$@"; do
   fi
   stamp="$target/` + remote.WorkspaceStampName + `"
   idle=
+  leased=0
   if [ -f "$stamp" ]; then
-    if ! flock -n -x "$stamp" true; then
+    if ! : >>"$stamp" 2>/dev/null; then
+      printf 'failed\0%s\0' "$base"
+      continue
+    fi
+    exec 8>>"$stamp"
+    leased=1
+    flock -E 75 -n -x 8
+    rc=$?
+    if [ "$rc" -eq 75 ]; then
+      exec 8>&-
       printf 'active\0%s\0' "$base"
+      continue
+    fi
+    if [ "$rc" -ne 0 ]; then
+      exec 8>&-
+      printf 'failed\0%s\0' "$base"
       continue
     fi
     idle=$(stat -c %Y -- "$stamp" 2>/dev/null) || idle=
@@ -648,17 +715,26 @@ for base in "$@"; do
   fi
   case "$idle" in
     ''|*[!0-9]*)
+      [ "$leased" -eq 0 ] || exec 8>&-
       printf 'failed\0%s\0' "$base"
       continue
       ;;
   esac
   if [ "$idle" -ge "$cutoff" ]; then
+    [ "$leased" -eq 0 ] || exec 8>&-
     printf 'skipped-newer\0%s\0' "$base"
     continue
   fi
-  if rm -rf -- "$target"; then
-    printf 'removed\0%s\0' "$base"
+  grave="$root/.reclaim-$base.$$"
+  if mv -- "$target" "$grave"; then
+    [ "$leased" -eq 0 ] || exec 8>&-
+    if rm -rf -- "$grave"; then
+      printf 'removed\0%s\0' "$base"
+    else
+      printf 'failed\0%s\0' "$base"
+    fi
   else
+    [ "$leased" -eq 0 ] || exec 8>&-
     printf 'failed\0%s\0' "$base"
   fi
 done`
