@@ -354,14 +354,25 @@ func TestReclaimOutcomeClassification(t *testing.T) {
 			t.Errorf("the removal script never prints the %q outcome the client expects", token)
 		}
 	}
-	for outcome, wantGone := range map[string]bool{
-		outcomeRemoved: true, outcomeAbsent: true,
-		outcomeActive: false, outcomeSkippedNewer: false, outcomeFailed: false,
-		"": false, "something-new": false,
+	// gone drives the "reclaimed N of M" count; skip decides whether the
+	// outcome may leave the exit status at 0. An outcome that is neither must
+	// fail, which is why the unknown and empty tokens are pinned here: a worker
+	// running a drifted script must not be able to silence a failure.
+	for outcome, want := range map[string]struct{ gone, skip bool }{
+		outcomeRemoved:      {gone: true},
+		outcomeAbsent:       {gone: true},
+		outcomeActive:       {skip: true},
+		outcomeSkippedNewer: {skip: true},
+		outcomeFailed:       {},
+		"":                  {},
+		"something-new":     {},
 	} {
 		r := reclaimResult{name: "ws", outcome: outcome}
-		if got := r.removed(); got != wantGone {
-			t.Errorf("reclaimResult{%q}.removed() = %v, want %v", outcome, got, wantGone)
+		if got := r.removed(); got != want.gone {
+			t.Errorf("reclaimResult{%q}.removed() = %v, want %v", outcome, got, want.gone)
+		}
+		if got := r.protectedSkip(); got != want.skip {
+			t.Errorf("reclaimResult{%q}.protectedSkip() = %v, want %v", outcome, got, want.skip)
 		}
 		if !strings.Contains(r.explain(), "ws") {
 			t.Errorf("explain(%q) does not name the workspace: %q", outcome, r.explain())
@@ -573,9 +584,11 @@ func TestReclaimTargetIgnoresForgedRowsFromAHostileWorkspaceName(t *testing.T) {
 }
 
 // H2: a workspace whose lease is held must be reported active and kept, and the
-// invocation must not claim success. The shared lock stands in for the run
-// wrapper holding it for a run's lifetime.
-func TestReclaimTargetKeepsALeasedWorkspaceAndFails(t *testing.T) {
+// invocation must still succeed — declining to delete a workspace someone is
+// using is the safety mechanism working, not a failure, and a periodic reclaim
+// that went red whenever a colleague was mid-run would be turned off. The
+// shared lock stands in for the run wrapper holding it for a run's lifetime.
+func TestReclaimTargetKeepsALeasedWorkspace(t *testing.T) {
 	p := newInproc(t)
 	p.rootConfig(t, "")
 	w := installFakeWorker(t)
@@ -596,8 +609,8 @@ func TestReclaimTargetKeepsALeasedWorkspaceAndFails(t *testing.T) {
 
 	code := run([]string{"reclaim", "--older-than", "1h", "--yes"})
 	stdout, stderr := p.output()
-	if code != statusWorkerUnavailable {
-		t.Fatalf("exit status = %d, want %d\nstdout: %s\nstderr: %s", code, statusWorkerUnavailable, stdout, stderr)
+	if code != 0 {
+		t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
 	}
 	if !strings.Contains(stdout, "in use by a run") || !strings.Contains(stdout, "reclaimed 0 of 1") {
 		t.Errorf("the leased workspace was not reported as kept:\n%s", stdout)
@@ -605,9 +618,14 @@ func TestReclaimTargetKeepsALeasedWorkspaceAndFails(t *testing.T) {
 	mustExist(t, dir, "a leased workspace was removed")
 }
 
-// M8: a removal the worker could not perform must not exit 0. A read-only
-// workspaces root makes the rm fail exactly the way a permission or busy-mount
-// failure would on the real worker.
+// M8: a removal the worker attempted and could not perform must not exit 0. A
+// read-only workspaces root makes the rm fail exactly the way a permission or
+// busy-mount failure would on the real worker.
+//
+// The status is the one `clean` returns when one of its own RemoveUnderRoot
+// removals fails, because it is the same event — the worker could not remove
+// state rexec told it to remove — and the two commands must not disagree about
+// what that costs a script.
 func TestReclaimTargetFailsWhenARemovalDoesNot(t *testing.T) {
 	p := newInproc(t)
 	p.rootConfig(t, "")

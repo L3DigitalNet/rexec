@@ -435,9 +435,11 @@ directory under the workspaces root whose name is not a workspace identity.
 Idle age must be strictly longer than the threshold; a workspace idle for exactly the
 threshold is kept. Immediately before removing a workspace the worker rechecks it: one
 held by a run in progress is reported as in use and kept, and one used again since the
-listing is reported and kept. If any workspace named for removal is still there
-afterwards, the reason is printed per workspace and the command exits 20, so a partial
-reclamation is never reported as success.
+listing is reported and kept. Both are the recheck working as intended, so they are
+printed and the command still exits 0. A removal the worker attempted and could not
+complete is different: it is named with its reason, and reclaim then exits 20, the same
+status clean uses when a removal fails, so a partial reclamation is never reported as
+success.
 
 This repository's own workspace is listed like any other but is never removed, because
 this invocation is using it. Nothing outside the worker's workspaces root is reachable:

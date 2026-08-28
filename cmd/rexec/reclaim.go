@@ -690,6 +690,18 @@ func (r reclaimResult) removed() bool {
 	return r.outcome == outcomeRemoved || r.outcome == outcomeAbsent
 }
 
+// protectedSkip reports that the worker deliberately declined to remove the
+// workspace because the pre-removal recheck found it in use or freshly used.
+//
+// The distinction from a failure is the whole exit-status policy: these two
+// outcomes are the safety mechanism doing its job, so they are reported and the
+// command still succeeds. The unknown-outcome case is deliberately absent —
+// only a token this client recognizes as protective may suppress a failure, so
+// a worker running a drifted script cannot silence one.
+func (r reclaimResult) protectedSkip() bool {
+	return r.outcome == outcomeActive || r.outcome == outcomeSkippedNewer
+}
+
 // explain renders the outcome for the operator. Every non-removal is explained,
 // because "reclaimed 3 of 5" without the two reasons is exactly the report that
 // makes an operator rerun the command instead of looking at the workspace.
@@ -851,7 +863,7 @@ func cmdReclaimTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		}
 
 		removed := 0
-		var kept []string
+		var failures []string
 		for _, r := range results {
 			if r.outcome == outcomeRemoved {
 				removed++
@@ -860,22 +872,33 @@ func cmdReclaimTarget(ctx context.Context, inv targetInvocation) (int, error) {
 			}
 			if r.removed() {
 				removed++
-			} else {
-				kept = append(kept, r.name)
+			} else if !r.protectedSkip() {
+				failures = append(failures, r.name)
 			}
 			fmt.Println(r.explain())
 		}
 		fmt.Printf("reclaimed %d of %d workspace(s)\n", removed, len(removable))
 
-		// An authorized workspace that is still on the worker means the command
-		// did not do what it was asked to do, whether the worker refused it (a
-		// run holds it, it was touched again) or failed at it. Exiting 0 there
-		// tells a script the volume was freed when it was not, which is the
-		// defect this reports (M8). The reasons are already printed above.
-		if len(kept) > 0 {
+		// Only a removal that was attempted and did not happen is a failure. The
+		// two protective skips are the command working correctly — the worker
+		// found the workspace busy or freshly used and declined — so they are
+		// reported and left at exit 0; making them fail would mean a scheduled
+		// reclaim goes red whenever anyone happens to be running something.
+		//
+		// A `failed` outcome, an outcome word this client does not know, and a
+		// name the worker said nothing about are all "the workspace should be
+		// gone and may not be": exiting 0 there tells a script the volume was
+		// freed when it was not (M8).
+		//
+		// Cross-file contract: the status matches the one cmdCleanTarget returns
+		// when a RemoveUnderRoot removal fails, because both are the same event
+		// — the worker could not remove state rexec told it to remove — and two
+		// different statuses for it would make the pair unscriptable. Change one
+		// end and the other must move with it.
+		if len(failures) > 0 {
 			return rc.fail(rec, reasonWorkerUnavailable, fmt.Errorf(
-				"%d of %d workspace(s) were not removed: %s",
-				len(kept), len(removable), strings.Join(kept, " ")))
+				"%d of %d workspace(s) could not be removed: %s",
+				len(failures), len(removable), strings.Join(failures, " ")))
 		}
 		return 0, nil
 	})
