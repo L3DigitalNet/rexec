@@ -2,7 +2,7 @@
 
 ## Current snapshot
 
-- `rexec` v0.4.1 is released and installed: each command owns private `/tmp/rexec-*` scratch removed on exit or cancellation. Since `rev-061` (unreleased on main), that scratch lives at `<workspace>/scratch/rexec-<invocation-id>` on the workspace volume instead, because `/tmp` is a tmpfs that charged worker scratch to the container's memory cgroup and OOM-killed worker (GitHub #12); `clean --cache`/`--all` now reclaim a leaked directory.
+- `rexec` v0.5.0 is released and installed 2026-08-27; acceptance recorded in `docs/evidence/rexec-v0.5.0/release-acceptance.md`. Each command's private scratch lives at `<workspace>/scratch/rexec-<invocation-id>` on the workspace volume rather than the container's memory-backed `/tmp`, which had charged worker scratch to the container's memory cgroup and OOM-killed worker (GitHub #12); `clean --cache`/`--all` reclaim a leaked directory.
 - 2026-08-27 (unreleased on main): the scratch parent is refused when it is a symlink or non-directory, and the invocation leaf is created without `-p` and torn down only when it still resolves under that parent, closing a race the command itself could otherwise steer; the run wrapper also holds a shared `flock` lease on the workspace's `last-used` stamp for the command's whole lifetime and re-touches it on exit, so a long-running command can no longer age its own workspace into `reclaim`'s reach.
 - 2026-08-27 (unreleased on main): `rexec reclaim` (GitHub #14) ships — operator-invoked, NUL-framed worker listing, `--older-than`/`--dry-run`/`--yes`, a pre-removal recheck that keeps a leased or just-touched workspace at exit `0`, and exit `20` only for a removal the worker actually attempted and failed; `clean --all` is confirmed to remove the workspace directory itself. `rexec doctor`'s tailnet diagnosis on a connect-level failure now matches the configured host through its `ssh -G`-resolved destination too, bounds the whole probe to 5 s with process-group cancellation, and adds a sixth clause for a future-dated handshake.
 - All 28 fleet repositories migrated in the 2026-08-10 cutover; rollback assets retained.
@@ -21,7 +21,7 @@
 - legacy tooling 5.24.0 is adopted with ADR 1.6, Markdown Tooling 1.15, Project Spec 1.9, CLI Documentation 1.6, and maintainer handoff 1.15.
 - The Go tooling lane uses Go 1.26.5, Make targets, golangci-lint 2.12.2, and govulncheck 1.6.0.
 - The format-3 plan `docs/plans/2026-08-09-rexec-v0-2.md` executed to completion (T1-T13, five live-discovered corrections).
-- Release evidence lives under `docs/evidence/`; v0.4.1 acceptance is recorded under `docs/evidence/rexec-v0.4.1/`.
+- Release evidence lives under `docs/evidence/`; v0.5.0 acceptance is recorded under `docs/evidence/rexec-v0.5.0/`.
 - A fleet usage review of 1,421 telemetry records and 4,468 agent invocations is published at `docs/reviews/2026-08-26-rexec-fleet-usage-review.md`.
 - The review's source defect (git-context aborting on rsync exit 24) and diagnostic gaps 1-5, 7 were fixed 2026-08-26.
 - Version-alias 8 was also fixed 2026-08-26; recs 6/13, 8's history reader, and 9-12 landed 2026-08-26 too (26 commits, `rev-285..rev-356`).
@@ -31,7 +31,7 @@
 - Remaining owner-decision item (fleet rollout of the new optional keys to the rest of the fleet) is tracked in `docs/TODO.md`.
 - Observed economics: 68.5% of completed invocations run under five seconds at a 4.7:1 transport-to-work ratio, while the top 1% consume 72.1% of remote execution time.
 - The worker runs the v0.2 worker baseline (pinned mise 2026.8.3, store-v1); rollback is the manifest-removal switch per the operations runbook.
-- `docs/usage.md` documents the CLI, migration, and coupled cutover/rollback; revised 2026-08-27 to name v0.4.1.
+- `docs/usage.md` documents the CLI, migration, and coupled cutover/rollback; revised 2026-08-27 to name v0.5.0.
 - Installed state at cutover: see `docs/handoff/deployed.md` for the current `~/.local/bin/rexec` version.
 - AC-32 Debian parity is live-verified (apt install of ccache on a Debian 13 target); all acceptance criteria now pass on live hardware.
 - Released review fixes harden SSH/config boundaries, canonical path containment, execution logs, cancellation, and concurrent logging.
