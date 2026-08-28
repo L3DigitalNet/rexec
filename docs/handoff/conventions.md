@@ -7,6 +7,7 @@
 | GO-001 | Use the root Make targets for Go tooling and verification. |
 | OPS-001 | Rebuild the installed `rexec` binary before running rexec gates after a `.rexec.toml` schema addition. |
 | OPS-002 | Freeze the main working tree while a cross-agent review round is running. |
+| OPS-003 | Frame a worker-side listing of names the client does not control as NUL-terminated records, never as lines. |
 
 ## Numbered conventions
 

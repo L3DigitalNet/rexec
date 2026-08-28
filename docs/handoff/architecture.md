@@ -5,6 +5,9 @@
 - `go.mod` defines the `rexec` module and toolchain.
 - `Makefile` is the canonical Go command owner; editor and CI entry points delegate to it.
 - `cmd/rexec` is the CLI entry point: argument parsing, subcommand dispatch, exit-code classification.
+  - `run.go` gives each command a private `scratch/rexec-<invocation-id>` `TMPDIR` beside the mirror, refusing a symlinked or non-directory scratch parent.
+  - `run.go`'s leader script also holds a shared `flock` lease on the workspace's `last-used` stamp for the command's lifetime, re-touched on `EXIT`.
+  - `reclaim.go`/`manage.go` (`clean --cache`) NUL-frame worker listings, since a workspace name is untrusted input; each removal is rechecked before it runs.
 
 ## Package structure
 
@@ -17,6 +20,7 @@
 - `internal/parallel` — decides remote concurrency, including argv rewriting for `--jobs`.
 - `internal/exec` — runs external commands (ssh, rsync, and local fallback processes).
 - `internal/remote` — the SSH transport that runs a local intent as a remote command.
+  - `stamp.go` defines the `last-used` marker refreshed on every run/sync; `reclaim` reads its age and `flock`s it to prove no run holds the workspace.
 - `internal/sync` — mirrors the authoritative local repository onto the remote workspace.
   - Nested linked Git worktrees are auto-excluded from the mirror; discovery failure fails closed with exit 21.
 - `internal/provision` — converges the remote host to rexec's declared package/tool baseline; dispatches per-OS to Fedora (`dnf5`) and Debian/Ubuntu (`apt-get`) providers.
