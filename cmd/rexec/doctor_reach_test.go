@@ -452,6 +452,51 @@ const collidingStatus = `{
   }
 }`
 
+// resolvedVsRawStatus is the shape the Codex round-3 fixture needs: two peers
+// with distinct MagicDNS FQDNs, so both a raw host and a resolved host can hit
+// the same matchFQDN strength on different peers, and the clause reveals which
+// one selectTailnetPeer preferred.
+const resolvedVsRawStatus = `{
+  "Peer": {
+    "nodekey:aaaa": {
+      "DNSName": "peer-a.team-a.example.",
+      "TailscaleIPs": ["192.0.2.42"],
+      "Online": false,
+      "LastSeen": "2026-08-27T22:00:00Z",
+      "LastHandshake": "0001-01-01T00:00:00Z"
+    },
+    "nodekey:bbbb": {
+      "DNSName": "peer-b.team-a.example.",
+      "TailscaleIPs": ["192.0.2.43"],
+      "Online": true,
+      "CurAddr": "203.0.113.7:41641",
+      "LastSeen": "2026-08-27T22:59:30Z",
+      "LastHandshake": "2026-08-27T22:59:30Z"
+    }
+  }
+}`
+
+// A raw configured host that happens to equal one peer's FQDN must lose to the
+// `ssh -G`-resolved destination when it equals a different peer's FQDN
+// (Codex round-3 review): the resolved name is ssh's own authoritative answer
+// for what the raw alias actually dials, so it is the one to trust at equal
+// match strength. Peer B (online, resolved) must win over peer A (offline,
+// raw) — the opposite of what "first candidate wins" would pick, since raw
+// comes first in hostCandidates — so this fixture cannot pass by accident.
+func TestClassifyTailnetPeerPrefersResolvedOverRawAtEqualStrength(t *testing.T) {
+	t.Parallel()
+
+	now := mustTime(t, fixtureNow)
+	// hostCandidates order: raw host first, ssh -G-resolved destination
+	// second. Raw equals peer A's FQDN; resolved equals peer B's FQDN.
+	hosts := []string{"peer-a.team-a.example", "peer-b.team-a.example"}
+
+	want := "tailnet: peer active via direct — ssh layer (sshd/host) is the suspect"
+	if got := classifyTailnetPeer([]byte(resolvedVsRawStatus), hosts, now); got != want {
+		t.Fatalf("classifyTailnetPeer() = %q, want %q (resolved peer B should win over raw peer A)", got, want)
+	}
+}
+
 // An exact tailnet-IP match must beat a short-label match on another peer, and
 // the answer must not depend on Go's randomized map iteration order (M7).
 func TestClassifyTailnetPeerPrefersTheStrongestMatch(t *testing.T) {

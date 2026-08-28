@@ -613,6 +613,29 @@ func confirmReclaim(yes, interactive bool, in io.Reader, out io.Writer, count in
 //     whose mtime cannot be read or is not a plain number is `failed`, never
 //     removed on a guess.
 //
+// LIMITATION (Codex round-3 review): the lease above only covers a run
+// wrapper's lifetime, and two things fall outside that window.
+//
+//	(a) The lease begins when the command wrapper starts, not when
+//	    synchronization begins. `rexec sync` alone, or the synchronization
+//	    phase inside a run, is not covered by the shared flock — only the
+//	    fresh stamp [remote.WorkspaceStampName] carries beforehand guards it,
+//	    and only if that phase finishes inside `--older-than` (minimum 1h).
+//	    A sync slower than the threshold is a real gap, not a bug the lock
+//	    could close: the lock is scoped to command execution deliberately,
+//	    so an unrelated cold sync elsewhere cannot make an execution phase
+//	    queue behind it.
+//	(b) The lease is a lock on the stamp file's inode, not on the workspace.
+//	    A remote command that unlinks and recreates `last-used` — deliberately
+//	    or through a build step that clobbers the directory — is now flocking
+//	    a file reclaim no longer looks at, and defeats its own lease. The
+//	    worker runs caller-authoritative code; this is not a boundary rexec
+//	    defends, the same as the file header's LOCAL-lock limitation above.
+//	(d) A workspace no `last-used`-writing run or sync has ever touched (any
+//	    workspace predating v0.5.0, or one built by hand) has no stamp to
+//	    lease at all: the subtree-mtime scan is its only guard, and that scan
+//	    runs without a lock, so (a) and (b) apply to it identically.
+//
 // `flock -E 75` is what separates contention from breakage (M1). Without a
 // distinct conflict exit code every nonzero status — a missing flock binary, an
 // unusable fd, a flock too old to understand its own options — read as "someone
@@ -640,7 +663,15 @@ func confirmReclaim(yes, interactive bool, in io.Reader, out io.Writer, count in
 // that died between the rename and the delete. Those entries are always this
 // command's own — nothing else creates that name — so the sweep needs no
 // ownership check; a concurrent reclaim sweeping another's grave only helps,
-// since both are deleting a tree already condemned under its owner's lock.
+// since both are deleting a tree already condemned under its owner's lock. That
+// is also why the removed/failed decision below is `[ ! -e "$grave" ]` after
+// `rm -rf`, never `rm`'s own exit status: when two `reclaim` runs race the same
+// grave (this sweep racing the owner's own delete, or two operators invoking
+// reclaim at once), the loser's `rm -rf` can exit nonzero purely because the
+// winner already removed the tree out from under it. Exit-status alone would
+// report that race as `failed` even though the grave is gone and nothing needs
+// retrying; checking existence reports the true outcome regardless of which
+// invocation's `rm` actually did the work.
 //
 // The containment discipline mirrors the residue reclamation in manage.go and
 // is structural rather than advisory: a name that is empty, ".", ".." or that
@@ -728,7 +759,8 @@ for base in "$@"; do
   grave="$root/.reclaim-$base.$$"
   if mv -- "$target" "$grave"; then
     [ "$leased" -eq 0 ] || exec 8>&-
-    if rm -rf -- "$grave"; then
+    rm -rf -- "$grave" || :
+    if [ ! -e "$grave" ]; then
       printf 'removed\0%s\0' "$base"
     else
       printf 'failed\0%s\0' "$base"

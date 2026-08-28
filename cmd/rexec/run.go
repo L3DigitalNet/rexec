@@ -536,6 +536,16 @@ func (rc *runContext) execute(
 // the parent is not re-resolved at cleanup (H4). Without them `rm -rf` follows
 // the planted link and deletes somewhere else entirely on the worker.
 //
+// LIMITATION (Codex round-3 review): the checks above are validated at
+// cleanup TIME, not held across it — there is no lock protecting the window
+// between the check and the `rm -rf`. A background descendant the command
+// left running (e.g. a detached daemon it spawned) can swap the parent for a
+// symlink after cleanup's checks pass but before `rm -rf` walks it, and
+// redirect the removal. The worker runs caller-authoritative code, and
+// nothing here defends against that command's own descendants racing its own
+// cleanup — only against an unrelated, uninvolved path being reached by
+// mistake.
+//
 // Cross-file contract with [groupPreamble], which strips exactly this line from
 // the command's stdout, and with [remote.Client.TerminateGroup], which signals
 // the reported id as a group. Changing the sentinel, the field order or the

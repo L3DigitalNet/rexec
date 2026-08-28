@@ -3,7 +3,9 @@ package main
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -396,6 +398,95 @@ func TestReclaimOutcomeClassification(t *testing.T) {
 			t.Errorf("explain(%q) does not name the workspace: %q", outcome, r.explain())
 		}
 	}
+}
+
+// A stubbed rm that deletes its target and then exits 1 pins the Codex round-3
+// fix: reclaimWorkspacesScript must decide removed-vs-failed from the grave's
+// existence after `rm -rf`, never from rm's own exit status, because two
+// concurrent reclaim runs racing the same grave (this sweep racing the owner's
+// delete, or two operators invoking reclaim at once) can make the loser's `rm`
+// report nonzero purely because the winner already removed the tree.
+//
+// The staged workspace has no stamp file, so the run takes the subtree-scan
+// branch and never touches flock — the fixture isolates the grave-existence
+// decision from the separate lease mechanism TestReclaimScriptsPinTheirGuards
+// already covers.
+func TestReclaimWorkspacesScriptReportsRemovedWhenGraveIsGoneDespiteRMFailure(t *testing.T) {
+	t.Parallel()
+	requireShellTooling(t)
+
+	root := t.TempDir()
+	ws := filepath.Join(root, "ws-a")
+	if err := os.MkdirAll(ws, 0o750); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "file"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	// Comfortably before the cutoff below, so the subtree-mtime idle check
+	// selects this workspace for removal without depending on wall-clock timing
+	// at test run time.
+	old := time.Now().Add(-24 * time.Hour)
+	if err := os.Chtimes(ws, old, old); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+	if err := os.Chtimes(filepath.Join(ws, "file"), old, old); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+
+	stubDir := t.TempDir()
+	// The stub really deletes what it is asked to remove — so the grave is
+	// genuinely gone — and then exits 1, exactly as a `rm` racing a concurrent
+	// deleter of the same path can (e.g. ENOENT on a component it already won).
+	realRM, err := exec.LookPath("rm")
+	if err != nil {
+		t.Fatalf("LookPath(rm): %v", err)
+	}
+	stub := "#!/bin/sh\n" + shellQuote(realRM) + ` "$@"` + "\nexit 1\n"
+	stubPath := filepath.Join(stubDir, "rm")
+	if err := os.WriteFile(stubPath, []byte(stub), 0o700); err != nil { // #nosec G306 -- the stub must be executable by the test's own user.
+		t.Fatalf("WriteFile stub rm: %v", err)
+	}
+
+	cutoff := time.Now().Add(-time.Hour).Unix()
+	cmd := exec.Command("sh", "-c", reclaimWorkspacesScript, "reclaim-test", root, strconv.FormatInt(cutoff, 10), "ws-a") // #nosec G204 -- fixed script under test, fixture-controlled args.
+	cmd.Env = append(os.Environ(), "PATH="+stubDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	out, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			t.Fatalf("script exited %v, stderr: %s", err, exitErr.Stderr)
+		}
+		t.Fatalf("run script: %v", err)
+	}
+
+	fields := strings.Split(string(out), "\x00")
+	// printf NUL-frames outcome,name pairs and ends on a trailing empty field.
+	if len(fields) < 2 || fields[0] != outcomeRemoved || fields[1] != "ws-a" {
+		t.Fatalf("script output = %q, want %q then %q first", fields, outcomeRemoved, "ws-a")
+	}
+	if _, statErr := os.Stat(filepath.Join(root, ".reclaim-ws-a")); statErr == nil {
+		t.Error("a grave named without its pid suffix should not exist; check the fixture's assumptions")
+	}
+}
+
+// requireShellTooling skips a script-execution test on a host missing the
+// GNU/util-linux tools reclaimWorkspacesScript itself requires (see its own
+// Requirements comment) — this test exercises the script directly with sh
+// rather than through the worker baseline probe.
+func requireShellTooling(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{"sh", "rm", "mv", "find", "stat"} {
+		if _, err := exec.LookPath(name); err != nil {
+			t.Skipf("%s not on PATH: %v", name, err)
+		}
+	}
+}
+
+// shellQuote wraps a path in single quotes for interpolation into a generated
+// shell script, escaping any embedded single quote the POSIX way.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // Outcomes are paired with names by name, not position, and an authorized name

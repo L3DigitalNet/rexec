@@ -312,14 +312,20 @@ const (
 // is worse than the missing clause this file exists to replace.
 //
 // The order is therefore total and explicit: strongest match kind first
-// (exact tailnet IP, then exact MagicDNS FQDN, then short label), candidates
-// within a kind in the order hostCandidates built them (the configured host as
-// written, then the destination `ssh -G` resolved it to), and peers within that
-// in a sorted order that does not depend on the map.
+// (exact tailnet IP, then exact MagicDNS FQDN, then short label); within a
+// kind, the `ssh -G`-resolved destination outranks the raw configured host
+// (Codex round-3 review), because the raw host is routinely an alias that
+// only coincidentally collides with an unrelated peer's name — the resolved
+// hostname is ssh's own authoritative answer for what that alias dials, so a
+// match on it is the one to trust when both would otherwise tie. Peers within
+// that are taken in a sorted order that does not depend on the map.
 func selectTailnetPeer(status tailnetStatus, hosts []string) (tailnetPeer, bool) {
 	peers := sortedPeers(status)
+	// hostCandidates appends the resolved hostname after the raw host, so
+	// iterating in reverse tries [resolved..., raw...] as this precedence
+	// requires without hostCandidates needing to know about it.
 	for _, want := range []peerMatch{matchIP, matchFQDN, matchLabel} {
-		for _, host := range hosts {
+		for _, host := range slices.Backward(hosts) {
 			for _, peer := range peers {
 				if peerMatchStrength(peer, host) == want {
 					return peer, true
