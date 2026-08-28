@@ -26,6 +26,12 @@ Recommendations 1-5, 7, 8 (version-alias and history reader), 9-12, plus follow-
 - Unify the binless-activation PATH rule into `worker.Converger.Activate` (rule currently lives in `cmd/rexec`, documented as a cross-file contract).
 - Add a test that the pytest-form tables in `internal/parallel` and `cmd/rexec/policy.go` recognize the same invocations.
 
+### From the v0.5.0 release (2026-08-27, GitHub #12-#15)
+
+- Worker-side tmpfs caps for worker depend on `private deployment record`; not resolvable in this repository.
+- Establish an operator cadence for running `rexec reclaim` (idle-workspace sweep); no schedule exists yet.
+- Spec §18.3 still names v0.4.0 as the "next release" text; owner decision on rolling it forward to v0.5.0.
+
 ## Post-review hardening (code review 2026-08-09)
 
 - Deduplicate the pytest-form recognition/probe tables in `internal/parallel` and `cmd/rexec/policy.go` into one exported decision (design; #13).

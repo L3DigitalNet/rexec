@@ -2,9 +2,23 @@
 
 ## Current snapshot
 
-- `rexec` v0.5.0 is released and installed 2026-08-27; acceptance recorded in `docs/evidence/rexec-v0.5.0/release-acceptance.md`. Each command's private scratch lives at `<workspace>/scratch/rexec-<invocation-id>` on the workspace volume rather than the container's memory-backed `/tmp`, which had charged worker scratch to the container's memory cgroup and OOM-killed worker (GitHub #12); `clean --cache`/`--all` reclaim a leaked directory.
-- 2026-08-27 (unreleased on main): the scratch parent is refused when it is a symlink or non-directory, and the invocation leaf is created without `-p` and torn down only when it still resolves under that parent, closing a race the command itself could otherwise steer; the run wrapper also holds a shared `flock` lease on the workspace's `last-used` stamp for the command's whole lifetime and re-touches it on exit, so a long-running command can no longer age its own workspace into `reclaim`'s reach.
-- 2026-08-27 (unreleased on main): `rexec reclaim` (GitHub #14) ships — operator-invoked, NUL-framed worker listing, `--older-than`/`--dry-run`/`--yes`, a pre-removal recheck that keeps a leased or just-touched workspace at exit `0`, and exit `20` only for a removal the worker actually attempted and failed; `clean --all` is confirmed to remove the workspace directory itself. `rexec doctor`'s tailnet diagnosis on a connect-level failure now matches the configured host through its `ssh -G`-resolved destination too, bounds the whole probe to 5 s with process-group cancellation, and adds a sixth clause for a future-dated handshake.
+- `rexec` v0.5.0 is released and installed 2026-08-27; acceptance recorded in `docs/evidence/rexec-v0.5.0/release-acceptance.md`.
+- Each command's private scratch now lives at `<workspace>/scratch/rexec-<invocation-id>` on the workspace volume, not the container's memory-backed `/tmp`.
+- The old `/tmp` placement had charged worker scratch to the container's memory cgroup and OOM-killed worker (GitHub #12).
+- See `docs/handoff/bugs/010-tmp-tmpfs-scratch-oom-killed-worker.md` for the full cause and fix record.
+- `clean --cache`/`--all` reclaim a leaked scratch directory.
+- Released in v0.5.0: the scratch parent is refused when it is a symlink or non-directory.
+- Released in v0.5.0: the invocation leaf is created without `-p` and torn down only when it still resolves under that parent.
+- That check closes a race the command itself could otherwise steer.
+- Released in v0.5.0: the run wrapper holds a shared `flock` lease on the workspace's `last-used` stamp for the command's whole lifetime and re-touches it on exit.
+- That lease means a long-running command can no longer age its own workspace into `reclaim`'s reach.
+- Released in v0.5.0: `rexec reclaim` (GitHub #14) ships — operator-invoked, NUL-framed worker listing, `--older-than`/`--dry-run`/`--yes`.
+- `reclaim` does a pre-removal recheck that keeps a leased or just-touched workspace at exit `0`, and exits `20` only for a removal the worker actually attempted and failed.
+- `clean --all` is confirmed to remove the workspace directory itself (GitHub #13).
+- `rexec doctor`'s tailnet diagnosis on a connect-level failure now matches the configured host through its `ssh -G`-resolved destination too.
+- The tailnet probe is bounded to 5 s with process-group cancellation and adds a sixth clause for a future-dated handshake.
+- Establish an operator cadence for running `rexec reclaim`; see `docs/TODO.md`.
+- Worker-side tmpfs caps for worker are tracked upstream in `private deployment record`, not in this repository.
 - All 28 fleet repositories migrated in the 2026-08-10 cutover; rollback assets retained.
 - The full CLI and failure matrix is live-verified on `rexec` (Debian 13, 40 CPUs), including provisioning, transport loss, logging, and cleanup.
 - Installed for use: `laptop` has `~/.local/bin/rexec` symlinked to this repo's `bin/rexec` (clone+symlink install model).

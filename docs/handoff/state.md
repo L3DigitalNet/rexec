@@ -2,9 +2,10 @@
 
 ## Current focus
 
-- Fleet `.rexec.toml` loads 30/30; `example-cli` mirror cleaned and rebuilt with v0.4.0 after its lock freed.
-- Rollback proven live: `bin/rexec-v0.3.0.rollback` (sha 8705ce67…); restore is one copy over `bin/rexec`.
-- Deferred: fleet config simplification; `rexec clean` leaves an empty workspace state dir (TODO).
+- rexec v0.5.0 released and installed 2026-08-27 (tag rev-050, run 33130941824); doctor 5/5 ready, config show 30/30.
+- worker OOM outage (#12) is closed; see `docs/handoff/bugs/010-tmp-tmpfs-scratch-oom-killed-worker.md`.
+- Worker-side tmpfs caps for worker are tracked upstream in `private deployment record`, not in this repository.
+- Next: fleet configs unchanged this release; establish an operator cadence for `rexec reclaim`.
 
 ## Active incidents
 
