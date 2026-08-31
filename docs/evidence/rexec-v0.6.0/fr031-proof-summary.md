@@ -87,3 +87,19 @@ Both are mutants of shipped code, run to red and then reverted; neither is part 
 ## Sanitization
 
 No repository file contents, no command contents, no test logs, and no generation-token value appear here. The released-client drive used scratch roots outside the repository, created and removed by this task.
+
+## Residual risk: Git-context containment is narrowed, not atomic
+
+Appended 2026-08-31 after the Codex re-review of the #16/#17 changes. The review's finding 1 stands as a disclosed residual rather than a closed one, and this section records what remains true after the narrowing.
+
+Containment for the disposable Git context is proven by pathname checks — the worker-side `lstat` tests in `remote.EnsureContainedDirs` and `remote.RemoveManyUnderContainedRoot`, and the local-mode `os.Lstat` walk in `sync.ensureLocalGitContextDest`. A pathname check and the action it guards are different syscalls, so a concurrent party can replace `.git`, `objects` or an ancestor with a symlink in between, and the removal or the transfer then follows the replacement.
+
+What changed: the re-verification now runs at the last possible instant instead of once per operation. The contained removal script re-`lstat`s every ancestor component of each resolved target immediately before that target's `rm`, in the same shell — hosted and local alike — and, for a host-less Syncer, each rsync pass re-walks the component chain to its destination immediately before the pass is spawned (`sync.verifyPassDest`). For those actions the exposure is reduced from the whole materialization — four passes plus the removals between them — to one syscall boundary per action.
+
+Still open, and deliberately not closed here: the per-pass re-walk does **not** run for a hosted Syncer. No control hook can `lstat` a component chain remotely without removing or resolving something — `ResolveRemotePath` uses `realpath -e` and cannot distinguish a destination the D-005 pre-removal has just deleted from a symlinked one, and reusing the removal hook as a probe would make a broken removal hook fail a materialization that must degrade silently. Closing it needs a dedicated verification hook on `sync.Syncer`, wired by `cmd/rexec`. Hosted materialization therefore keeps the released exposure between `remote.Client.EnsureContainedDirs` and each pass; its destructive half, the removals, is narrowed.
+
+Why it is not closed: complete closure needs descriptor-addressed operations, `openat`/`unlinkat` with `O_NOFOLLOW` from a held root descriptor. rsync addresses its destination by pathname and offers no descriptor-anchored or no-follow traversal mode, and no POSIX shell utility offers one either, so the transfer half cannot be made atomic without replacing rsync for this transfer.
+
+Precondition and bound: the attacker must be a concurrent shared holder of the **same** workspace, running a hostile command inside it — run-mode spans share a workspace by design, so this is a party the design admits rather than an outsider. Such a party can already write anywhere in that workspace's mirror; the residual adds what a symlinked component can redirect a removal or a transfer to during a one-syscall window. Separate workspaces are unaffected: each has its own containment root, and the root itself is refused when it is a symlink.
+
+Tests: `TestGitContextRefusesADestinationSwappedBetweenPasses` stages the swap after the pre-transfer proof, from inside the materialization, and `TestRemoveManyUnderContainedRootRechecksBeforeEachRemoval` proves the removal's walk runs per target and sits between the resolution and the `rm`. The syscall-scale window itself is not stageable from a test process; that limit is stated in both tests rather than left implicit.

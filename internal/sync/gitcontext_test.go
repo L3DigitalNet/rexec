@@ -1218,3 +1218,63 @@ func TestGitContextRefusesASymlinkedDestination(t *testing.T) {
 		})
 	}
 }
+
+// PV-T3-012 (2026-08-31 Codex re-review, finding 1): the containment proof is
+// re-run adjacent to every pass, so a destination swapped for a symlink AFTER
+// the pre-transfer proof is refused instead of transferred through.
+//
+// The swap is staged from the Run hook, which is the one point inside
+// materialization a test can reach between two passes: the released fixtures
+// could only plant a symlink before PushGitContext started, which the
+// pre-transfer check already caught and which therefore proved nothing about
+// the check/use interval. Staging the swap in the true window -- between this
+// process's check and rsync's own traversal -- is not possible from the test
+// process at all, and that syscall-scale residual is disclosed at
+// [Syncer.verifyPassDest].
+func TestGitContextRefusesADestinationSwappedBetweenPasses(t *testing.T) {
+	local, _ := gitFixture(t)
+	gc, err := DiscoverGitContext(t.Context(), local)
+	if err != nil {
+		t.Fatalf("DiscoverGitContext: %v", err)
+	}
+	base := t.TempDir()
+	worktree := filepath.Join(base, "worktree")
+	external := filepath.Join(base, "outside")
+	if err := os.MkdirAll(external, 0o750); err != nil {
+		t.Fatalf("create %s: %v", external, err)
+	}
+	sentinel := filepath.Join(external, "must-survive")
+	writeFile(t, sentinel, "sentinel")
+	if err := os.MkdirAll(worktree, 0o750); err != nil {
+		t.Fatalf("create %s: %v", worktree, err)
+	}
+	dest := filepath.Join(worktree, GitContextDirName)
+
+	calls := 0
+	s := &Syncer{
+		LocalRoot:      local,
+		RemoteWorktree: worktree,
+		Stderr:         io.Discard,
+		Run: func(_ context.Context, _ exec.Cmd) (string, int, error) {
+			calls++
+			if calls == 1 {
+				// The first pass has run against the proven directory; the
+				// attacker's command lands now, exactly as a concurrent shared
+				// holder's would.
+				if err := os.RemoveAll(dest); err != nil {
+					t.Fatalf("clear the proven destination: %v", err)
+				}
+				if err := os.Symlink(external, dest); err != nil {
+					t.Fatalf("plant the symlink: %v", err)
+				}
+			}
+			return "", 0, nil
+		},
+	}
+	if err := s.PushGitContext(t.Context(), gc, ""); err == nil {
+		t.Error("PushGitContext kept transferring into a destination swapped for a symlink mid-materialization")
+	}
+	if got, err := os.ReadFile(sentinel); err != nil || string(got) != "sentinel" { // #nosec G304 -- inside the test sandbox.
+		t.Fatalf("the external target was reached: content %q, err %v", got, err)
+	}
+}

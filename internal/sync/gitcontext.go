@@ -525,7 +525,7 @@ func (s *Syncer) PushGitContext(ctx context.Context, gc GitContext, reference st
 
 	linkDest := s.materializeReferenceObjects(ctx, objectSource, reference, dest)
 
-	if err := s.pushGitContextObjects(ctx, objectSource, workspaceObjects, linkDest, s.Stderr); err != nil {
+	if err := s.pushGitContextObjects(ctx, root, objectSource, workspaceObjects, linkDest, s.Stderr); err != nil {
 		return err
 	}
 
@@ -538,6 +538,13 @@ func (s *Syncer) PushGitContext(ctx context.Context, gc GitContext, reference st
 		{gc.GitDir, gitContextStateFilters, false},
 	}
 	for _, p := range passes {
+		// Adjacent to the spawn, once per pass: the metadata pass carries
+		// --delete-excluded, so a destination that became a symlink since the
+		// last proof would have everything the allow-list does not name deleted
+		// through it.
+		if err := s.verifyPassDest(ctx, root, dest); err != nil {
+			return err
+		}
 		argv := BuildGitContextArgs(
 			s.rsyncPath(),
 			withTrailingSlash(p.source),
@@ -548,6 +555,79 @@ func (s *Syncer) PushGitContext(ctx context.Context, gc GitContext, reference st
 		)
 		if _, err := s.runGitContextPass(ctx, argv, s.Stderr, gitContextMutablePass); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// verifyPassDest re-proves, immediately before one rsync pass is spawned, that
+// no component from root down to dest has become a symlink.
+//
+// The pre-transfer proof -- remote.Client.EnsureContainedDirs for a hosted
+// Syncer, [ensureLocalGitContextDest] for a local one -- answers about the
+// instant it runs. Materialization is many round trips long, and the workspace
+// is shared by design: run-mode spans share a workspace, so a concurrent shared
+// holder's requested command can replace .git, objects or an ancestor with a
+// symlink after that answer and before a pass follows it. rsync would then
+// write, and on the --delete-excluded metadata pass delete, outside the
+// workspace (2026-08-31 Codex re-review, finding 1). Moving the check to each
+// spawn narrows the exposure from the whole materialization to one pass launch.
+//
+// RESIDUAL, structural and deliberate: this cannot be closed completely here.
+// rsync addresses its destination by PATHNAME and offers no descriptor-anchored
+// or no-follow traversal mode, so between this answer and the moment rsync's
+// own traversal opens the destination there is a syscall-scale window in which
+// a swap is still followed. The precondition is a concurrent hostile command in
+// the SAME workspace, and the blast bound is what a shared holder of that
+// workspace can already reach through its own mirror plus whatever a swapped
+// component points at. The removal half narrows the same window in
+// remote.RemoveManyUnderContainedRoot, and the residual is disclosed in
+// docs/evidence/rexec-v0.6.0/fr031-proof-summary.md.
+//
+// A MISSING destination is accepted, and that is not a hole: the D-005
+// pre-removal deletes the object store immediately before the pass that
+// re-creates it, so absence is the ordinary state here, and rsync creates the
+// final component itself. What must not be missed is a symlink at any component
+// on the way to it, which is what both branches below actually test.
+//
+// KNOWN GAP, hosted mode: this walk runs for a host-less Syncer only. A hosted
+// Syncer has no control hook that can lstat a component chain without removing
+// or resolving something -- ResolveRemotePath resolves with realpath -e and
+// cannot tell a legitimately absent destination (the D-005 pre-removal has just
+// deleted it) from a symlinked one, and reusing RemoveRemote as a probe would
+// make a broken removal hook fail a materialization that must degrade instead
+// (TestGitContextDegradesSilentlyWithoutTheReference). Closing it needs a
+// dedicated verification hook on Syncer, wired by cmd/rexec -- both outside the
+// files this change owns. Hosted materialization therefore keeps the released
+// exposure between remote.Client.EnsureContainedDirs and each pass; the removal
+// half is narrowed for hosted and local alike in
+// remote.RemoveManyUnderContainedRoot. Disclosed in
+// docs/evidence/rexec-v0.6.0/fr031-proof-summary.md.
+func (s *Syncer) verifyPassDest(_ context.Context, root, dest string) error {
+	if root == "" || dest == root {
+		return nil
+	}
+	rel := strings.TrimPrefix(dest, root+"/")
+	if rel == dest {
+		return fmt.Errorf("sync: refusing to transfer into %q, which is not below %q", dest, root)
+	}
+	if s.Host != "" {
+		return nil
+	}
+	{
+		prefix := root
+		for component := range strings.SplitSeq(rel, "/") {
+			prefix = path.Join(prefix, component)
+			info, err := os.Lstat(prefix)
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("sync: inspect the Git context destination %q: %w", prefix, err)
+			}
+			if info.Mode()&fs.ModeSymlink != 0 {
+				return fmt.Errorf("sync: refusing to transfer into %q, reached through the symlink %q, which points outside the paths this invocation owns", dest, prefix)
+			}
 		}
 	}
 	return nil
@@ -627,7 +707,7 @@ func (s *Syncer) materializeReferenceObjects(ctx context.Context, objectSource, 
 		return ""
 	}
 	referenceObjects := path.Join(reference, GitContextObjectsDirName)
-	if err := s.pushGitContextObjects(ctx, objectSource, referenceObjects, "", io.Discard); err != nil {
+	if err := s.pushGitContextObjects(ctx, reference, objectSource, referenceObjects, "", io.Discard); err != nil {
 		slog.Info("git context object sharing unavailable; materializing a private object store",
 			"reference", referenceObjects, "error", err)
 		return ""
@@ -668,7 +748,10 @@ func (s *Syncer) materializeReferenceObjects(ctx context.Context, objectSource, 
 // stderr is where rsync's diagnostics are relayed: Syncer.Stderr for a
 // workspace destination, whose failures are reported, and [io.Discard] for the
 // reference, whose failures are swallowed and must stay silent (FR-029).
-func (s *Syncer) pushGitContextObjects(ctx context.Context, objectSource, dest, linkDest string, stderr io.Writer) error {
+func (s *Syncer) pushGitContextObjects(ctx context.Context, root, objectSource, dest, linkDest string, stderr io.Writer) error {
+	if err := s.verifyPassDest(ctx, root, dest); err != nil {
+		return err
+	}
 	detect := BuildGitContextObjectArgs(
 		s.rsyncPath(), objectSource, remoteSpec(s.Host, withTrailingSlash(dest)), s.RemoteShell, "", true)
 	itemized, err := s.runGitContextPass(ctx, detect, stderr, gitContextObjectPass)
@@ -679,6 +762,11 @@ func (s *Syncer) pushGitContextObjects(ctx context.Context, objectSource, dest, 
 		if err := s.removeGitContextEntries(ctx, dest, stale); err != nil {
 			return fmt.Errorf("sync: repair the Git context object store at %s: %w", dest, err)
 		}
+	}
+	// Re-proved here and not only above: the detect pass and the repair between
+	// them are round trips, and the applying pass is the one that WRITES.
+	if err := s.verifyPassDest(ctx, root, dest); err != nil {
+		return err
 	}
 	argv := BuildGitContextObjectArgs(
 		s.rsyncPath(), objectSource, remoteSpec(s.Host, withTrailingSlash(dest)), s.RemoteShell, linkDest, false)

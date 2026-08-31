@@ -369,7 +369,62 @@ fi
 root=$(realpath -e -- "$1") || exit 1
 `
 
-const removeManyUnderContainedRootScript = removeUnderContainedRootPrelude + removeManyUnderRootLoop
+// removeManyUnderContainedRootScript is the contained variant end to end: the
+// symlink-refusing prelude plus a loop that re-proves containment adjacent to
+// each rm rather than only once per batch.
+const removeManyUnderContainedRootScript = removeUnderContainedRootPrelude + removeManyUnderContainedRootLoop
+
+// removeManyUnderContainedRootLoop is removeManyUnderRootLoop with the
+// component re-verification moved to the last possible instant.
+//
+// The released loop resolves every target with realpath and then removes it,
+// and the resolution of the FIRST target can precede the rm of the LAST by an
+// unbounded interval. The workspace this runs in is shared by design -- run
+// mode spans share a workspace, and a shared holder's requested command may be
+// hostile -- so a concurrent command can replace `.git`, `objects` or any
+// ancestor with a symlink inside that interval, and rm -rf then descends
+// through the replacement into a directory outside the workspace (2026-08-31
+// Codex re-review, finding 1).
+//
+// The walk below re-lstats every ancestor component of the resolved target,
+// from the containment root down, in the same shell and immediately before the
+// rm. The final component is deliberately not tested: realpath -m already
+// resolved it, and rm never follows a terminal symlink -- it unlinks the link
+// itself -- so a link appearing there removes nothing outside the root.
+//
+// RESIDUAL, structural and deliberate: the last check and the rm are separate
+// syscalls, so a swap landing between them is still followed. Closing it
+// completely needs a descriptor-addressed removal (openat/unlinkat with
+// O_NOFOLLOW from a held root descriptor), which no POSIX shell utility offers
+// and which the rsync passes in internal/sync/gitcontext.go cannot use either
+// -- rsync addresses its destination by pathname. The precondition is a
+// concurrent shared holder in the SAME workspace running a hostile command, and
+// the window is reduced from "the whole batch" to one syscall boundary per
+// path. The same residual is disclosed in
+// docs/evidence/rexec-v0.6.0/fr031-proof-summary.md.
+const removeManyUnderContainedRootLoop = `shift
+for arg in "$@"; do
+  set -- "$root" "$arg"
+  target=$(realpath -m -- "$2") || exit 1
+  case "$target" in
+    "$root"/*) ;;
+    *) printf 'rexec: refusing path outside %s: %s\n' "$root" "$target" >&2; exit 1 ;;
+  esac
+  rest=${target#"$root"/}
+  prefix=$root
+  if [ -L "$prefix" ]; then
+    printf 'rexec: refusing a symlinked removal root: %s\n' "$prefix" >&2; exit 1
+  fi
+  while [ "$rest" != "${rest#*/}" ]; do
+    prefix=$prefix/${rest%%/*}
+    rest=${rest#*/}
+    if [ -L "$prefix" ]; then
+      printf 'rexec: refusing symlinked path %s\n' "$prefix" >&2; exit 1
+    fi
+  done
+  printf 'rexec: removing %s\n' "$target" >&2
+  rm -rf -- "$target" || exit 1
+done`
 
 // ResolveUnderRoot returns target's canonical remote path after verifying that
 // both it and root exist and that the resolved target is strictly below the

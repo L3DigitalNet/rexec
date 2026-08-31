@@ -273,3 +273,56 @@ func TestRemoveManyUnderContainedRootRefusesASymlinkedRoot(t *testing.T) {
 		t.Fatalf("missing root = %v, want idempotent success", err)
 	}
 }
+
+// The contained removal re-lstats every ancestor of the resolved target
+// immediately before the rm, not once per batch (2026-08-31 Codex re-review,
+// finding 1).
+//
+// Two things are asserted because neither is sufficient alone. Behaviorally, a
+// batch whose FIRST target is honest and whose second reaches through a
+// symlinked ancestor is refused with the outside target untouched, which proves
+// the walk runs per target rather than only at the batch's start. Structurally,
+// the walk must sit between the target's resolution and its rm: the interval
+// this narrows is a swap landing mid-batch, and a test process cannot schedule
+// a filesystem swap inside another process's shell loop, so the adjacency
+// itself is what the second assertion pins.
+func TestRemoveManyUnderContainedRootRechecksBeforeEachRemoval(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no POSIX shell available")
+	}
+	if _, err := exec.LookPath("realpath"); err != nil {
+		t.Skip("no realpath available")
+	}
+
+	root, external := t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(external+"/keep", 0o750); err != nil {
+		t.Fatal(err)
+	}
+	victim := external + "/keep/must-survive"
+	if err := os.WriteFile(victim, []byte("sentinel"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(root+"/objects/pack", 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(external, root+"/linked"); err != nil {
+		t.Fatal(err)
+	}
+
+	c := testClient(shRunner{})
+	err := c.RemoveManyUnderContainedRoot(context.Background(),
+		root, []string{"objects/pack", "linked/keep/must-survive"})
+	if KindOf(err) != RemoteExit {
+		t.Fatalf("err = %v (kind %v), want a remote refusal", err, KindOf(err))
+	}
+	if got, readErr := os.ReadFile(victim); readErr != nil || string(got) != "sentinel" { // #nosec G304 -- inside the test sandbox.
+		t.Fatalf("outside victim changed: content %q, err %v", got, readErr)
+	}
+
+	walk := strings.Index(removeManyUnderContainedRootScript, `while [ "$rest" != "${rest#*/}" ]`)
+	resolve := strings.Index(removeManyUnderContainedRootScript, `target=$(realpath -m -- "$2")`)
+	remove := strings.Index(removeManyUnderContainedRootScript, `rm -rf -- "$target"`)
+	if walk < 0 || resolve < 0 || remove < 0 || resolve > walk || walk > remove {
+		t.Errorf("the component walk is not between the resolution and the removal:\n%s", removeManyUnderContainedRootScript)
+	}
+}
