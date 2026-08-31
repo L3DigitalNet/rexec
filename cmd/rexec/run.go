@@ -267,6 +267,14 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 	}
 	slog.Info("synchronized", "passes", passes, "worktree", paths.worktree)
 
+	// A phase boundary is a decision point, so the drain runs here too: ERR-012
+	// forbids continuing synchronization, materialization or retrieval once the
+	// hold cannot be proven, and a loss observed at this boundary is the `22`
+	// side of the split — the client was inside synchronization when it saw it.
+	if loss := observeSpanLoss(span); loss.lost {
+		return failExclusionLost(rec, phaseSync, spanLostError(phaseSync, loss))
+	}
+
 	// The Git context is materialized and proven here, still before command
 	// start: a gate that reads history must never run against a stale or
 	// foreign repository and report a clean result.
@@ -283,6 +291,12 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 			}
 			return rc.fail(rec, reasonGitContextFailure,
 				fmt.Errorf("the repository enables [sync].git_context, but the worker's Git context could not be established: %w", err))
+		}
+		// The materialization runs inside synchronization for ERR-012's split,
+		// so a loss observed at its boundary is `22` exactly as one observed at
+		// the boundary above is.
+		if loss := observeSpanLoss(span); loss.lost {
+			return failExclusionLost(rec, phaseGitContext, spanLostError(phaseGitContext, loss))
 		}
 	}
 
@@ -453,7 +467,11 @@ func (rc *runContext) execute(
 		return rc.fail(rec, reasonClientConfig, err)
 	}
 	defer stdin.close()
-	stdout := &groupPreamble{dst: os.Stdout, onProvenHold: stdin.goAhead}
+	// The answer, never the raw go-ahead: FR-031 makes the client's reply to
+	// the report the decision point, and every reply is preceded by the
+	// mandatory liveness drain (REQ-011).
+	answer := &holdAnswer{span: span, stdin: stdin}
+	stdout := &groupPreamble{dst: os.Stdout, onProvenHold: answer.decide}
 	code, runErr := rc.client.Run(ctx, remote.Command{
 		Dir:    paths.workDir,
 		Env:    env,
@@ -499,18 +517,25 @@ func (rc *runContext) execute(
 	}
 
 	if !stdin.sentGoAhead() {
-		// The wrapper exited without ever reporting a proven hold: it could not
-		// open the object, could not take the lock, read no complete token, or
-		// holds a different object than the span began on. No go-ahead was
-		// sent, so the requested command did not run and its status is not what
-		// `code` carries — the wrapper's own no-proven-hold status is
-		// (ERR-012). Nothing is retrieved and nothing is retried.
-		//
-		// TODO(with the ERR-012 holder-loss classification): report this under
-		// the dedicated `exclusion_lost` reason instead of the client-failure
-		// token. Both resolve to the same pre-command status here, so only the
-		// recorded reason's specificity is pending.
-		return rc.fail(rec, reasonClientConfig, fmt.Errorf(
+		// No go-ahead was sent, so the requested command did not run and its
+		// status is not what `code` carries — the wrapper's own no-proven-hold
+		// status is. Both branches below are ERR-012 `exclusion_lost` at the
+		// same pre-command status, and they are kept apart because the
+		// diagnostic must name which party could not prove the hold.
+		if cancelled := rc.cancellation(ctx, rec, phaseExecute); cancelled != nil {
+			// Cancelling the invocation kills this run's own holder, so an
+			// observation taken at the answer can be the caller's own Ctrl-C
+			// arriving as a dead holder. ERR-008 outranks ERR-012 there and
+			// nothing started either way (PV-T3-004, PV-T4-006).
+			return rc.fail(rec, reasonPreCommandCancelled, cancelled)
+		}
+		if loss, withheld := answer.withheld(); withheld {
+			return failExclusionLost(rec, phaseExecute, spanLostError(phaseExecute, loss))
+		}
+		// The wrapper itself proved nothing: it could not open the object,
+		// could not take the lock, read no complete token, or holds a different
+		// object than the span began on (EC-033).
+		return failExclusionLost(rec, phaseExecute, fmt.Errorf(
 			"the remote command wrapper proved no hold on the workspace exclusion object for %s and started nothing (wrapper status %d)",
 			paths.workspace, code))
 	}
@@ -520,7 +545,204 @@ func (rc *runContext) execute(
 	if code == exitCommandNotFound {
 		rc.reportMissingTool(ctx, final, inv.opts.shellSet, paths, rc.workerToolProbe())
 	}
-	return rc.pull(ctx, syncer, inv, code, rec)
+	// The command has completed and its status is known, so a loss observed
+	// from here on can never make the invocation completion-unknown: it decides
+	// only whether the retrieval may still run (ERR-013, EC-029, EC-030).
+	// Caller cancellation outranks it for the reason [runContext.pull] states:
+	// cancelling kills this run's own holder.
+	if loss := observeSpanLoss(span); loss.lost && ctx.Err() == nil {
+		return rc.refuseRetrievalAfterSpanLoss(inv, code, loss, "before it began", rec)
+	}
+	return rc.pull(ctx, syncer, inv, code, span, rec)
+}
+
+// spanLoss is one liveness observation of the run's span holder.
+//
+// It deliberately carries no line the holder wrote: the holder's only protocol
+// line carries the generation token, so a cause assembled from its stdout could
+// put that token into a diagnostic REQ-028 forbids it to reach — the token is
+// a stdin-carried value precisely because no output surface may name it (plan
+// D-002). The cause is
+// therefore derived from the session's own classified outcome alone.
+type spanLoss struct {
+	lost bool
+
+	// cause is the holder's exit as internal/remote classified it, empty when
+	// the channel closed before a result was published.
+	cause string
+}
+
+// observeSpanLoss is FR-031's mandatory liveness observation: one non-blocking
+// drain of the holder's channel, immediately before the client answers.
+//
+// Why it exists at all. Holder loss reaches this client asynchronously, so
+// without a drain "the loss had not been observed yet" could always be
+// satisfied by simply not looking, and the fail-closed half of ERR-012 would be
+// unreachable in practice — a client would answer "go ahead" for a holder whose
+// death was already sitting in its own pipe. The drain removes that excuse
+// while leaving the boundary honest: a death that has not reached this process
+// is still ERR-013 and not this row, because no notification is atomic with the
+// answer and a client cannot act on knowledge it does not have.
+//
+// Why it never blocks and never polls. A healthy holder must not delay the
+// invocation by one scheduling quantum, and a poll loop would turn "already
+// observed" into "observed if I wait long enough", which is the boundary this
+// function exists to keep fixed. One pass, whatever it finds, is the whole
+// contract.
+//
+// A nil session is not observable and is reported as no loss. Only the focused
+// wrapper integrations construct such a holder; every lifecycle path carries a
+// live session by construction, since [runContext.acquireSpan] returns only
+// once the worker reported the hold.
+func observeSpanLoss(span *spanHolder) spanLoss {
+	if span == nil || span.session == nil {
+		return spanLoss{}
+	}
+	var loss spanLoss
+drain:
+	for {
+		select {
+		case _, open := <-span.session.Lines():
+			// A closed channel is a definitive end of the holder's output,
+			// which internal/remote publishes only after the holder has exited:
+			// it is the loss itself. Any line delivered before it is discarded
+			// rather than reported (see the type comment).
+			if !open {
+				loss.lost = true
+				break drain
+			}
+		default:
+			break drain
+		}
+	}
+	if res, exited := span.session.Exit(); exited {
+		loss.lost = true
+		loss.cause = fmt.Sprintf("the holder exited %d", res.Code)
+		if res.Err != nil {
+			loss.cause = fmt.Sprintf("%s: %v", loss.cause, res.Err)
+		}
+	}
+	return loss
+}
+
+// spanLostError is the diagnostic for a hold observed lost, naming the phase in
+// which the client observed it and the worker-reported cause where there was
+// one. It names no workspace path component beyond what the caller passes and
+// never the triple.
+func spanLostError(phase string, loss spanLoss) error {
+	if loss.cause == "" {
+		return fmt.Errorf("the workspace exclusion span was lost and the loss was observed during %s; nothing further was transferred, started, or retrieved", phase)
+	}
+	return fmt.Errorf("the workspace exclusion span was lost during %s (%s); nothing further was transferred, started, or retrieved", phase, loss.cause)
+}
+
+// failExclusionLost records one ERR-012 fail-closed outcome.
+//
+// It exists beside [runContext.fail] rather than inside it because
+// `exclusion_lost` is the one reason with no fixed status: the status is the
+// observing phase's, so it cannot come from statusForReason (plan D-003).
+func failExclusionLost(rec *runRecorder, phase string, err error) (int, error) {
+	rec.observeOutcome(reasonExclusionLost)
+	return exclusionLostStatus(phase), err
+}
+
+// holdAnswer is the client's half of the proven-hold handshake: it decides,
+// once, whether to send the go-ahead or withhold it.
+//
+// The decision belongs here rather than at the call site because the report
+// arrives on the stdout-copying goroutine while the status is classified on the
+// goroutine that drove Run, and both need the observation the decision was
+// taken on.
+type holdAnswer struct {
+	span  *spanHolder
+	stdin *wrapperStdin
+
+	mu   stdsync.Mutex
+	loss spanLoss
+}
+
+// decide answers the report, draining the holder's channel first.
+//
+// Withholding is expressed by closing the wrapper's stdin: the wrapper reads
+// end of stream where the go-ahead would be and exits having started nothing,
+// which is what makes "no command started" an enforceable observation rather
+// than a claim about the unobservable instant of exec. A go-ahead once sent is
+// never withdrawn — there is deliberately no path here that revokes one.
+func (a *holdAnswer) decide() {
+	loss := observeSpanLoss(a.span)
+	a.mu.Lock()
+	a.loss = loss
+	a.mu.Unlock()
+	if loss.lost {
+		slog.Debug("withholding the go-ahead: the exclusion span was already observed lost", "cause", loss.cause)
+		a.stdin.closeWrite()
+		return
+	}
+	a.stdin.goAhead()
+}
+
+// withheld reports the observation the answer was taken on, and whether it
+// withheld the go-ahead.
+func (a *holdAnswer) withheld() (spanLoss, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.loss, a.loss.lost
+}
+
+// refuseRetrievalAfterSpanLoss reports an ERR-013 loss observed at or after the
+// answer, with the requested command's own status already known.
+//
+// The command is never cancelled and never becomes completion-unknown: the
+// wrapper's own shared hold covered it for its whole lifetime, so the workspace
+// stayed excluded from removal whatever became of the separate holder. What the
+// loss does end is the retrieval phase, which nothing then covers — the wrapper
+// released its hold when it exited — so a requested `--pull` is refused or
+// aborted and any bytes already written are left in place and disclosed
+// (EC-030, EC-031).
+//
+// when names whether the retrieval was refused before it began or aborted in
+// flight, which ERR-013 requires recorded.
+func (rc *runContext) refuseRetrievalAfterSpanLoss(
+	inv targetInvocation, code int, loss spanLoss, when string, rec *runRecorder,
+) (int, error) {
+	slog.Warn("the workspace exclusion span ended before the invocation finished",
+		"cause", loss.cause, "command_status", code, "pull_requested", len(inv.opts.pull) > 0)
+	if len(inv.opts.pull) == 0 {
+		// Nothing to refuse: the command's own status passes through under
+		// IR-005 with reasonCommandExit, and the loss is reported as a warning
+		// and recorded rather than turned into a rexec failure.
+		fmt.Fprintln(os.Stderr, spanLostWarning(code, loss))
+		return code, nil
+	}
+	rec.enterPhase(phasePull)
+	rec.observePullOutcome(reasonPullRefusedExclusionLost)
+	fmt.Fprintln(os.Stderr, spanLostWarning(code, loss))
+	err := fmt.Errorf(
+		"the remote command exited %d, and artifact retrieval was refused %s because the workspace exclusion span was lost: rerun with the same --pull to retrieve the artifacts under a fresh span",
+		code, when)
+	if code == 0 {
+		// ERR-007's precedence: returning 0 would claim outputs the caller does
+		// not have, so the refusal owns the status and the outcome.
+		rec.observeOutcome(reasonPullRefusedExclusionLost)
+		return pullRefusedExclusionLostStatus(code), err
+	}
+	// The command's own failure stays primary and the outcome stays
+	// command_exit; the refusal is recorded beside it, exactly as ERR-007
+	// already reconciles a failed command with a failed pull.
+	return pullRefusedExclusionLostStatus(code), err
+}
+
+// spanLostWarning is the stderr line ERR-013 requires. It states the observed
+// command status, because that status is what the caller must act on and it is
+// no longer the process's own exit status once a refusal overrides it.
+func spanLostWarning(code int, loss spanLoss) string {
+	detail := ""
+	if loss.cause != "" {
+		detail = " (" + loss.cause + ")"
+	}
+	return fmt.Sprintf(
+		"rexec: the workspace exclusion span ended before this invocation finished%s; the requested command was left to finish and exited %d",
+		detail, code)
 }
 
 // The remote command group contract (ERR-009).
@@ -1200,6 +1422,49 @@ func (rc *runContext) terminateRemoteGroup(ctx context.Context, pgid int) {
 	}
 }
 
+// watchSpanLoss derives a context that is cancelled the moment the span
+// holder's output channel closes, which internal/remote closes only after the
+// holder has exited.
+//
+// It is the one place FR-031 needs a blocking wait on the holder rather than
+// the non-blocking drain: EC-031 requires an in-flight retrieval to be aborted
+// at once, and a check between transfers would let a whole unprotected transfer
+// complete first. The returned stop function must be called before the caller
+// uses the transfer's result, so the watcher cannot cancel a transfer that has
+// already finished.
+//
+// A nil session cannot be watched and yields ctx unchanged, matching
+// [observeSpanLoss]; only the focused wrapper integrations construct one.
+func watchSpanLoss(ctx context.Context, span *spanHolder) (context.Context, func()) {
+	if span == nil || span.session == nil {
+		return ctx, func() {}
+	}
+	derived, cancel := context.WithCancel(ctx)
+	stopped := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case _, open := <-span.session.Lines():
+				// Lines are discarded rather than reported for the reason
+				// [spanLoss] states: the holder's protocol line carries the
+				// token. A closed channel is the holder's death.
+				if !open {
+					cancel()
+					return
+				}
+			case <-stopped:
+				return
+			}
+		}
+	}()
+	return derived, func() {
+		close(stopped)
+		// Releases the derived context's own resources; the transfer is over by
+		// the time any caller runs this.
+		cancel()
+	}
+}
+
 // pull retrieves the requested outputs after the command completed, whether it
 // succeeded or not, and reconciles the two statuses (FR-013, ERR-007).
 //
@@ -1209,17 +1474,38 @@ func (rc *runContext) terminateRemoteGroup(ctx context.Context, pgid int) {
 // caller needs to see first; both reasons are recorded. Nothing already written
 // locally is removed: a partial artifact is reported for inspection rather than
 // deleted behind the caller's back.
-func (rc *runContext) pull(ctx context.Context, syncer *sync.Syncer, inv targetInvocation, code int, rec *runRecorder) (int, error) {
+func (rc *runContext) pull(
+	ctx context.Context, syncer *sync.Syncer, inv targetInvocation, code int, span *spanHolder, rec *runRecorder,
+) (int, error) {
 	if len(inv.opts.pull) == 0 {
 		return code, nil
 	}
 	slog.Info("pulling artifacts", "paths", inv.opts.pull, "dest", rc.ws.Root)
 	rec.enterPhase(phasePull)
 	pullStart := time.Now()
-	err := syncer.Pull(ctx, inv.opts.pull, rc.ws.Root)
+	// EC-031 requires the retrieval to be aborted AT ONCE when the hold ends
+	// under it, which a check between transfers cannot do: the watcher cancels
+	// the transfer itself. It derives from ctx, so caller cancellation still
+	// reaches rsync unchanged and is still classified as cancellation below.
+	pullCtx, stopWatch := watchSpanLoss(ctx, span)
+	err := syncer.Pull(pullCtx, inv.opts.pull, rc.ws.Root)
+	stopWatch()
 	rec.observePull(time.Since(pullStart))
 	if err == nil {
 		return code, nil
+	}
+
+	// A retrieval that ended because the span did is ERR-013 and not ERR-007's
+	// ordinary failure, whatever rsync's own error says: the bytes already
+	// written are left in place and disclosed either way, but the reason and
+	// the remedy differ — this one needs a rerun, not a diagnosis.
+	//
+	// Caller cancellation outranks it, because cancelling the invocation kills
+	// this run's own holder: a cancelled pull is ERR-008's `pull_cancelled` and
+	// never a lost span, and reporting it as one would name the caller's own
+	// Ctrl-C as a worker fault.
+	if loss := observeSpanLoss(span); loss.lost && ctx.Err() == nil {
+		return rc.refuseRetrievalAfterSpanLoss(inv, code, loss, "in flight", rec)
 	}
 
 	reason := reasonPullFailure

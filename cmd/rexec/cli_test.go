@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -705,5 +706,73 @@ func TestTargetEffectiveJobsPrecedence(t *testing.T) {
 				t.Errorf("targetEffectiveJobs = %+v, want %+v", got, tc.want)
 			}
 		})
+	}
+}
+
+// ---- PV-T5-004: the two FR-031 reason tokens and their status rules ----
+
+// `exclusion_lost` and `pull_refused_exclusion_lost` carry the statuses IR-005
+// gives them, and every status they can return is one the published exit-code
+// table documents (REQ-013, ERR-012, ERR-013).
+//
+// The phase and command-status cases are enumerated rather than sampled because
+// the whole point of the two reasons is that neither status is fixed: a
+// classifier that answered from a constant would pass one case and fail the
+// other.
+func TestExclusionLostReasonStatusRules(t *testing.T) {
+	t.Parallel()
+
+	if reasonExclusionLost != "exclusion_lost" {
+		t.Errorf("reasonExclusionLost = %q, want exclusion_lost", reasonExclusionLost)
+	}
+	if reasonPullRefusedExclusionLost != "pull_refused_exclusion_lost" {
+		t.Errorf("reasonPullRefusedExclusionLost = %q, want pull_refused_exclusion_lost", reasonPullRefusedExclusionLost)
+	}
+
+	// Neither reason may join the fixed-status table: doing so would make one
+	// of the phase or precedence cases below permanently wrong (plan D-003).
+	for _, reason := range []outcomeReason{reasonExclusionLost, reasonPullRefusedExclusionLost} {
+		if status, ok := statusForReason(reason); ok {
+			t.Errorf("statusForReason(%q) = %d, fixed; want no fixed status", reason, status)
+		}
+	}
+
+	for _, tc := range []struct {
+		phase string
+		want  int
+	}{
+		{phase: phaseSync, want: statusSyncFailure},
+		{phase: phaseGitContext, want: statusSyncFailure},
+		{phase: phaseExecute, want: statusClientOrCancelled},
+		{phase: phaseLock, want: statusClientOrCancelled},
+		{phase: phaseLayout, want: statusClientOrCancelled},
+	} {
+		if got := exclusionLostStatus(tc.phase); got != tc.want {
+			t.Errorf("exclusionLostStatus(%q) = %d, want %d", tc.phase, got, tc.want)
+		}
+	}
+
+	// ERR-007's precedence: a failing command status is preserved and a
+	// successful one becomes pull-only, including for a command status that
+	// collides with a rexec status (EC-003).
+	for _, tc := range []struct{ command, want int }{
+		{command: 0, want: statusPullOnly},
+		{command: 3, want: 3},
+		{command: statusPullOnly, want: statusPullOnly},
+		{command: 127, want: 127},
+	} {
+		if got := pullRefusedExclusionLostStatus(tc.command); got != tc.want {
+			t.Errorf("pullRefusedExclusionLostStatus(%d) = %d, want %d", tc.command, got, tc.want)
+		}
+	}
+
+	// Every status either reason can return must be documented, which is the
+	// same contract TestExitCodeTableCoversEveryStatus enforces for the fixed
+	// reasons.
+	table := exitCodeTable()
+	for _, status := range []int{statusSyncFailure, statusClientOrCancelled, statusPullOnly} {
+		if !strings.Contains(table, strconv.Itoa(status)) {
+			t.Errorf("exit code table omits status %d, which the FR-031 holder-loss reasons return", status)
+		}
 	}
 }

@@ -2695,3 +2695,387 @@ func TestWrapperExclusionSharedLockCancellation(t *testing.T) {
 		t.Error("an exclusive probe failed on its first attempt after the fixture released")
 	}
 }
+
+// ---- FR-031 holder loss: the two reason tokens (PV-T5-001 … PV-T5-005) ----
+//
+// Staging a holder loss needs the holder's own process, so these cases install
+// an ssh shim that records it. The kill is always followed by a wait for the
+// pid to disappear, which is the reap by this test binary rather than the death
+// itself: only after the reap can the client's non-blocking drain observe the
+// loss at all, so waiting for it is what makes the case deterministic instead
+// of timing-dependent.
+
+// holderPidSSH is the harness ssh with one addition: it records its own pid
+// whenever it is asked to run the exclusion holder.
+//
+// The pid is the holder's, not a proxy for it: the harness ssh runs the remote
+// command with `eval` in this same process, so killing this pid kills the shell
+// holding the exclusion object's shared lock, exactly as losing the worker
+// would. It is derived from [fakeSSH] rather than copied so that every canned
+// answer the harness owns stays in force here.
+//
+// The holder branch runs the holder as a background child under a TERM trap
+// that kills it, rather than letting the harness's `eval` run it, and the
+// difference is the whole mechanism. The holder shell is a CHILD process of
+// this script whatever the shell does with `eval`, and it inherits the
+// session's stdout: killing this script alone would leave that child alive
+// holding the write end open, so the client would see neither a closed channel
+// nor a published exit and the loss would be unobservable. Relying on a shell
+// exec'ing the last simple command of `-c` in place is not an option either —
+// the developer shell and the worker's `/bin/sh` disagree about it, which cost
+// one gate run to learn. The trap propagates the kill explicitly instead.
+func holderPidSSH() string {
+	return `#!/bin/sh
+for rexec_last; do :; done
+case "$rexec_last" in
+*rexec-exclusion-holder*)
+	printf '%s\n' "$rexec_last" >> "$REXEC_TEST_SSH_LOG"
+	printf '%s\n' "$*" >> "$REXEC_TEST_SSH_ARGV_LOG"
+	printf '%s\n' "$$" > "$REXEC_TEST_HOLDER_PID"
+	# The explicit stdin redirection is load-bearing: a background command with
+	# no redirection of its own gets /dev/null as stdin in a non-interactive
+	# shell, and the holder reads its stdin to EOF as its release signal — it
+	# would exit 0 the instant it started, ending the span before the case
+	# could stage anything.
+	exec 3<&0
+	/bin/sh -c "$rexec_last" <&3 &
+	rexec_child=$!
+	trap 'kill -KILL "$rexec_child" 2>/dev/null; exit 137' TERM
+	wait "$rexec_child"
+	exit $?
+	;;
+esac
+` + strings.TrimPrefix(fakeSSH, "#!/bin/sh\n")
+}
+
+// killHolderShell is the shell fragment every staging step uses: kill the
+// recorded holder and return only once it has been reaped.
+//
+// TERM rather than KILL, because the trap in [holderPidSSH] is what carries the
+// kill down to the holder shell itself. The wait is bounded so that a staging
+// that stops working fails its case in seconds instead of hanging the package
+// until the test binary's own timeout, which is how one earlier break was found
+// only after ten minutes.
+const killHolderShell = `rexec_holder=$(cat "$REXEC_TEST_HOLDER_PID")
+kill -TERM "$rexec_holder" 2>/dev/null || :
+rexec_waited=0
+while kill -0 "$rexec_holder" 2>/dev/null; do
+	rexec_waited=$((rexec_waited + 1))
+	if [ "$rexec_waited" -gt 400 ]; then
+		printf 'staging failure: the exclusion holder %s outlived its kill\n' "$rexec_holder" >&2
+		exit 90
+	fi
+	sleep 0.05
+done
+`
+
+// stageHolderLoss installs the pid-recording ssh and returns the file it
+// records into.
+func stageHolderLoss(t *testing.T, p *inproc) string {
+	t.Helper()
+	pidFile := filepath.Join(t.TempDir(), "holder.pid")
+	t.Setenv("REXEC_TEST_HOLDER_PID", pidFile)
+	p.script(t, "ssh", holderPidSSH())
+	return pidFile
+}
+
+// PV-T5-001: a hold already observed lost when the client answers withholds the
+// go-ahead, and a loss observed inside synchronization ends the invocation
+// there (REQ-011, ERR-012, EC-032).
+func TestExclusionLostPreStartWithholdsTheGoAhead(t *testing.T) {
+	t.Run("observed inside synchronization", func(t *testing.T) {
+		exclusionFlock(t)
+		p := newInproc(t)
+		p.rootConfig(t, "")
+		w := installFakeWorker(t)
+		name, started := canary(t, p)
+		stageExclusionObject(t, workspaceFor(w, t))
+		stageHolderLoss(t, p)
+		// The holder dies during the first transfer, so the loss is observed
+		// while the client is inside synchronization: the `22` side of the
+		// ERR-012 split.
+		p.script(t, "rsync", `#!/bin/sh
+set -u
+printf '%s\n' "$*" >> "$REXEC_TEST_RSYNC_LOG"
+`+killHolderShell+`
+exit 0
+`)
+
+		code := run([]string{"--", name})
+		_, stderr := p.output()
+		if code != statusSyncFailure {
+			t.Errorf("exit status = %d, want %d (stderr %q)", code, statusSyncFailure, stderr)
+		}
+		rec := onlyRecord(t, p)
+		if rec.Outcome != string(reasonExclusionLost) {
+			t.Errorf("outcome = %q, want %q", rec.Outcome, reasonExclusionLost)
+		}
+		if rec.Phase != phaseSync {
+			t.Errorf("phase = %q, want %q", rec.Phase, phaseSync)
+		}
+		if started() {
+			t.Error("a lost span started the requested command")
+		}
+		// Nothing further: the run wrapper was never launched at all, so no
+		// command wrapper, no Git context and no retrieval followed the loss.
+		if cmds := p.sshCommands(t); strings.Contains(cmds, runGroupSentinel) {
+			t.Errorf("the command wrapper was launched after the span was lost: %q", cmds)
+		}
+	})
+
+	t.Run("observed at the answer", func(t *testing.T) {
+		exclusionFlock(t)
+		p := newInproc(t)
+		p.rootConfig(t, "")
+		name, started := canary(t, p)
+
+		workspace := filepath.Join(t.TempDir(), "workspace")
+		f := stageWrapperFixture(t, workspace)
+		paths := runPaths{
+			workspace: workspace,
+			worktree:  filepath.Join(workspace, worktreeDirName),
+			workDir:   filepath.Join(workspace, worktreeDirName),
+			scratch:   filepath.Join(workspace, scratchDirName),
+		}
+		if err := os.MkdirAll(paths.worktree, 0o700); err != nil {
+			t.Fatalf("stage the mirror: %v", err)
+		}
+
+		rc, err := newRunContext()
+		if err != nil {
+			t.Fatalf("newRunContext: %v", err)
+		}
+		// A real session, killed and reaped before the answer: the client has
+		// therefore already observed the loss when the wrapper reports, which is
+		// EC-032 rather than EC-029. Cancel returns only after the reap, so the
+		// observation is a fact and not a race.
+		session, err := rc.client.StartSession(context.Background(), remote.Command{
+			Argv: []string{"sh", "-c", "while read -r ignored; do :; done"},
+		})
+		if err != nil {
+			t.Fatalf("start the stand-in holder: %v", err)
+		}
+		session.Cancel()
+		span := &spanHolder{session: session, triple: f.triple, workspace: workspace}
+
+		inv := targetInvocation{argv: []string{name}}
+		rec := rc.newRecorder(inv, inv.argv)
+		code, runErr := rc.execute(context.Background(), inv, inv.argv, worker.Activation{}, paths, nil, span, rec)
+		rec.finish(code, runErr)
+		rec.close()
+
+		if code != statusClientOrCancelled {
+			t.Errorf("exit status = %d, want %d", code, statusClientOrCancelled)
+		}
+		if runErr == nil {
+			t.Fatal("a withheld go-ahead reported no diagnostic")
+		}
+		if started() {
+			t.Error("the requested command ran although the go-ahead was withheld")
+		}
+		record := onlyRecord(t, p)
+		if record.Outcome != string(reasonExclusionLost) {
+			t.Errorf("outcome = %q, want %q", record.Outcome, reasonExclusionLost)
+		}
+		// Nothing retrieved and nothing left behind by a command that never
+		// started: the wrapper exits before it creates its own scratch.
+		if _, statErr := os.Stat(paths.scratch); statErr == nil {
+			t.Error("the wrapper created invocation scratch although it started nothing")
+		}
+	})
+}
+
+// PV-T5-002: a loss observed only after the go-ahead neither cancels the
+// command nor makes the invocation completion-unknown; the command's own status
+// passes through, warned and recorded (REQ-012, ERR-013, EC-029).
+func TestExclusionLostPostStartPassesTheStatusThrough(t *testing.T) {
+	exclusionFlock(t)
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	stageExclusionObject(t, workspaceFor(w, t))
+	stageHolderLoss(t, p)
+	// The requested command kills the holder itself and exits 7: the loss is
+	// therefore strictly after the go-ahead, with the command's own status
+	// already produced.
+	p.script(t, "rexec-loses-the-span", "#!/bin/sh\n"+killHolderShell+"exit 7\n")
+
+	code := run([]string{"--", "rexec-loses-the-span"})
+	_, stderr := p.output()
+	if code != 7 {
+		t.Errorf("exit status = %d, want the command's own 7 (stderr %q)", code, stderr)
+	}
+	rec := onlyRecord(t, p)
+	if rec.Outcome != string(reasonCommandExit) {
+		t.Errorf("outcome = %q, want %q", rec.Outcome, reasonCommandExit)
+	}
+	if rec.CommandExitCode == nil || *rec.CommandExitCode != 7 {
+		t.Errorf("recorded command status = %v, want 7", rec.CommandExitCode)
+	}
+	// Never completion-unknown, and never a cancellation: the command ran to
+	// completion under the wrapper's own hold.
+	if rec.RemoteExecution != "started" {
+		t.Errorf("remote_execution = %q, want started", rec.RemoteExecution)
+	}
+	if rec.ExitCode != 7 {
+		t.Errorf("recorded exit status = %d, want 7", rec.ExitCode)
+	}
+	if !strings.Contains(stderr, "exclusion span ended") {
+		t.Errorf("no stderr warning reported the lost span: %q", stderr)
+	}
+	if !strings.Contains(stderr, "exited 7") {
+		t.Errorf("the warning does not state the observed command status: %q", stderr)
+	}
+}
+
+// PV-T5-003: a requested retrieval is refused before it begins or aborted in
+// flight, at ERR-007's precedence and with the bytes already written left in
+// place (REQ-012, ERR-013, EC-030, EC-031).
+func TestPullRefusedExclusionLost(t *testing.T) {
+	// pullingRsync writes one artifact byte into the destination, kills the
+	// holder, and then blocks: the retrieval is in flight and can only end by
+	// being aborted, which is EC-031 and not a transfer that failed on its own.
+	const pullingRsync = `#!/bin/sh
+set -u
+printf '%s\n' "$*" >> "$REXEC_TEST_RSYNC_LOG"
+case "$*" in
+*--delete*) exit 0 ;;
+esac
+printf 'partial' > "$REXEC_TEST_PARTIAL"
+` + killHolderShell + `
+while :; do
+	sleep 0.05
+done
+`
+
+	for _, tc := range []struct {
+		name string
+		// command is the requested command's script body after the shebang.
+		command string
+		// rsync, when set, replaces the harness rsync for the whole run.
+		rsync    string
+		wantCode int
+		// wantPartial asserts that the aborted retrieval's bytes survived.
+		wantPartial bool
+	}{
+		{
+			name:     "refused before it begins after a successful command",
+			command:  killHolderShell + "exit 0\n",
+			wantCode: statusPullOnly,
+		},
+		{
+			name:     "failing command status is preserved",
+			command:  killHolderShell + "exit 3\n",
+			wantCode: 3,
+		},
+		{
+			name: "aborted in flight",
+			// The command runs in the mirror, so it is what makes the
+			// requested artifact path exist: a retrieval can only be aborted in
+			// flight if it had something to retrieve.
+			command:     "mkdir -p artifacts\nexit 0\n",
+			rsync:       pullingRsync,
+			wantCode:    statusPullOnly,
+			wantPartial: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exclusionFlock(t)
+			p := newInproc(t)
+			p.rootConfig(t, "")
+			w := installFakeWorker(t)
+			stageExclusionObject(t, workspaceFor(w, t))
+			stageHolderLoss(t, p)
+			partial := filepath.Join(p.repo, "artifacts-partial")
+			t.Setenv("REXEC_TEST_PARTIAL", partial)
+			p.script(t, "rexec-loses-the-span", "#!/bin/sh\n"+tc.command)
+			if tc.rsync != "" {
+				p.script(t, "rsync", tc.rsync)
+			}
+
+			code := run([]string{"--pull", "artifacts", "--", "rexec-loses-the-span"})
+			_, stderr := p.output()
+			if code != tc.wantCode {
+				t.Errorf("exit status = %d, want %d (stderr %q)", code, tc.wantCode, stderr)
+			}
+			rec := onlyRecord(t, p)
+			if rec.PullOutcome != string(reasonPullRefusedExclusionLost) {
+				t.Errorf("pull_outcome = %q, want %q", rec.PullOutcome, reasonPullRefusedExclusionLost)
+			}
+			// The observed command status survives the refusal in both the
+			// record and the diagnostic, which is the whole reason ERR-013
+			// requires it printed: the process status is no longer it.
+			wantCommand := 0
+			if tc.wantCode != statusPullOnly {
+				wantCommand = tc.wantCode
+			}
+			if rec.CommandExitCode == nil || *rec.CommandExitCode != wantCommand {
+				t.Errorf("recorded command status = %v, want %d", rec.CommandExitCode, wantCommand)
+			}
+			if !strings.Contains(stderr, fmt.Sprintf("exited %d", wantCommand)) {
+				t.Errorf("the diagnostic does not state the observed command status: %q", stderr)
+			}
+			if tc.wantPartial {
+				if _, err := os.Stat(partial); err != nil {
+					t.Errorf("the aborted retrieval's bytes were removed: %v", err)
+				}
+				if !strings.Contains(stderr, "in flight") {
+					t.Errorf("the diagnostic does not disclose an aborted retrieval: %q", stderr)
+				}
+			}
+		})
+	}
+}
+
+// PV-T5-005: neither the generation token nor the identity triple reaches
+// history.jsonl or diagnostics.log on either holder-loss path (REQ-028).
+//
+// Both paths are exercised in one repository, because the two write different
+// records: the fail-closed one names the loss as the invocation's outcome and
+// the pass-through one names it in a warning, and a leak on either would be a
+// leak in the released surface.
+func TestTokenNeverPersistedAfterHolderLoss(t *testing.T) {
+	exclusionFlock(t)
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workspace := workspaceFor(w, t)
+	f := stageWrapperFixture(t, workspace)
+	stageHolderLoss(t, p)
+	p.script(t, "rexec-loses-the-span", "#!/bin/sh\n"+killHolderShell+"exit 0\n")
+
+	// Pass-through first: the command runs and loses the span under itself.
+	if code := run([]string{"--", "rexec-loses-the-span"}); code != 0 {
+		_, stderr := p.output()
+		t.Fatalf("pass-through exit status = %d, want 0 (stderr %q)", code, stderr)
+	}
+	// Then fail-closed: the holder dies inside synchronization instead.
+	p.script(t, "rsync", `#!/bin/sh
+set -u
+printf '%s\n' "$*" >> "$REXEC_TEST_RSYNC_LOG"
+`+killHolderShell+`
+exit 0
+`)
+	if code := run([]string{"--", "true"}); code != statusSyncFailure {
+		_, stderr := p.output()
+		t.Fatalf("fail-closed exit status = %d, want %d (stderr %q)", code, statusSyncFailure, stderr)
+	}
+
+	history := readLog(t, filepath.Join(p.repo, runlog.DirName, runlog.HistoryName))
+	diagnostics := readLog(t, filepath.Join(p.repo, runlog.DirName, runlog.DiagnosticsName))
+	surfaces := map[string]string{"history.jsonl": history, "diagnostics.log": diagnostics}
+	identity := strconv.FormatUint(f.triple.Device, 10) + " " + strconv.FormatUint(f.triple.Inode, 10)
+	for surface, text := range surfaces {
+		if strings.Contains(text, f.triple.Token) {
+			t.Errorf("the generation token reached %s", surface)
+		}
+		if strings.Contains(text, identity) {
+			t.Errorf("the identity triple reached %s", surface)
+		}
+		// Positive control: the search reaches both files, so the two negative
+		// assertions above are about the values and not about an empty read.
+		if !strings.Contains(text, "exclusion") {
+			t.Errorf("%s carries no record of the span at all: %q", surface, text)
+		}
+	}
+}

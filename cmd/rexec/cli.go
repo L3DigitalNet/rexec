@@ -900,11 +900,60 @@ const (
 	reasonPullFailure                outcomeReason = "pull_failure"
 	reasonPullCancelled              outcomeReason = "pull_cancelled"
 	reasonSetupUnsatisfied           outcomeReason = "setup_unsatisfied"
+
+	// reasonExclusionLost means the FR-031 exclusion hold was already observed
+	// lost when the client had to decide, so nothing further was transferred,
+	// started or retrieved (ERR-012). It is the one reason with no fixed
+	// status: the status is the observing phase's, resolved by
+	// [exclusionLostStatus] rather than by [statusForReason] (plan D-003).
+	reasonExclusionLost outcomeReason = "exclusion_lost"
+
+	// reasonPullRefusedExclusionLost means the requested command ran and its
+	// status is known, and the retrieval that would have followed was refused
+	// or aborted because the hold covering it was gone (ERR-013). Its status is
+	// ERR-007's precedence, resolved by [pullRefusedExclusionLostStatus].
+	reasonPullRefusedExclusionLost outcomeReason = "pull_refused_exclusion_lost"
 )
+
+// exclusionLostStatus resolves reasonExclusionLost's phase-dependent status.
+//
+// ERR-012 splits on where the client OBSERVED the loss, not on where the holder
+// died: a loss observed inside synchronization — or inside the Git-context
+// materialization that runs within it — is a synchronization failure at
+// statusSyncFailure, and one observed anywhere later, up to and including the
+// client's answer to the wrapper's proven-hold report, is
+// statusClientOrCancelled. Both sides are pre-command: the go-ahead is withheld
+// in the second case, so the requested command provably never ran and neither
+// status may ever be completion-unknown.
+//
+// Giving the reason a fixed status in [statusForReason] instead would make one
+// of the two phases wrong, which is why it is resolved here.
+func exclusionLostStatus(phase string) int {
+	switch phase {
+	case phaseSync, phaseGitContext:
+		return statusSyncFailure
+	default:
+		return statusClientOrCancelled
+	}
+}
+
+// pullRefusedExclusionLostStatus applies ERR-007's precedence to a retrieval
+// refused or aborted after the hold was lost: a failing command status is
+// preserved, because that is the failure the caller must see first, and a
+// successful command becomes statusPullOnly, because reporting 0 would claim
+// outputs the caller does not have.
+func pullRefusedExclusionLostStatus(commandStatus int) int {
+	if commandStatus != 0 {
+		return commandStatus
+	}
+	return statusPullOnly
+}
 
 // statusForReason returns the fixed client status a rexec failure reason
 // carries. It reports false for reasonCommandExit, whose status comes from the
-// executed program rather than from this table.
+// executed program rather than from this table, and for the two FR-031 holder-
+// loss reasons, whose statuses come from [exclusionLostStatus] and
+// [pullRefusedExclusionLostStatus] because neither is fixed.
 func statusForReason(r outcomeReason) (int, bool) {
 	switch r {
 	case reasonUsage:
