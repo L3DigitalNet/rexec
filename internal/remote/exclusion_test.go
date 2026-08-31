@@ -3,6 +3,7 @@ package remote
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -494,5 +495,147 @@ func TestExclusionTokenNeverReachesALogRecord(t *testing.T) {
 
 	if got := logged(); strings.Contains(got, triple.Token) {
 		t.Fatalf("the generation token appears in a log record:\n%s", got)
+	}
+}
+
+// requireUnprivileged refuses the cases that plant a mode-000 object: a
+// privileged reader opens it regardless, so the EACCES rejection they assert
+// would be vacuous rather than merely unexercised.
+func requireUnprivileged(t *testing.T) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: mode 000 does not deny a privileged reader")
+	}
+}
+
+// unreadableObject plants a well-formed but mode-000 exclusion object, the
+// deterministic reproducer for an open failure whose errno the preceding lstat
+// cannot classify: lstat calls it an ordinary regular file, and only the open
+// itself fails.
+func unreadableObject(t *testing.T, workspace string) string {
+	t.Helper()
+	object := ExclusionObjectPath(workspace)
+	if err := os.WriteFile(object, []byte(strings.Repeat("ab", 16)+"\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile() = %v", err)
+	}
+	if err := os.Chmod(object, 0); err != nil {
+		t.Fatalf("Chmod() = %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(object, 0o600) })
+	return object
+}
+
+// runAcquisitionSnippet runs the real ExclusionShellFunctions plus one caller
+// shape through the local shell and returns what that shell reported. The
+// shell's own stderr is captured rather than discarded: a redirection
+// diagnostic escaping to it is one of the failures under test.
+func runAcquisitionSnippet(t *testing.T, body string, args ...string) (stdout, stderr string, status int) {
+	t.Helper()
+	script := ExclusionShellFunctions + "\n" + body
+	cmd := exec.Command("sh", "-c", script, "rexec-acquisition-case") // #nosec G204 -- the script is this package's own text and every operand is a test-sandbox path.
+	cmd.Args = append(cmd.Args, args...)
+	var out, errb bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errb
+	err := cmd.Run()
+	var exitErr *exec.ExitError
+	switch {
+	case err == nil:
+	case errors.As(err, &exitErr):
+		status = exitErr.ExitCode()
+	default:
+		t.Fatalf("running the acquisition snippet: %v", err)
+	}
+	return out.String(), errb.String(), status
+}
+
+// PV-T2-005, PV-T9-006: an open failure the lstat did not classify — EACCES is
+// the reproducer — is a containment rejection like every other, for every
+// party. Before the probe was moved into a subshell it was `: <"$object"`, and
+// a redirection error on a POSIX special builtin terminates the shell it runs
+// in: the acquiring shell died with a bare status 1 (neither party's rejection
+// convention) and leaked "Permission denied: <object path>" to stderr, which
+// left an exclusive remover reporting the workspace failed forever — the
+// "unusable, never unremovable" outcome FR-031 and D-009 forbid.
+func TestExclusionOpenRejectsAnUnreadableObjectWithoutKillingTheShell(t *testing.T) {
+	requireWorkerTools(t)
+	requireUnprivileged(t)
+
+	deadline := strconv.Itoa(int(ExclusionOpenVerifyDeadline.Seconds()))
+	unusable := strconv.Itoa(ExclusionExitUnusable)
+
+	// Each shape is the caller shape one party really uses: the holder calls
+	// the rules directly and exits its own rejection status, while a remover
+	// iterating over candidates calls them in a subshell and must survive to
+	// classify the next name.
+	cases := map[string]struct {
+		body   string
+		want   int
+		stdout string
+	}{
+		"holder": {
+			body: `object=$1
+workspace=$2
+canonical=$(rexec_exclusion_canonical "$workspace" "$object") || exit 90
+rexec_exclusion_open "$object" "$canonical" "$3" ` + unusable + ` || exit ` + unusable + `
+printf 'accepted\n'
+exit 0`,
+			want: ExclusionExitUnusable,
+		},
+		// 66 is the removal's "no usable object here" convention, its signal to
+		// take the objectless custody instead; anything else strands the
+		// workspace.
+		"remover": {
+			body: `object=$1
+workspace=$2
+canonical=$(rexec_exclusion_canonical "$workspace" "$object") || exit 90
+( rexec_exclusion_open "$object" "$canonical" "$3" 66 || exit 66 )
+printf 'rc=%s survived\n' "$?"
+exit 0`,
+			want:   0,
+			stdout: "rc=66 survived\n",
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, workspace, _ := holderTree(t)
+			object := unreadableObject(t, workspace)
+
+			stdout, stderr, status := runAcquisitionSnippet(t, tc.body, object, workspace, deadline)
+			if status != tc.want {
+				t.Fatalf("the %s shape exited %d, want %d (stdout %q, stderr %q)", name, status, tc.want, stdout, stderr)
+			}
+			if tc.stdout != "" && stdout != tc.stdout {
+				t.Fatalf("the %s shape printed %q, want %q", name, stdout, tc.stdout)
+			}
+			if stderr != "" {
+				t.Fatalf("the %s shape leaked to stderr: %q", name, stderr)
+			}
+			if strings.Contains(stdout, "accepted") {
+				t.Fatalf("the %s shape accepted an unopenable object", name)
+			}
+		})
+	}
+}
+
+// PV-T9-006: the whole holder, end to end, reports the classified unusable
+// status for an unreadable object rather than the bare status a killed shell
+// leaves behind.
+func TestExclusionHolderReportsUnusableForAnUnreadableObject(t *testing.T) {
+	requireWorkerTools(t)
+	requireUnprivileged(t)
+
+	root, workspace, worktree := holderTree(t)
+	unreadableObject(t, workspace)
+
+	s, _, err := startHolder(t, t.Context(), root, workspace, worktree)
+	if err == nil {
+		s.Close()
+		t.Fatal("the holder acquired an unopenable exclusion object")
+	}
+	want := "status " + strconv.Itoa(ExclusionExitUnusable)
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("StartExclusionHolder() = %v, want a report carrying %q", err, want)
 	}
 }

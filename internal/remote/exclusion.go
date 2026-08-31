@@ -213,7 +213,10 @@ func ExclusionObjectPath(workspace string) string {
 // all; then the read-only open and the descriptor verification alone under the
 // deadline; then — outside it, in the caller — the flock under the policy the
 // lock kind fixes. All four rejection outcomes classify identically and take no
-// lock, so no path is left undefined.
+// lock, so no path is left undefined — and so does an open that fails for any
+// other reason, whatever its errno, which is what the subshell probe in front
+// of the open is for: a permission the lstat cannot see must reach the caller
+// as that same rejection rather than as a dead shell.
 //
 // What this guarantees is narrower than a no-follow open, and is stated as
 // narrowed: the external target of a symlink planted at the object's name is
@@ -275,7 +278,23 @@ rexec_exclusion_open() {
   # non-interactive shell outright and no || can catch it, so the caller would
   # get a bare status instead of a containment rejection. The probe is itself an
   # open, which is why it is inside the deadline with the open it guards.
-  if ! : <"$rexec_object" 2>/dev/null; then
+  #
+  # The probe runs in a SUBSHELL, and that is the load-bearing part: POSIX makes
+  # a redirection error on a SPECIAL builtin fatal to the shell it runs in, and
+  # both obvious probe forms -- a bare colon, or exec in this shell -- are
+  # exactly that. An open failure the lstat above cannot classify -- EACCES on a
+  # mode-000 object is the deterministic one -- then kills the acquiring
+  # shell with a bare status 1: neither the holder's unusable status nor the
+  # removal's "no usable object" convention, which left an exclusive remover
+  # reporting the workspace failed forever, the unremovable outcome FR-031
+  # Containment and D-009 forbid. Inside ( ... ) that fatal exit is the
+  # subshell's, so the caller sees an ordinary failed command.
+  #
+  # The 2>/dev/null is attached to the subshell rather than to the redirection
+  # because redirections are applied left to right: with it on the probe itself
+  # the open fails before stderr is redirected, so the shell's "Permission
+  # denied" diagnostic -- which names the object path -- escapes to the client.
+  if ! ( exec 3<"$rexec_object" ) 2>/dev/null; then
     kill "$rexec_guard" 2>/dev/null
     trap - ALRM
     return 1
@@ -390,7 +409,11 @@ bootstrap_hold() {
   # root DIRECTORY. Nothing is created for it: the arbiter exists whenever the
   # root exists, so there is no creation step to arbitrate and nothing a
   # caller-authoritative command can unlink or replace (D-008, D-017).
-  if [ ! -d "$root" ] || ! : <"$root" 2>/dev/null; then
+  # The readability probe is a subshell for the same reason the object's is
+  # (see rexec_exclusion_open): a redirection error on a special builtin would
+  # kill this holder with a bare status instead of the bootstrap rejection, and
+  # a diagnostic naming the root would escape the outer 2>/dev/null.
+  if [ ! -d "$root" ] || ! ( exec 3<"$root" ) 2>/dev/null; then
     exit ` + strconv.Itoa(ExclusionExitBootstrap) + `
   fi
   exec 6<"$root"
