@@ -447,9 +447,28 @@ the shared tool store, its receipts, the shared download cache and the install-r
 root are never touched, and every name is checked to be a single component inside that
 root before any removal command is built.
 
-The workspace lock is local to the workstation that holds a checkout, so the worker
-cannot prove another machine is idle. The idle threshold is the safety property; keep it
-comfortably longer than the longest break you take from a branch.
+Synchronization is now covered by the FR-031 exclusion object rather than by the lease
+alone: from before synchronization begins through execution and any --pull, a current
+client holds a shared lock on the workspace's exclusion object, and reclaim must acquire
+that same object exclusively -- and re-check eligibility under the hold -- before it can
+rename or delete the workspace, so a still-synchronizing workspace is kept regardless of
+how slow that phase is. That closure holds only while every client touching the
+workspace implements FR-031: a released pre-v0.6.0 client neither takes nor is blocked
+by the exclusion lock, so a workspace it shares keeps exactly the lease-only exposure
+below until every caller of that repository is upgraded -- that is the status quo, not a
+regression, and it imposes no install ordering. A workspace with no exclusion object at
+all is governed by the lease-only rules below until the first current-client invocation
+creates one.
+
+Two limitations the exclusion object does not close:
+
+  * The lease is a lock on the last-used file itself. A remote command that unlinks and
+    recreates that file defeats its own lease. The worker runs caller-authoritative code,
+    and this is not a boundary reclaim defends -- and neither is an equivalent unlink or
+    replacement of the exclusion object itself.
+  * The workspace lock is local to the workstation that holds a checkout, so the worker
+    cannot prove another machine is idle. The idle threshold is the safety property; keep
+    it comfortably longer than the longest break you take from a branch.
 `
 
 const helpConfig = `usage: rexec config init [--force]
@@ -993,8 +1012,13 @@ WHAT SHARING BETWEEN WORKSPACES CHANGES
 
   A difference in the object's content or mode is repaired, per workspace: re-materializing
   the affected workspace with a current client repairs that workspace and the context
-  reference, and no sibling, while a released pre-v0.6.0 client leaves the workspace linked
-  until you run rexec clean --all there. A modification-time-only or ownership-only
+  reference, and no sibling; a released pre-v0.6.0 client repairs it too, without ever
+  detecting the difference -- its comparator sees every object of that workspace as
+  changed once a v0.6.0 pass has touched it, because that pass writes the transfer time
+  rather than the source's, so the released client's own re-materialization replaces
+  every object with a private copy, leaving that workspace correct but un-shared while
+  the context reference and every sibling it does not re-materialize keep both their
+  links and the damage. A modification-time-only or ownership-only
   difference lives on the shared inode and is repaired by no materialization; it clears
   only once every entry naming that inode is removed — each affected workspace by
   rexec clean --all or rexec reclaim, and the context reference by rexec reclaim, never
@@ -1220,5 +1244,17 @@ Notes:
     unknown, so rexec neither claims success nor retries, and no --pull is attempted.
   * %d is used only when the command itself succeeded. If the command failed and --pull
     also failed, the command's status is kept and both problems are reported.
-`, exitCodeTable(), statusClientOrCancelled, statusSyncFailure, statusCompletionUnknown, statusPullOnly)
+  * %d or %d also covers reason exclusion_lost (ERR-012): the FR-031 workspace-exclusion
+    hold could not be acquired, or was already observed lost before the client had to
+    decide, so nothing further was transferred, started, or retrieved. %d is used when
+    the loss was observed inside synchronization or its Git-context materialization, %d
+    otherwise; either way the command provably never started.
+  * %d also covers reason pull_refused_exclusion_lost (ERR-013): the command had already
+    started under its own wrapper hold and runs to completion, but the retrieval that
+    would follow is refused before it begins or aborted in flight, because the hold that
+    covered it ended with the wrapper. The command's status is preserved in the
+    diagnostic and in history.jsonl, and any artifact bytes already retrieved are left in
+    place rather than deleted.
+`, exitCodeTable(), statusClientOrCancelled, statusSyncFailure, statusCompletionUnknown, statusPullOnly,
+		statusClientOrCancelled, statusSyncFailure, statusSyncFailure, statusClientOrCancelled, statusPullOnly)
 }
