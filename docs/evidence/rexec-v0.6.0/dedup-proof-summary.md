@@ -12,7 +12,7 @@ rexec -- go test ./internal/sync/ -run Dedup -count=1
 
 ## Status
 
-**Not green.** Ten of the eleven proofs pass against the T3 implementation at `rev-412`. One assertion inside PV-T4-002 fails, and it fails for a real reason: see [Open defect](#open-defect-caller-visible-warning-on-a-degraded-reference) below. No proof was weakened, skipped, or removed to obtain a green run.
+**Green.** All eleven proofs pass. Ten passed against the T3 implementation at `rev-412`; one assertion inside PV-T4-002 failed there for a real reason, and the defect it exposed was fixed by the correction commit `fix(sync): keep a degraded Git context reference silent (#16)` on `fr029-t4` — see [Resolved defect](#resolved-defect-caller-visible-warning-on-a-degraded-reference) below. No proof was weakened, skipped, or removed to obtain the green run.
 
 ## Proofs
 
@@ -32,13 +32,15 @@ rexec -- go test ./internal/sync/ -run Dedup -count=1
 
 The T4 invariants are carried structurally: every sharing proof also runs the objects-only assertion, every repair proof runs against three workspaces and records inode identity at each step, and no proof asserts, implies, or depends on removal of the context reference repairing anything.
 
-## Open defect: caller-visible warning on a degraded reference
+## Resolved defect: caller-visible warning on a degraded reference
+
+Fixed by the correction commit `fix(sync): keep a degraded Git context reference silent (#16)` on `fr029-t4`, which carries `Plan-Corrects: T3` and `Plan-Discovered-From: PV-T4-002`. The record below is kept because the red proof is the evidence that the fix is load bearing.
 
 FR-029 requires that when the reference is absent, incompletely populated, or being written concurrently, the system "shall not fail, warn at the caller, or alter any exit status", and its acceptance clause requires a degraded materialization to emit "no caller-visible failure".
 
-The T3 implementation swallows the reference pass's _error_ and logs it, but the pass's standard error is teed to the caller's writer before that decision is reached (`runGitContextPass` in `internal/sync/gitcontext.go` writes rsync's diagnostics through `stderrTail`, whose sink is `os.Stderr` in production — `syncer.Stderr = os.Stderr` in `cmd/rexec/run.go`). A reference failure therefore prints rsync's error text to the user's terminal on an invocation that succeeds at exit `0`.
+The T3 implementation swallowed the reference pass's _error_ and logs it, but the pass's standard error was teed to the caller's writer before that decision was reached (`runGitContextPass` in `internal/sync/gitcontext.go` wrote rsync's diagnostics through `stderrTail`, whose sink is `os.Stderr` in production — `syncer.Stderr = os.Stderr` in `cmd/rexec/run.go`). A reference failure therefore printed rsync's error text to the user's terminal on an invocation that succeeded at exit `0`.
 
-Observed (paths shortened), from `TestIntegrationDedupDegradedReferenceStillMaterializes/unusable_reference_degrades_silently`:
+Observed before the fix (paths shortened), from `TestIntegrationDedupDegradedReferenceStillMaterializes/unusable_reference_degrades_silently`:
 
 ```text
 materializing …/unusable wrote to the caller's stderr:
@@ -49,7 +51,7 @@ main.c(800) [Receiver=3.4.1]\n"
 
 The concurrent class reaches the same code path when two materializations race to create the reference's `objects` directory, which was observed on one run as `mkdir … failed: File exists (17)` from two of the three concurrent invocations. Both are exactly the classes FR-029 names as silent.
 
-The proof was left asserting the requirement. The correction belongs in `internal/sync/gitcontext.go` — suppressing the reference pass's diagnostics from the caller's stream while keeping them in the degradation log — which is outside T4's file claims and is owed as a correction task before T8.
+The proof was left asserting the requirement, and the correction was made in `internal/sync/gitcontext.go`: `runGitContextPass` and `pushGitContextObjects` now take the writer that receives rsync's diagnostics instead of reading `Syncer.Stderr` themselves. The workspace passes are given `Syncer.Stderr` and keep the released fail-closed reporting byte for byte; the reference detect and transfer passes are given `io.Discard`, so only the bounded tail each pass already kept for its returned error survives, and that text reaches the `slog` degradation record and nothing else. Exit status, argv construction and pass ordering are untouched, and PV-T3-001 … PV-T3-008 and PV-T4-001 … PV-T4-011 pass unmodified.
 
 ## R-006: cost of the content-and-mode comparison
 

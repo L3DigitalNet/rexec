@@ -431,8 +431,9 @@ func (s *Syncer) GitContextDest() string {
 // bootstrapped by the caller, or "" to materialize without sharing. Failure
 // anywhere in the reference half is logged and swallowed: deduplication is an
 // optimization and never a correctness precondition, so it may cost sharing and
-// nothing else — never an exit status, a warning, or a byte of the resulting
-// context. The workspace half keeps exactly the released fail-closed behavior.
+// nothing else — never an exit status, a warning, a byte of the resulting
+// context, or a byte on the caller's standard error. The workspace half keeps
+// exactly the released fail-closed behavior, diagnostics included.
 //
 // A ref deleted while the metadata pass runs is absorbed rather than reported:
 // see the exit-24 handling in runGitContextPass for why that is consistent and
@@ -471,7 +472,7 @@ func (s *Syncer) PushGitContext(ctx context.Context, gc GitContext, reference st
 
 	linkDest := s.materializeReferenceObjects(ctx, objectSource, reference, dest)
 
-	if err := s.pushGitContextObjects(ctx, objectSource, workspaceObjects, linkDest); err != nil {
+	if err := s.pushGitContextObjects(ctx, objectSource, workspaceObjects, linkDest, s.Stderr); err != nil {
 		return err
 	}
 
@@ -492,7 +493,7 @@ func (s *Syncer) PushGitContext(ctx context.Context, gc GitContext, reference st
 			p.filters,
 			p.deleteExcluded,
 		)
-		if _, err := s.runGitContextPass(ctx, argv); err != nil {
+		if _, err := s.runGitContextPass(ctx, argv, s.Stderr); err != nil {
 			return err
 		}
 	}
@@ -512,6 +513,15 @@ func (s *Syncer) PushGitContext(ctx context.Context, gc GitContext, reference st
 // changing its size or mtime must still be repaired when no reference is
 // available; degradation costs sharing, never repair.
 //
+// The reference passes are run with their rsync diagnostics addressed at
+// [io.Discard] rather than at Syncer.Stderr, which production wires to the
+// process's own standard error. Only the bounded tail each pass keeps for its
+// returned error survives, and that text reaches the degradation log below and
+// nothing else. Relaying the stream instead — the released behavior of the
+// workspace passes — printed rsync's "mkdir ... failed" and "File exists (17)"
+// lines to the user's terminal on an invocation that then exited 0, which is
+// the visible warning FR-029 forbids a degraded reference from producing.
+//
 // The pre-pass removal of the workspace's whole `objects` subtree is what makes
 // re-linking reachable at all (D-005). rsync skips a destination file that
 // already matches, so a workspace holding a private full copy from an earlier
@@ -526,7 +536,7 @@ func (s *Syncer) materializeReferenceObjects(ctx context.Context, objectSource, 
 		return ""
 	}
 	referenceObjects := path.Join(reference, GitContextObjectsDirName)
-	if err := s.pushGitContextObjects(ctx, objectSource, referenceObjects, ""); err != nil {
+	if err := s.pushGitContextObjects(ctx, objectSource, referenceObjects, "", io.Discard); err != nil {
 		slog.Info("git context object sharing unavailable; materializing a private object store",
 			"reference", referenceObjects, "error", err)
 		return ""
@@ -557,10 +567,14 @@ func (s *Syncer) materializeReferenceObjects(ctx context.Context, objectSource, 
 // The unlink is confined to destination-relative paths under this pass's own
 // destination and validated for containment, so a hostile or malformed itemized
 // line cannot name anything outside the object store being repaired.
-func (s *Syncer) pushGitContextObjects(ctx context.Context, objectSource, dest, linkDest string) error {
+//
+// stderr is where rsync's diagnostics are relayed: Syncer.Stderr for a
+// workspace destination, whose failures are reported, and [io.Discard] for the
+// reference, whose failures are swallowed and must stay silent (FR-029).
+func (s *Syncer) pushGitContextObjects(ctx context.Context, objectSource, dest, linkDest string, stderr io.Writer) error {
 	detect := BuildGitContextObjectArgs(
 		s.rsyncPath(), objectSource, remoteSpec(s.Host, withTrailingSlash(dest)), s.RemoteShell, "", true)
-	itemized, err := s.runGitContextPass(ctx, detect)
+	itemized, err := s.runGitContextPass(ctx, detect, stderr)
 	if err != nil {
 		return err
 	}
@@ -571,7 +585,7 @@ func (s *Syncer) pushGitContextObjects(ctx context.Context, objectSource, dest, 
 	}
 	argv := BuildGitContextObjectArgs(
 		s.rsyncPath(), objectSource, remoteSpec(s.Host, withTrailingSlash(dest)), s.RemoteShell, linkDest, false)
-	_, err = s.runGitContextPass(ctx, argv)
+	_, err = s.runGitContextPass(ctx, argv, stderr)
 	return err
 }
 
@@ -625,7 +639,12 @@ func (s *Syncer) removeGitContextEntries(ctx context.Context, root string, rels 
 // runGitContextPass runs one git-context rsync invocation and returns its
 // standard output, applying the churn retry and exit-status discipline every
 // pass of this transfer shares.
-func (s *Syncer) runGitContextPass(ctx context.Context, argv []string) (string, error) {
+//
+// stderr receives rsync's diagnostics as they stream; it is the caller's choice
+// and not Syncer.Stderr, because a pass whose failure the caller swallows must
+// not reach the user's terminal (see [Syncer.materializeReferenceObjects]).
+// The bounded tail quoted in the returned error is kept either way.
+func (s *Syncer) runGitContextPass(ctx context.Context, argv []string, stderr io.Writer) (string, error) {
 	// gitContextRetries bounds the churn retry to a single extra attempt:
 	// one retry is enough to rebuild a file list without the vanished ref,
 	// and looping further would let a repository under continuous ref
@@ -633,7 +652,7 @@ func (s *Syncer) runGitContextPass(ctx context.Context, argv []string) (string, 
 	// is already consistent.
 	const gitContextRetries = 1
 	for attempt := 0; ; attempt++ {
-		tail := &stderrTail{w: s.Stderr}
+		tail := &stderrTail{w: stderr}
 		out, code, err := s.run(ctx, exec.Cmd{Argv: argv, Stderr: tail})
 		if err != nil {
 			return "", fmt.Errorf("sync: git context transfer: %w", err)
