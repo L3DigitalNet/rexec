@@ -2708,64 +2708,80 @@ func TestWrapperExclusionSharedLockCancellation(t *testing.T) {
 // holderPidSSH is the harness ssh with one addition: it records its own pid
 // whenever it is asked to run the exclusion holder.
 //
-// The pid is the holder's, not a proxy for it: the harness ssh runs the remote
-// command with `eval` in this same process, so killing this pid kills the shell
-// holding the exclusion object's shared lock, exactly as losing the worker
-// would. It is derived from [fakeSSH] rather than copied so that every canned
-// answer the harness owns stays in force here.
+// The recorded pid is the root of the holder's process tree rather than the
+// holder shell itself, and [killHolderShell] kills the whole tree from it. The
+// distinction is the mechanism, not pedantry: the harness ssh runs the remote
+// command with `eval`, so the shell that actually holds the exclusion object is
+// a descendant of this script and inherits the session's stdout. Killing only
+// the recorded pid leaves that descendant alive holding the write end open, so
+// the client sees neither a closed channel nor a published exit and the loss
+// becomes unobservable — the case would then assert nothing.
 //
-// The holder branch runs the holder as a background child under a TERM trap
-// that kills it, rather than letting the harness's `eval` run it, and the
-// difference is the whole mechanism. The holder shell is a CHILD process of
-// this script whatever the shell does with `eval`, and it inherits the
-// session's stdout: killing this script alone would leave that child alive
-// holding the write end open, so the client would see neither a closed channel
-// nor a published exit and the loss would be unobservable. Relying on a shell
-// exec'ing the last simple command of `-c` in place is not an option either —
-// the developer shell and the worker's `/bin/sh` disagree about it, which cost
-// one gate run to learn. The trap propagates the kill explicitly instead.
+// Rejected alternatives, both of which cost a gate run: exec'ing the remote
+// command so the holder becomes this pid works under bash and not under the
+// worker's dash, which leaves a grandchild; and running it under `setsid` with
+// a TERM trap that kills the process group did not survive the same shell
+// difference either. Walking /proc in the killer depends on no shell behavior
+// at all.
 func holderPidSSH() string {
 	return `#!/bin/sh
 for rexec_last; do :; done
 case "$rexec_last" in
-*rexec-exclusion-holder*)
-	printf '%s\n' "$rexec_last" >> "$REXEC_TEST_SSH_LOG"
-	printf '%s\n' "$*" >> "$REXEC_TEST_SSH_ARGV_LOG"
-	printf '%s\n' "$$" > "$REXEC_TEST_HOLDER_PID"
-	# The explicit stdin redirection is load-bearing: a background command with
-	# no redirection of its own gets /dev/null as stdin in a non-interactive
-	# shell, and the holder reads its stdin to EOF as its release signal — it
-	# would exit 0 the instant it started, ending the span before the case
-	# could stage anything.
-	exec 3<&0
-	/bin/sh -c "$rexec_last" <&3 &
-	rexec_child=$!
-	trap 'kill -KILL "$rexec_child" 2>/dev/null; exit 137' TERM
-	wait "$rexec_child"
-	exit $?
-	;;
+*rexec-exclusion-holder*) printf '%s\n' "$$" > "$REXEC_TEST_HOLDER_PID" ;;
 esac
 ` + strings.TrimPrefix(fakeSSH, "#!/bin/sh\n")
 }
 
 // killHolderShell is the shell fragment every staging step uses: kill the
-// recorded holder and return only once it has been reaped.
+// recorded holder's whole process tree and return only once every one of those
+// pids has been reaped.
 //
-// TERM rather than KILL, because the trap in [holderPidSSH] is what carries the
-// kill down to the holder shell itself. The wait is bounded so that a staging
-// that stops working fails its case in seconds instead of hanging the package
-// until the test binary's own timeout, which is how one earlier break was found
-// only after ten minutes.
+// Waiting for the reap, not merely for the kill, is what makes each case
+// deterministic: the client's drain can only observe a loss once the session's
+// stdout has reached EOF and its exit has been published, and both follow the
+// reap. The wait is bounded so that a staging that stops working fails its case
+// in seconds rather than hanging the package until the test binary's own
+// timeout, which is how one earlier break was found only after ten minutes.
+//
+// The tree is enumerated from /proc before anything is killed, because a
+// descendant's parent link is rewritten the moment its parent dies.
 const killHolderShell = `rexec_holder=$(cat "$REXEC_TEST_HOLDER_PID")
-kill -TERM "$rexec_holder" 2>/dev/null || :
-rexec_waited=0
-while kill -0 "$rexec_holder" 2>/dev/null; do
-	rexec_waited=$((rexec_waited + 1))
-	if [ "$rexec_waited" -gt 400 ]; then
-		printf 'staging failure: the exclusion holder %s outlived its kill\n' "$rexec_holder" >&2
-		exit 90
-	fi
-	sleep 0.05
+rexec_ppid_of() {
+	while read -r rexec_key rexec_value rexec_rest; do
+		if [ "$rexec_key" = "PPid:" ]; then
+			printf '%s' "$rexec_value"
+			return 0
+		fi
+	done < "/proc/$1/status" 2>/dev/null
+}
+rexec_tree=$rexec_holder
+rexec_frontier=$rexec_holder
+while [ -n "$rexec_frontier" ]; do
+	rexec_next=''
+	for rexec_status in /proc/[0-9]*/status; do
+		rexec_pid=${rexec_status#/proc/}
+		rexec_pid=${rexec_pid%/status}
+		rexec_parent=$(rexec_ppid_of "$rexec_pid")
+		for rexec_seen in $rexec_frontier; do
+			if [ "$rexec_parent" = "$rexec_seen" ]; then
+				rexec_next="$rexec_next $rexec_pid"
+				rexec_tree="$rexec_tree $rexec_pid"
+			fi
+		done
+	done
+	rexec_frontier=$rexec_next
+done
+kill -KILL $rexec_tree 2>/dev/null || :
+for rexec_target in $rexec_tree; do
+	rexec_waited=0
+	while kill -0 "$rexec_target" 2>/dev/null; do
+		rexec_waited=$((rexec_waited + 1))
+		if [ "$rexec_waited" -gt 400 ]; then
+			printf 'staging failure: exclusion holder process %s outlived its kill\n' "$rexec_target" >&2
+			exit 90
+		fi
+		sleep 0.05
+	done
 done
 `
 
