@@ -3148,3 +3148,58 @@ func TestRunWrapperLeaseProbeFailureIsCatchableAndStartsNothing(t *testing.T) {
 		t.Errorf("the shell's own redirection diagnostic escaped to the client: %q", stderr.String())
 	}
 }
+
+// PV-T4-008, #17: the wrapper's token read validated only the first line of the
+// exclusion object, so an object whose bytes are a valid token FOLLOWED BY
+// ANYTHING was accepted and reported as a proven hold. The workspace is
+// writable by the requested command, which is precisely the party that can
+// append to the descriptor a later acquirer authenticates itself against, so
+// the framing rule is "exactly one token and EOF" and anything else is
+// malformed (FR-031 Publication).
+//
+// Both framings are staged because they fail differently in shell: a further
+// newline-terminated line is found by a read that SUCCEEDS, while unterminated
+// trailing bytes are found only by inspecting what a FAILED read still
+// assigned. The propagated triple deliberately carries the object's real device
+// and inode and the token on its first line, so a refusal can only come from
+// the framing and never from a mismatch.
+func TestWrapperRefusesATokenWithTrailingBytes(t *testing.T) {
+	requireShellTooling(t)
+	for name, body := range map[string]string{
+		"trailing line":                    validExclusionToken + "\nappended\n",
+		"trailing bytes without a newline": validExclusionToken + "\nappended",
+	} {
+		t.Run(name, func(t *testing.T) {
+			workspace := t.TempDir()
+			object := remote.ExclusionObjectPath(workspace)
+			if err := os.WriteFile(object, []byte(body), 0o600); err != nil {
+				t.Fatalf("stage the appended object: %v", err)
+			}
+			info, err := os.Stat(object)
+			if err != nil {
+				t.Fatalf("stat the staged object: %v", err)
+			}
+			sys, ok := info.Sys().(*syscall.Stat_t)
+			if !ok {
+				t.Skip("the exclusion identity needs a POSIX stat")
+			}
+			triple := remote.IdentityTriple{Device: uint64(sys.Dev), Inode: sys.Ino, Token: validExclusionToken}
+			marker := filepath.Join(t.TempDir(), "started")
+
+			res := runWrapper(t, runGroupLeaderScript, triple, workspace, object, true,
+				"sh", "-c", "printf 'started\\n' >> "+shellQuote(marker))
+
+			if res.provenHold() || res.code != wrapperExitNoProvenHold {
+				t.Errorf("wrapper status = %d, stdout %q, want a refusal at %d", res.code, res.out, wrapperExitNoProvenHold)
+			}
+			if _, statErr := os.Stat(marker); statErr == nil {
+				t.Error("the wrapper started the requested command on an object with trailing bytes")
+			}
+			// Fail-closed never means repaired (D-009): the refusing party
+			// leaves the bytes it refused exactly as it found them.
+			if got, readErr := os.ReadFile(object); readErr != nil || string(got) != body { // #nosec G304 -- the test's own staged object.
+				t.Errorf("the wrapper rewrote the object it refused: %q, %v", got, readErr)
+			}
+		})
+	}
+}

@@ -380,6 +380,23 @@ func TestExclusionPublicationSharedAcquirerWaitsOnAnExclusiveHold(t *testing.T) 
 // PV-T2-005: a shared acquirer fails closed on an unusable object and repairs
 // nothing — the malformed bytes and a planted symlink's target are both left
 // exactly as they were, and the target is never locked.
+// plantUnusableBytes writes body at the object path and returns the check that
+// the acquirer neither repaired nor replaced it — the D-009 half of every
+// fail-closed case: an object a shared party refuses must still be exactly the
+// bytes the refusal was made against.
+func plantUnusableBytes(t *testing.T, object, body string) func(*testing.T) {
+	t.Helper()
+	if err := os.WriteFile(object, []byte(body), 0o600); err != nil {
+		t.Fatalf("WriteFile() = %v", err)
+	}
+	return func(t *testing.T) {
+		got, err := os.ReadFile(object) // #nosec G304 -- the path is inside the test sandbox.
+		if err != nil || string(got) != body {
+			t.Fatalf("the acquirer repaired or replaced the object: %q, %v", got, err)
+		}
+	}
+}
+
 func TestExclusionTokenFailsClosedOnAnUnusableObject(t *testing.T) {
 	requireWorkerTools(t)
 
@@ -394,6 +411,21 @@ func TestExclusionTokenFailsClosedOnAnUnusableObject(t *testing.T) {
 					t.Fatalf("the acquirer repaired or replaced the malformed object: %q, %v", body, err)
 				}
 			}
+		},
+		// #17: the object's bytes are exactly one token and EOF, so a valid
+		// token with anything appended is malformed. A reader that validated
+		// only the first line accepted this object and reported a hold on it,
+		// which let a requested command that can write the workspace annotate
+		// the descriptor a later acquirer authenticates itself against. Both
+		// framings are staged, because they fail differently in shell: a
+		// further newline-terminated line is found by a read that SUCCEEDS,
+		// while unterminated trailing bytes are found only by inspecting what a
+		// FAILED read still assigned.
+		"trailing line": func(t *testing.T, object string) func(*testing.T) {
+			return plantUnusableBytes(t, object, strings.Repeat("ab", 16)+"\nappended\n")
+		},
+		"trailing bytes without a newline": func(t *testing.T, object string) func(*testing.T) {
+			return plantUnusableBytes(t, object, strings.Repeat("ab", 16)+"\nappended")
 		},
 		"truncated": func(t *testing.T, object string) func(*testing.T) {
 			half := strings.Repeat("ab", 8)

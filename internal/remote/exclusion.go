@@ -208,6 +208,18 @@ func ExclusionObjectPath(workspace string) string {
 //	    process that armed the trap, never the shell that invoked it.
 //	rexec_exclusion_token_ok TOKEN
 //	    The token grammar, enforced on the worker under the held lock.
+//	rexec_exclusion_read_token
+//	    Reads the WHOLE descriptor on fd 7 under the caller's held lock and
+//	    publishes a well-formed token in the shell variable rexec_object_token.
+//	    Returns nonzero, with that variable emptied, for anything else — a
+//	    malformed first field, and equally a valid token followed by any byte at
+//	    all. Every shared acquirer takes the token from here rather than reading
+//	    fd 7 itself: the object's contents are exactly one token and EOF, and a
+//	    reader that stops at the first line accepts an object a requested command
+//	    appended to (FR-031 **Publication**). The variable name is deliberately
+//	    not rexec_token, which cmd/rexec's wrapper already uses for the token the
+//	    CLIENT propagated — clobbering that would make the wrapper's
+//	    same-object comparison compare a value with itself.
 //	rexec_exclusion_identity
 //	    Prints "DEVICE INODE" from fstat on the locked descriptor.
 //	rexec_exclusion_revalidate OBJECT
@@ -252,6 +264,31 @@ rexec_exclusion_token_ok() {
     *[!0-9a-f]*) return 1 ;;
   esac
   [ "${#1}" -eq 32 ]
+}
+
+rexec_exclusion_read_token() {
+  rexec_object_token=''
+  rexec_object_trailing=''
+  # IFS is emptied for both reads rather than left at its default: with the
+  # default, a first line of "TOKEN junk" would be split and only TOKEN kept,
+  # and a trailing line of blanks would be stripped to the empty string and read
+  # as absent. The framing rule is exactly one token and EOF, so no byte of the
+  # object may be discarded before it is judged.
+  IFS= read -r rexec_object_token <&7 2>/dev/null || :
+  # Two distinct ways for bytes to follow the token, and both are trailing data:
+  # a read that SUCCEEDS found a further newline-terminated line, and one that
+  # fails having still assigned found a final line with no newline. Testing only
+  # the status would accept the second, which is the cheaper of the two for a
+  # requested command to append.
+  if IFS= read -r rexec_object_trailing <&7 2>/dev/null || [ -n "$rexec_object_trailing" ]; then
+    rexec_object_token=''
+    return 1
+  fi
+  if ! rexec_exclusion_token_ok "$rexec_object_token"; then
+    rexec_object_token=''
+    return 1
+  fi
+  return 0
 }
 
 rexec_exclusion_identity() {
@@ -440,9 +477,8 @@ present_hold() {
   canonical=$(rexec_exclusion_canonical "$workspace" "$object") || exit ` + strconv.Itoa(ExclusionExitUnusable) + `
   rexec_exclusion_open "$object" "$canonical" "$deadline" ` + strconv.Itoa(ExclusionExitUnusable) + ` || exit ` + strconv.Itoa(ExclusionExitUnusable) + `
   flock -s 7 || exit ` + strconv.Itoa(ExclusionExitUnusable) + `
-  token=''
-  read -r token <&7 2>/dev/null || :
-  rexec_exclusion_token_ok "$token" || exit ` + strconv.Itoa(ExclusionExitUnusable) + `
+  rexec_exclusion_read_token || exit ` + strconv.Itoa(ExclusionExitUnusable) + `
+  token=$rexec_object_token
   rexec_exclusion_revalidate "$object" || return 1
   return 0
 }

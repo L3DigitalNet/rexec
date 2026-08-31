@@ -959,10 +959,13 @@ canonical=$(rexec_exclusion_canonical "$workspace" "$object") || exit ` + wrappe
 rexec_exclusion_open "$object" "$canonical" "$deadline" ` + wrapperExitNoProvenHoldText + ` || exit ` + wrapperExitNoProvenHoldText + `
 flock -s 7 || exit ` + wrapperExitNoProvenHoldText + `
 # The token is read from the locked descriptor under that same lock: a token
-# read without a held lock proves nothing (FR-031 Publication).
-held_token=''
-read -r held_token <&7 2>/dev/null || :
-rexec_exclusion_token_ok "$held_token" || exit ` + wrapperExitNoProvenHoldText + `
+# read without a held lock proves nothing (FR-031 Publication). The read is
+# rexec_exclusion_read_token rather than a bare read, so the WHOLE descriptor
+# is judged: a valid token followed by anything -- a line a requested command
+# appended, or unterminated trailing bytes -- is malformed and fails closed,
+# which a first-line reader would have accepted.
+rexec_exclusion_read_token || exit ` + wrapperExitNoProvenHoldText + `
+held_token=$rexec_object_token
 held_identity=$(rexec_exclusion_identity || :)
 # All three components, never the path: the path resolves just as well to a
 # replacement object bootstrapped after a removal, and a freed inode number is
