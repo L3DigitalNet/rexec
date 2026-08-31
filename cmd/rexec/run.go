@@ -210,7 +210,34 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 		}
 	}()
 
+	// The protected span opens here and closes when this function returns,
+	// which is after `--pull` has retrieved its last byte: one uninterrupted
+	// shared hold on the workspace's exclusion object across synchronization,
+	// Git-context materialization, execution and retrieval (FR-031 **Protected
+	// span**). It is deliberately not a lock per phase — `reclaim` only has to
+	// win one boundary to delete a mirror a run is still using, which is the
+	// FR-030 race this closes (plan D-015) — and it is deliberately not the
+	// client-side sidecar lock above, which is invisible to the worker.
+	//
+	// The holder also bootstraps the workspace under the root arbitration lock,
+	// so it must precede EnsureWorkspace rather than follow it.
 	rec.enterPhase(phaseLayout)
+	span, err := rc.acquireSpan(ctx, compat.Layout.Workspaces, paths)
+	if err != nil {
+		if cancelled := rc.cancellation(ctx, rec, phaseLayout); cancelled != nil {
+			return rc.fail(rec, reasonPreCommandCancelled, cancelled)
+		}
+		return rc.fail(rec, spanFailureReason(err), err)
+	}
+	// Released by holder-process death alone: this defer is the graceful path,
+	// and an abandoned, killed or disconnected client releases the same hold
+	// with no cleanup step at all.
+	defer span.release()
+
+	// EnsureWorkspace is retained here, under the hold, for its second half:
+	// the FR-030 stamp refresh is mandatory on every run, and the holder
+	// refreshes the stamp only on the bootstrap path it takes when the object
+	// is absent. Its mkdir is idempotent by the time it runs.
 	if err := rc.client.EnsureWorkspace(ctx, paths.workspace, paths.worktree); err != nil {
 		if cancelled := rc.cancellation(ctx, rec, phaseLayout); cancelled != nil {
 			return rc.fail(rec, reasonPreCommandCancelled, cancelled)

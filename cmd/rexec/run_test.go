@@ -102,6 +102,14 @@ func installFakeWorker(t *testing.T) *fakeWorker {
 			LockPath:   filepath.Join(root, "locks", "cold-install.lock"),
 		},
 	}
+	// The workspaces root exists before any invocation, exactly as it does on a
+	// provisioned worker: FR-031's arbitration lock is a flock on that
+	// directory's own inode, so the holder's bootstrap path fails closed rather
+	// than creating a root it was supposed to arbitrate under.
+	if err := os.MkdirAll(w.layout.Workspaces, 0o700); err != nil {
+		t.Fatalf("create the fake worker's workspaces root: %v", err)
+	}
+
 	previous := newWorkerTransport
 	newWorkerTransport = func(*remote.Client) worker.Transport { return w }
 	t.Cleanup(func() { newWorkerTransport = previous })
