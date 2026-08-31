@@ -358,6 +358,12 @@ stays a failure.
 
 A v0.1 user-level configuration file that is still on disk is reported as present but
 inactive: none of its values is read. Delete it when you are satisfied nothing needs it.
+
+A failed reachability check appends a "-- tailnet: ..." clause when tailscale is present,
+naming which of six states tailscale status found for the configured host: peer offline,
+peer online but its handshake is stale, a handshake dated in the future, the peer reachable
+so ssh itself is the suspect, the host not a tailnet peer, or the probe unavailable. It is
+local, read-only, and can only add detail to an unchanged [fail] line.
 `
 
 const helpSync = `usage: rexec sync [--no-wait] [-v|-vv]
@@ -407,6 +413,10 @@ Removing workspace state discards project dependencies and build state, such as 
 environment placed there through [env], so the next run is slower but no less correct. A
 declared [project.requirements] path that a removal would destroy is named first, with the
 remedy that recreates it. The remedy is printed and never executed.
+
+With --all, a workspace held by a live invocation is not removed: it is reported as in use
+on the worker and was kept, retry when that run has finished, and the command still exits 0,
+because a removal declined for that reason is not a failure.
 `
 
 const helpReclaim = `usage: rexec reclaim [--older-than D] [--dry-run] [--yes] [-v|-vv]
@@ -430,7 +440,9 @@ and the age came from the newest file anywhere below it. The workspace directory
 timestamp is never used: it does not change when synchronization writes deeper in the
 tree, so trusting it would delete mirrors that are in active use. A workspace the worker
 could not date or size at all is reported as skipped, never as a candidate, and so is any
-directory under the workspaces root whose name is not a workspace identity.
+directory under the workspaces root whose name is not a workspace identity. A row for a
+workspace carrying no exclusion object carries a parenthetical note beside its name saying
+the pre-v0.6.0 stamp and age rules alone decide it.
 
 Idle age must be strictly longer than the threshold; a workspace idle for exactly the
 threshold is kept. Immediately before removing a workspace the worker rechecks it: one

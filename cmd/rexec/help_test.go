@@ -284,6 +284,15 @@ func TestHelpDocumentsSafetySemantics(t *testing.T) {
 	if !strings.Contains(helpClean, "never executed") {
 		t.Error("clean help does not preserve that a declared remedy is display text")
 	}
+	if !strings.Contains(helpClean, "was kept, retry when that run has finished") {
+		t.Error("clean help does not preserve that --all contention on a live workspace is not a failure")
+	}
+	if !strings.Contains(helpDoctor, "tailnet") {
+		t.Error("doctor help does not summarize the tailnet reachability clause")
+	}
+	if !strings.Contains(helpReclaim, "pre-v0.6.0 stamp and age rules alone decide it") {
+		t.Error("reclaim help does not preserve the objectless-row annotation")
+	}
 	if !strings.Contains(helpSetup(), "--check never mutates") {
 		t.Error("setup help does not preserve that --check cannot change the worker")
 	}

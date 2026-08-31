@@ -8,6 +8,9 @@
   - `run.go` gives each command a private `scratch/rexec-<invocation-id>` `TMPDIR` beside the mirror, refusing a symlinked or non-directory scratch parent.
   - `run.go`'s leader script also holds a shared `flock` lease on the workspace's `last-used` stamp for the command's lifetime, re-touched on `EXIT`.
   - `reclaim.go`/`manage.go` (`clean --cache`) NUL-frame worker listings, since a workspace name is untrusted input; each removal is rechecked before it runs.
+  - FR-029 Git context reference: one hardlinked object store keyed on the Git common directory, shared across every workspace of that repository.
+  - Only objects are shared; a workspace-side repair of drifted content or mode never mutates the reference's own inode.
+  - A context reference is an ordinary workspace-root entry to `reclaim`: dated, reported, and removed by the same rules as any workspace.
   - FR-031 exclusion object: one per workspace root, created once, held shared for every sync/execute/`--pull` span, exclusively by `reclaim`/`clean --all` while removing.
   - Released by process exit, never an explicit unlock call; `clean --cache` withholds it, matching how it withholds the mirror.
   - Race-closure is conditional: closed for a workspace once every touching client implements FR-031; a workspace shared with a pre-v0.6.0 client keeps the FR-030 exposure.
@@ -28,6 +31,7 @@
 - `internal/sync` — mirrors the authoritative local repository onto the remote workspace.
   - Nested linked Git worktrees are auto-excluded from the mirror; discovery failure fails closed with exit 21.
 - `internal/provision` — converges the remote host to rexec's declared package/tool baseline; dispatches per-OS to Fedora (`dnf5`) and Debian/Ubuntu (`apt-get`) providers.
+- `internal/worker` — parses the worker's compatibility record and enforces its baseline, protocol, store, and layout schemas before any mutation.
 - `internal/runlog` — writes rotating history and append-only correlated diagnostics under `.rexec/`, governed by `[logging]` config.
   - `rexec history [--last N] [--json]` reads the newest records across rotation; `--json` emits records verbatim.
 - CLI: `rexec status` reports locally (no worker contact, no mutation); `rexec routing` prints the declared `[routing]` table.
