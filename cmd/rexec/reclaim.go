@@ -230,9 +230,12 @@ const (
 	// It is a suffix on the released signal words rather than a signal of its
 	// own, and it is stripped back off by [parseWorkspaceListing], so the SIGNAL
 	// column keeps exactly its released vocabulary and a released v0.5.0 worker
-	// script — which never emits the suffix — is still read correctly. What the
-	// operator sees instead is the note [writeReclaimReport] appends, which is
-	// where REQ-015's "report line names that guard" is satisfied.
+	// script — which never emits the suffix — is still read correctly. The flag
+	// survives on [workspaceRow.unprotected], and what the operator sees is the
+	// [preProtocolNote] both report paths append beside the workspace name —
+	// [writeReclaimReport]'s candidate rows and the per-workspace outcome lines
+	// in [cmdReclaimTarget] — which is where REQ-015's "report line names that
+	// guard" is satisfied.
 	//
 	// It is advisory only. The removal script re-classifies the object under its
 	// own custody, so a workspace that acquired an object between the listing
@@ -576,6 +579,13 @@ func writeReclaimReport(w io.Writer, host string, listing workspaceListing, cand
 		if c.current {
 			note = "  (this repository's workspace, held by this invocation and never removed)"
 		}
+		// The guard note rides the table row as well as the outcome lines,
+		// because --dry-run prints this table and nothing else: a disclosure
+		// that appeared only after a removal would be missing from exactly the
+		// output an operator inspects before authorizing one, and from the
+		// dry-run listings the FR-029/FR-031 interop acceptance compares client
+		// against client (spec §17.3, REQ-015).
+		note += preProtocolNote(c.unprotected)
 		_, _ = fmt.Fprintf(w, "%-12s %11s  %-8s %s%s\n",
 			formatIdleAge(c.idle), formatKiB(c.kiB), c.signal, c.name, note)
 	}
@@ -1038,12 +1048,18 @@ func (r reclaimResult) explain() string {
 // decided it, for a workspace the worker listed as carrying no exclusion object
 // (REQ-015: "`reclaim` shall say so on that workspace's report line").
 //
-// It is appended to the outcome lines rather than to the candidate table's rows
-// because a table row's last whitespace-separated field is its workspace name,
-// which the report's own readers use to tell one workspace's row from a line
-// that merely mentions it (see `reclaimReportRow` in
-// cmd/rexec/reclaim_reference_test.go). Extending a row would silently break
-// that contract.
+// It is appended to both report paths — [writeReclaimReport]'s candidate rows
+// and the per-workspace outcome lines — because `--dry-run` prints the table
+// alone, so a note carried only by the outcome lines would be absent from the
+// output an operator reads before authorizing a removal and from the dry-run
+// listings the interop acceptance compares (spec §17.3).
+//
+// Cross-file contract: appending it means a table row no longer ends in its
+// workspace name, so `reclaimReportRow` in cmd/rexec/reclaim_reference_test.go
+// — which identifies a row by that trailing field, to tell one workspace's row
+// from a line merely mentioning it — cuts a trailing "  (" annotation off the
+// line first. Any further annotation must keep that two-space-parenthesis
+// shape, or that reader silently stops finding rows.
 //
 // The flag comes from the listing pass and is therefore advisory: the removal
 // script re-classifies the object under its own custody, so a workspace that

@@ -1295,9 +1295,9 @@ func TestReclaimListingReportsTheObjectWithoutCreatingIt(t *testing.T) {
 
 // REQ-015: the report line for a workspace carrying no exclusion object must
 // name the rule that decided it, or the conditional FR-031 guarantee is
-// invisible exactly where it does not apply. The note rides the per-workspace
-// outcome lines rather than the candidate table, whose rows must keep ending in
-// their workspace name.
+// invisible exactly where it does not apply. This case pins the per-workspace
+// outcome lines; the candidate table's rows are pinned by
+// [TestReclaimDryRunNamesThePreProtocolGuardOnTheReportLine].
 func TestReclaimTargetNamesThePreProtocolGuardOnItsReportLine(t *testing.T) {
 	p := newInproc(t)
 	p.rootConfig(t, "")
@@ -1333,6 +1333,63 @@ func TestReclaimTargetNamesThePreProtocolGuardOnItsReportLine(t *testing.T) {
 	}
 	if !strings.Contains(stdout, "reclaimed 2 of 2") {
 		t.Errorf("both workspaces should have been reclaimed:\n%s", stdout)
+	}
+}
+
+// REQ-015, spec §17.3's FR-029/FR-031 projection clause: the candidate table
+// `--dry-run` prints is a report line too, so a workspace carrying no exclusion
+// object must name the pre-protocol guard there as well — the dry run is the
+// output the interop acceptance compares client against client, and a guard
+// visible only after a removal would be invisible in it.
+//
+// The `held` control is what makes the assertion about the object rather than
+// about the table: both entries are staged identically apart from the object.
+func TestReclaimDryRunNamesThePreProtocolGuardOnTheReportLine(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	baselineDebianWorker(t)
+
+	const bare = "bare-workspace-0123456789ab"
+	const held = "held-workspace-0123456789ab"
+	stageStaleWorkspace(t, w, bare)
+	stageStaleWorkspace(t, w, held)
+	if err := os.WriteFile(remote.ExclusionObjectPath(filepath.Join(w.layout.Workspaces, held)),
+		[]byte(validExclusionToken+"\n"), 0o600); err != nil {
+		t.Fatalf("write exclusion object: %v", err)
+	}
+
+	if code := run([]string{"reclaim", "--older-than", "1h", "--dry-run"}); code != 0 {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	stdout, _ := p.output()
+
+	rows := map[string]string{}
+	for line := range strings.SplitSeq(stdout, "\n") {
+		for _, name := range []string{bare, held} {
+			if strings.Contains(line, " "+name) {
+				rows[name] = line
+			}
+		}
+	}
+	if len(rows) != 2 {
+		t.Fatalf("the dry run did not report both workspaces:\n%s", stdout)
+	}
+	if !strings.Contains(rows[bare], "no exclusion object") {
+		t.Errorf("the objectless workspace's dry-run row does not name the guard: %q", rows[bare])
+	}
+	if strings.Contains(rows[held], "no exclusion object") {
+		t.Errorf("a workspace carrying an exclusion object was reported as pre-protocol: %q", rows[held])
+	}
+	// The guard rides beside the row; the released SIGNAL vocabulary must not
+	// grow a word for it, because the interop projection compares that column
+	// against a released v0.5.0 client's.
+	for name, row := range rows {
+		if !strings.Contains(row, " "+signalStamp+" ") {
+			t.Errorf("%s row lost the released %q signal word: %q", name, signalStamp, row)
+		}
 	}
 }
 

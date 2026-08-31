@@ -192,6 +192,14 @@ func reclaimReportRow(t *testing.T, stdout, name string) []string {
 	t.Helper()
 	var row []string
 	for line := range strings.SplitSeq(stdout, "\n") {
+		// A row may carry trailing annotations beside the name — the current
+		// workspace's, and the pre-protocol guard note a reference always earns
+		// because it carries no exclusion object (see preProtocolNote in
+		// reclaim.go, which owns the other end of this shape). They are cut off
+		// so the name stays the last field below.
+		if at := strings.Index(line, "  ("); at >= 0 {
+			line = line[:at]
+		}
 		fields := strings.Fields(line)
 		// The row's own name is its last field; a row for a different
 		// workspace whose report line merely mentions this one cannot match.
