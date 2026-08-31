@@ -301,7 +301,9 @@ const GitContextObjectsDirName = "objects"
 // does not own, reaching workspaces it is not materializing. `-p` is retained
 // so a *newly created* entry carries the source mode, which is safe precisely
 // because any mismatching entry is unlinked before the transfer runs and is
-// therefore re-created rather than adjusted in place.
+// therefore re-created rather than adjusted in place. Since the applying pass
+// also carries `--ignore-existing`, `-p` can only ever reach an entry rsync
+// itself has just created.
 const gitContextObjectModeFlags = "-rlpD"
 
 // BuildGitContextObjectArgs returns the argv for one object-store pass.
@@ -323,6 +325,30 @@ const gitContextObjectModeFlags = "-rlpD"
 // question that pass asks is whether the *destination* entry still matches its
 // source, and a link-dest candidate would answer about the reference instead.
 //
+// The applying pass — and only the applying pass — carries
+// `--ignore-existing`, which is the structural half of the FR-029 invariant
+// that no pass writes to an inode that may be shared. With it, rsync skips
+// every destination file that exists at the moment it is reached: it applies no
+// `chmod`, opens nothing for update, and can only create entries that are
+// absent. The unlink of [gitContextRepairPaths] is what makes a mismatching
+// entry absent, so repair still happens — as a fresh transfer or as a hardlink
+// to the reference's repaired object, always on a new inode.
+//
+// The flag is what closes the detect-to-transfer race: a `chmod` landing after
+// the dry run leaves that entry off the repair list, and without
+// `--ignore-existing` the applying pass would then "fix" it in place on the
+// shared inode. The cost is deliberate and bounded — drift that arrives inside
+// that window is not repaired by *this* materialization, and is repaired by the
+// next one, whose dry run does see it. FR-029 already specifies repair as
+// eventual and per-workspace, while never touching a linked inode is absolute,
+// so trading the first for the second is the only ordering the requirement
+// permits. `--ignore-existing` must never be added to the detect pass: that
+// pass exists to report on existing entries.
+//
+// It deliberately does *not* replace `-p`: dropping `--perms` would also stop
+// rsync applying the source mode to files it creates, leaving every newly
+// materialized object at the worker's umask.
+//
 // `--inplace`, `--append` and `--append-verify` are never emitted, here or
 // anywhere in this package. rsync's default write-a-temporary-then-rename
 // discipline is what makes concurrent materializations safe on a shared object
@@ -339,6 +365,8 @@ func BuildGitContextObjectArgs(rsyncPath, source, dest string, remoteShell []str
 	}
 	if detect {
 		argv = append(argv, "--itemize-changes", "--dry-run")
+	} else {
+		argv = append(argv, "--ignore-existing")
 	}
 	argv = append(argv, "--", source, dest)
 	return argv
@@ -354,10 +382,28 @@ func BuildGitContextObjectArgs(rsyncPath, source, dest string, remoteShell []str
 // not exist at the destination itemizes as `+++++++++` and needs no unlink,
 // which is why the flags are matched positively rather than by excluding `.`.
 //
+// Update type `.` is the trap this function existed to fall into. rsync uses it
+// for a record where **no data is sent** and only attributes differ, which is
+// exactly what a mode-only drift on an otherwise intact object produces:
+// `.f...p..... pack/x.pack`. Accepting only the transferring update types `>`,
+// `<` and `c` therefore silently dropped every readable mode drift, and the
+// `-p` of the applying pass then repaired it with a `chmod` on the existing —
+// possibly shared — inode, reaching sibling workspaces this invocation must
+// not touch (FR-029; 2026-08-31 Codex review, finding 3). A `.` record is
+// accepted only when `p` is among its flags: `t` (modification time), `o`, `g`,
+// `a` and `x` are deliberately not repair triggers, because they are not
+// comparison inputs and rewriting the entry for them would churn every shared
+// object on every materialization (PV-T4-009).
+//
 // Both content and mode are repair triggers because a shared pack made
 // unreadable is as broken as a truncated one, and mode cannot be corrected the
 // cheap way: a `chmod` on an object shared by hardlink reaches every workspace
 // naming that inode, including workspaces this invocation must not touch.
+//
+// This list is a *hint*, never the containment guarantee. It is computed by a
+// dry run that finished before the applying pass starts, so it is stale by
+// construction; the guarantee that no existing inode is written comes from
+// `--ignore-existing` on the applying pass (see [BuildGitContextObjectArgs]).
 func gitContextRepairPaths(itemized string) []string {
 	var paths []string
 	for line := range strings.SplitSeq(itemized, "\n") {
@@ -365,13 +411,20 @@ func gitContextRepairPaths(itemized string) []string {
 		if len(line) < 13 || line[11] != ' ' {
 			continue
 		}
-		if line[0] != '>' && line[0] != '<' && line[0] != 'c' {
-			continue
-		}
 		if line[1] != 'f' {
 			continue
 		}
-		if !strings.ContainsAny(line[2:11], "csp") {
+		flags := line[2:11]
+		switch line[0] {
+		case '>', '<', 'c':
+			if !strings.ContainsAny(flags, "csp") {
+				continue
+			}
+		case '.':
+			if !strings.ContainsRune(flags, 'p') {
+				continue
+			}
+		default:
 			continue
 		}
 		if rel := strings.TrimSpace(line[12:]); rel != "" {
@@ -563,6 +616,12 @@ func (s *Syncer) materializeReferenceObjects(ctx context.Context, objectSource, 
 // entry is re-created, as a fresh transfer or as a hardlink to the reference's
 // already-repaired object, and therefore names a new inode carrying the correct
 // content and mode while every surviving entry is left untouched.
+//
+// The unlink is a *repair* mechanism and not the isolation guarantee, because
+// its input is a list the dry run finished computing before the transfer
+// started. The isolation guarantee is `--ignore-existing` on the applying pass,
+// which makes that pass incapable of touching an entry that exists when it is
+// reached, however stale the list has become.
 //
 // The unlink is confined to destination-relative paths under this pass's own
 // destination and validated for containment, so a hostile or malformed itemized

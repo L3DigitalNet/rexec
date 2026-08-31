@@ -1003,3 +1003,63 @@ func sameFile(t *testing.T, a, b string) bool {
 	}
 	return os.SameFile(ai, bi)
 }
+
+// Real rsync itemization for a mode-only difference is an *attribute-only*
+// record: update type `.`, no data sent, `p` among the flags. The released
+// parser accepted only the transferring update types, so every readable mode
+// drift was dropped from the repair list and left to the applying pass's `-p`
+// to fix with a chmod on a possibly shared inode (2026-08-31 Codex review,
+// finding 3).
+//
+// The lines below are the shapes rsync actually emits, including the ones that
+// must still be rejected: an attribute-only record that differs in modification
+// time, ownership or extended attributes is not a repair trigger, because those
+// are not comparison inputs and rebinding the entry for them would churn every
+// shared object on every materialization (PV-T4-009).
+func TestGitContextRepairPathsAcceptsAttributeOnlyModeRecords(t *testing.T) {
+	t.Parallel()
+
+	got := gitContextRepairPaths(`.f...p..... a/mode-only
+.f..t...... b/time-only
+.f.....og.. c/ownership-only
+.f........x d/xattr-only
+.f..tp..... e/mode-and-time
+.d...p..... f/directory
+>f...p..... g/transferred-mode
+`)
+	want := []string{"a/mode-only", "e/mode-and-time", "g/transferred-mode"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("gitContextRepairPaths = %v, want %v", got, want)
+	}
+}
+
+// PV-T3-007 (2026-08-31 Codex review, finding 3): the applying object pass
+// cannot write to a destination entry that already exists, so a mode change
+// landing after the detection dry run — and therefore absent from the repair
+// list — still reaches no inode.
+//
+// `--ignore-existing` is the structural guarantee; the unlink is only the
+// repair mechanism. The detection pass must never carry it, because that pass
+// exists precisely to report on entries that do exist.
+func TestGitContextApplyingObjectPassSkipsExistingEntries(t *testing.T) {
+	t.Parallel()
+
+	r := newGitContextRecorder()
+	if err := r.syncer().PushGitContext(t.Context(),
+		GitContext{CommonDir: testCommonDir, GitDir: testCommonDir}, testReference); err != nil {
+		t.Fatalf("PushGitContext: %v", err)
+	}
+	// Calls 0 and 2 are the reference and workspace detections; 1 and 3 are the
+	// two applying object passes; 4 and 5 are the released metadata and state
+	// passes, which own mutable per-workspace files and must keep converging.
+	for _, i := range []int{1, 3} {
+		if !argvHas(r.calls[i], "--ignore-existing") {
+			t.Errorf("applying object pass %d may still write an existing entry: %v", i, r.calls[i])
+		}
+	}
+	for _, i := range []int{0, 2, 4, 5} {
+		if argvHas(r.calls[i], "--ignore-existing") {
+			t.Errorf("pass %d carries --ignore-existing: %v", i, r.calls[i])
+		}
+	}
+}

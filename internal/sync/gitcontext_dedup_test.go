@@ -154,6 +154,19 @@ func (m materialization) linkDests() []string {
 // materialization and Git must find a complete context here.
 func (f *dedupFixture) push(t *testing.T, ws, reference string) materialization {
 	t.Helper()
+	return f.pushHooked(t, ws, reference, nil)
+}
+
+// pushHooked is push with a callback run after each rsync invocation returns,
+// receiving that invocation's argv.
+//
+// It exists for one case: staging a mutation in the window between an object
+// pass's detection dry run and its applying transfer. That window cannot be hit
+// from outside — the two invocations are consecutive statements — so the only
+// deterministic way to prove the applying pass is safe against a stale repair
+// list is to interleave from inside the runner hook production already exposes.
+func (f *dedupFixture) pushHooked(t *testing.T, ws, reference string, after func(argv []string)) materialization {
+	t.Helper()
 
 	var record [][]string
 	var stderr strings.Builder
@@ -163,7 +176,11 @@ func (f *dedupFixture) push(t *testing.T, ws, reference string) materialization 
 		Stderr:         &stderr,
 		Run: func(ctx context.Context, c exec.Cmd) (string, int, error) {
 			record = append(record, slices.Clone(c.Argv))
-			return exec.Output(ctx, c)
+			out, code, err := exec.Output(ctx, c)
+			if after != nil {
+				after(c.Argv)
+			}
+			return out, code, err
 		},
 	}
 	err := s.PushGitContext(t.Context(), f.gc, reference)
@@ -1442,4 +1459,153 @@ func treeDigest(t *testing.T, root string) string {
 		t.Fatalf("walk %s: %v", root, err)
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// PV-T4-012 (REQ-021; 2026-08-31 Codex review, finding 3): a **readable**
+// mode-only drift is repaired onto a new inode in the materialized workspace
+// and in the reference, while every sibling keeps the old inode and the drifted
+// mode.
+//
+// The distinction from TestIntegrationDedupModeRepairIsPerWorkspace is the
+// whole point of this case and is not a duplicate: that one stages mode 000,
+// which the detection pass cannot read at all, so rsync reports it as a content
+// difference (`>f.st......`) and the repair parser accepted it for the wrong
+// reason. A readable drift such as 444 -> 777 itemizes as an attribute-only
+// record (`.f...p.....`), which the released parser dropped — leaving the
+// applying pass to `chmod` the shared inode and export the correction to every
+// sibling workspace. 777 is chosen rather than 555 so the drift is unambiguous
+// in both directions and cannot coincide with the source mode.
+func TestIntegrationDedupReadableModeDriftRepairsOnANewInode(t *testing.T) {
+	f := newDedupFixture(t, false)
+	a, b, c := f.workspace(t, "a"), f.workspace(t, "b"), f.workspace(t, "c")
+	for _, ws := range []string{a, b, c} {
+		f.mustPush(t, ws, f.reference)
+	}
+
+	rel := subjectObject(t, objectsDir(a))
+	inWorkspace := func(ws string) string { return filepath.Join(objectsDir(ws), filepath.FromSlash(rel)) }
+	inReference := filepath.Join(referenceObjects(f.reference), filepath.FromSlash(rel))
+	sourceMode := statEntry(t, filepath.Join(f.gc.CommonDir, GitContextObjectsDirName, filepath.FromSlash(rel))).mode
+	if sourceMode == 0o777 {
+		t.Fatalf("the source object is already mode 777; the staged drift would be invisible")
+	}
+
+	const drifted = os.FileMode(0o777)
+	if err := os.Chmod(inWorkspace(a), drifted); err != nil {
+		t.Fatalf("chmod the shared object: %v", err)
+	}
+	for _, ws := range []string{a, b, c} {
+		if got := statEntry(t, inWorkspace(ws)).mode; got != drifted {
+			t.Fatalf("%s: the shared object has mode %04o, want %04o: the exposure is not being observed", ws, got, drifted)
+		}
+	}
+	beforeB, beforeC := statEntry(t, inWorkspace(b)), statEntry(t, inWorkspace(c))
+	if got := statEntry(t, inReference).mode; got != drifted {
+		t.Fatalf("the reference's object has mode %04o, want %04o", got, drifted)
+	}
+
+	f.mustPush(t, a, f.reference)
+
+	afterA, afterRef := statEntry(t, inWorkspace(a)), statEntry(t, inReference)
+	if afterA.ino == beforeB.ino {
+		t.Errorf("A's object was repaired on the shared inode %d instead of being re-created", afterA.ino)
+	}
+	if afterA.mode != sourceMode {
+		t.Errorf("A's object has mode %04o, want the source mode %04o: the drift was not repaired", afterA.mode, sourceMode)
+	}
+	if afterRef.ino == beforeB.ino {
+		t.Errorf("the reference's object was repaired on the shared inode %d", afterRef.ino)
+	}
+	if afterRef.mode != sourceMode {
+		t.Errorf("the reference's object has mode %04o, want %04o", afterRef.mode, sourceMode)
+	}
+	f.assertProvable(t, a)
+
+	for name, before := range map[string]entryStat{b: beforeB, c: beforeC} {
+		if got := statEntry(t, inWorkspace(name)); got.ino != before.ino || got.mode != drifted {
+			t.Errorf("%s changed without being materialized: before %s, after %s", name, before, got)
+		}
+	}
+
+	// Eventual, per-workspace repair: B clears its own drift and C keeps it.
+	f.mustPush(t, b, f.reference)
+	if got := statEntry(t, inWorkspace(b)); got.mode != sourceMode || got.ino == beforeB.ino {
+		t.Errorf("B was not repaired by its own materialization: %s", got)
+	}
+	if got := statEntry(t, inWorkspace(c)); got.ino != beforeC.ino || got.mode != drifted {
+		t.Errorf("C changed while B was repaired: before %s, after %s", beforeC, got)
+	}
+}
+
+// PV-T4-013 (REQ-021; 2026-08-31 Codex review, finding 3): a `chmod` landing
+// **between** an object pass's detection dry run and its applying transfer
+// still reaches no existing inode.
+//
+// The repair list is computed by a dry run that has already finished, so it is
+// stale by construction and a parser fix alone leaves the exposure intact. The
+// drift is staged on the reference's entry rather than on the workspace's,
+// because the D-005 pre-removal empties the workspace's object store before its
+// own detection runs, so the reference pass is the one that faces a populated
+// destination and a stale list.
+//
+// The invariant proven is not "the drift is repaired now" — FR-029 specifies
+// repair as eventual — but "no sibling's inode was written". The second
+// materialization then shows the deferred repair actually arrives.
+func TestIntegrationDedupChmodBetweenDetectionAndTransferReachesNoInode(t *testing.T) {
+	f := newDedupFixture(t, false)
+	a, b, c := f.workspace(t, "a"), f.workspace(t, "b"), f.workspace(t, "c")
+	for _, ws := range []string{a, b, c} {
+		f.mustPush(t, ws, f.reference)
+	}
+
+	rel := subjectObject(t, objectsDir(a))
+	inWorkspace := func(ws string) string { return filepath.Join(objectsDir(ws), filepath.FromSlash(rel)) }
+	inReference := filepath.Join(referenceObjects(f.reference), filepath.FromSlash(rel))
+	sourceMode := statEntry(t, filepath.Join(f.gc.CommonDir, GitContextObjectsDirName, filepath.FromSlash(rel))).mode
+	before := statEntry(t, inReference)
+
+	const drifted = os.FileMode(0o777)
+	referenceDetect := withTrailingSlash(referenceObjects(f.reference))
+	var staged bool
+	m := f.pushHooked(t, a, f.reference, func(argv []string) {
+		if staged || !slices.Contains(argv, "--dry-run") || argv[len(argv)-1] != referenceDetect {
+			return
+		}
+		staged = true
+		if err := os.Chmod(inReference, drifted); err != nil {
+			t.Errorf("stage the racing chmod: %v", err)
+		}
+	})
+	if m.err != nil {
+		t.Fatalf("PushGitContext into %s: %v", a, m.err)
+	}
+	if !staged {
+		t.Fatalf("the reference's detection pass never ran, so the race was never staged; argv recorded: %v", m.argv)
+	}
+
+	// The applying pass met an entry that had drifted since the dry run. It
+	// must have skipped it entirely: same inode, still carrying the drift.
+	after := statEntry(t, inReference)
+	if after.ino != before.ino {
+		t.Errorf("the reference's entry was rebound from inode %d to %d; nothing in this window may replace it", before.ino, after.ino)
+	}
+	if after.mode != drifted {
+		t.Errorf("the reference's entry was chmod-ed in place to %04o; that write reaches every workspace naming inode %d",
+			after.mode, before.ino)
+	}
+	for _, ws := range []string{b, c} {
+		got := statEntry(t, inWorkspace(ws))
+		if got.ino != before.ino || got.mode != drifted {
+			t.Errorf("%s was reached by the racing materialization: want inode %d mode %04o, got %s",
+				ws, before.ino, drifted, got)
+		}
+	}
+
+	// Eventual repair: the next materialization's dry run does see the drift.
+	f.mustPush(t, a, f.reference)
+	repaired := statEntry(t, inReference)
+	if repaired.ino == before.ino || repaired.mode != sourceMode {
+		t.Errorf("the deferred repair did not arrive on the next materialization: %s", repaired)
+	}
+	f.assertProvable(t, a)
 }
