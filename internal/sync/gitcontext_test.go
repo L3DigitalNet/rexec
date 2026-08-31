@@ -1063,3 +1063,95 @@ func TestGitContextApplyingObjectPassSkipsExistingEntries(t *testing.T) {
 		}
 	}
 }
+
+// PV-T3-009 (2026-08-31 Codex review, finding 4): exhausted exit-24 churn is
+// accepted only for the passes that carry mutable names, and fails the object
+// passes.
+//
+// The released code accepted a second exit 24 for every pass. For the object
+// store that is unsound: a concurrent `git gc` can prune a reachable loose
+// object after the retry's file list is built while its replacement pack is
+// absent from that list, and the consistency proof downstream compares HEAD
+// text without reading the commit object, so the incomplete store would be
+// declared ready.
+//
+// The three subtests are the three policies, and each pins the invocation count
+// so a case cannot pass by retrying a different number of times.
+func TestGitContextExitTwentyFourPolicyIsPerPassType(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		passes  []gitContextPass
+		calls   int
+		wantErr bool
+	}{
+		// Object detection, then transfer, then the metadata pass, its retry,
+		// and the state pass: churn that outlasts the retry on a mutable pass
+		// is still not a failure.
+		"metadata pass tolerates exhausted churn": {
+			passes: []gitContextPass{{}, {}, {code: 24}, {code: 24}, {}},
+			calls:  5,
+		},
+		"state pass tolerates exhausted churn": {
+			passes: []gitContextPass{{}, {}, {}, {code: 24}, {code: 24}},
+			calls:  5,
+		},
+		"object detection fails on exhausted churn": {
+			passes:  []gitContextPass{{code: 24}, {code: 24}},
+			calls:   2,
+			wantErr: true,
+		},
+		"object transfer fails on exhausted churn": {
+			passes:  []gitContextPass{{}, {code: 24}, {code: 24}},
+			calls:   3,
+			wantErr: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			r := &gitContextRunner{passes: tc.passes}
+			err := gitContextSyncer(r).PushGitContext(t.Context(),
+				GitContext{CommonDir: testCommonDir, GitDir: testCommonDir}, "")
+			switch {
+			case tc.wantErr && err == nil:
+				t.Fatal("PushGitContext accepted an object pass whose churn outlasted its retry")
+			case tc.wantErr:
+				if code, ok := ExitCode(err); !ok || code != 24 {
+					t.Errorf("ExitCode = (%d, %v), want (24, true): callers classify on the wrapped *RsyncError", code, ok)
+				}
+			case err != nil:
+				t.Fatalf("PushGitContext: %v", err)
+			}
+			if r.calls != tc.calls {
+				t.Errorf("rsync invocations = %d, want %d", r.calls, tc.calls)
+			}
+		})
+	}
+}
+
+// PV-T3-003 with finding 4's policy: an object pass churning past its retry is
+// fatal for the workspace and merely a degradation for the reference, because a
+// reference failure may never cost the caller an exit status, a warning or a
+// byte of standard error (FR-029, D-006).
+func TestGitContextReferenceObjectChurnDegradesInsteadOfFailing(t *testing.T) {
+	t.Parallel()
+
+	r := newGitContextRecorder()
+	// The reference's detection pass and its single retry both churn.
+	r.codes[1], r.codes[2] = 24, 24
+	if err := r.syncer().PushGitContext(t.Context(),
+		GitContext{CommonDir: testCommonDir, GitDir: testCommonDir}, testReference); err != nil {
+		t.Fatalf("PushGitContext returned %v; a reference failure must never reach the caller", err)
+	}
+	for _, argv := range r.calls {
+		if argvHas(argv, "--link-dest="+testReference+"/objects") {
+			t.Errorf("a pass still links against the failed reference: %v", argv)
+		}
+	}
+	for _, event := range r.events {
+		if event == "remove /wt/.git: objects" {
+			t.Error("the D-005 pre-removal ran after the reference pass failed")
+		}
+	}
+}

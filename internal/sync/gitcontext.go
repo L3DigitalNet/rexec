@@ -546,7 +546,7 @@ func (s *Syncer) PushGitContext(ctx context.Context, gc GitContext, reference st
 			p.filters,
 			p.deleteExcluded,
 		)
-		if _, err := s.runGitContextPass(ctx, argv, s.Stderr); err != nil {
+		if _, err := s.runGitContextPass(ctx, argv, s.Stderr, gitContextMutablePass); err != nil {
 			return err
 		}
 	}
@@ -633,7 +633,7 @@ func (s *Syncer) materializeReferenceObjects(ctx context.Context, objectSource, 
 func (s *Syncer) pushGitContextObjects(ctx context.Context, objectSource, dest, linkDest string, stderr io.Writer) error {
 	detect := BuildGitContextObjectArgs(
 		s.rsyncPath(), objectSource, remoteSpec(s.Host, withTrailingSlash(dest)), s.RemoteShell, "", true)
-	itemized, err := s.runGitContextPass(ctx, detect, stderr)
+	itemized, err := s.runGitContextPass(ctx, detect, stderr, gitContextObjectPass)
 	if err != nil {
 		return err
 	}
@@ -644,7 +644,7 @@ func (s *Syncer) pushGitContextObjects(ctx context.Context, objectSource, dest, 
 	}
 	argv := BuildGitContextObjectArgs(
 		s.rsyncPath(), objectSource, remoteSpec(s.Host, withTrailingSlash(dest)), s.RemoteShell, linkDest, false)
-	_, err = s.runGitContextPass(ctx, argv, stderr)
+	_, err = s.runGitContextPass(ctx, argv, stderr, gitContextObjectPass)
 	return err
 }
 
@@ -695,15 +695,32 @@ func (s *Syncer) removeGitContextEntries(ctx context.Context, root string, rels 
 	return nil
 }
 
+// gitContextPassKind selects the exit-24 policy a pass runs under. The two
+// kinds are not interchangeable and the distinction is a correctness one, not a
+// tidiness one — see the exit-24 handling in [Syncer.runGitContextPass].
+type gitContextPassKind int
+
+const (
+	// gitContextMutablePass carries refs, `packed-refs`, `shallow`, HEAD and
+	// the index: files whose disappearance mid-transfer is an ordinary local
+	// Git operation and cannot make the remote context wrong about any
+	// revision the caller can name.
+	gitContextMutablePass gitContextPassKind = iota
+
+	// gitContextObjectPass carries the object store, where a vanished file is
+	// a missing object rather than a deleted name.
+	gitContextObjectPass
+)
+
 // runGitContextPass runs one git-context rsync invocation and returns its
-// standard output, applying the churn retry and exit-status discipline every
-// pass of this transfer shares.
+// standard output, applying the churn retry and exit-status discipline of the
+// given pass kind.
 //
 // stderr receives rsync's diagnostics as they stream; it is the caller's choice
 // and not Syncer.Stderr, because a pass whose failure the caller swallows must
 // not reach the user's terminal (see [Syncer.materializeReferenceObjects]).
 // The bounded tail quoted in the returned error is kept either way.
-func (s *Syncer) runGitContextPass(ctx context.Context, argv []string, stderr io.Writer) (string, error) {
+func (s *Syncer) runGitContextPass(ctx context.Context, argv []string, stderr io.Writer, kind gitContextPassKind) (string, error) {
 	// gitContextRetries bounds the churn retry to a single extra attempt:
 	// one retry is enough to rebuild a file list without the vanished ref,
 	// and looping further would let a repository under continuous ref
@@ -723,15 +740,32 @@ func (s *Syncer) runGitContextPass(ctx context.Context, argv []string, stderr io
 		// the metadata pass's allow-list and refs are mutable: `git branch -d`,
 		// a stash, `git worktree remove`, or a background fetch can delete one
 		// between rsync's file list and the transfer, which is precisely
-		// what 24 reports. The object store churns the same way under a
-		// concurrent `git gc`, which repacks and then prunes loose objects.
-		// Failing the pass on it killed unrelated remote
+		// what 24 reports. Failing the pass on it killed unrelated remote
 		// gates at rexec exit 22 (Finding 2 of
 		// docs/reviews/2026-08-26-rexec-fleet-usage-review.md). One retry is
-		// attempted so the rebuilt file list can also --delete the now-absent ref from the worker; if the
-		// retry churns again the pass is accepted, because a ref that no
-		// longer exists locally cannot make the remote context wrong about
-		// any revision the caller can name.
+		// attempted so the rebuilt file list can also --delete the now-absent ref from the worker.
+		//
+		// Whether an exhausted retry may then be *accepted* depends on which
+		// pass churned, and only the mutable pass's tolerance is sound. A ref,
+		// HEAD or index entry that no longer exists locally cannot make the
+		// remote context wrong about any revision the caller can name — the
+		// vanished name is simply gone on both sides, and cmd/rexec's HEAD
+		// re-read and remote `rev-parse` proof still bound what the worker may
+		// report.
+		//
+		// The object store also churns — a concurrent `git gc` repacks and then
+		// prunes loose objects — but there the same tolerance is unsound
+		// (2026-08-31 Codex review, finding 4). A reachable loose object can
+		// vanish after the second file list while the pack that replaced it is
+		// absent from that list, leaving the context missing an object the
+		// caller's own HEAD needs. Nothing downstream catches it: the
+		// consistency proof compares HEAD *text* and need not read the commit
+		// object, so an incomplete store would be declared ready and the
+		// requested Git command would fail with a missing object. An object
+		// pass whose retry churns again therefore fails, which for a workspace
+		// pass fails the invocation before the command starts and for a
+		// reference pass degrades to a private object store
+		// ([Syncer.materializeReferenceObjects]) — both fail-closed outcomes.
 		//
 		// Exit 23 stays fatal here. The mirror's convergence loop can tell
 		// churn from a standing defect by re-running an itemized pass; this
@@ -743,7 +777,9 @@ func (s *Syncer) runGitContextPass(ctx context.Context, argv []string, stderr io
 			if attempt < gitContextRetries {
 				continue
 			}
-			return out, nil
+			if kind == gitContextMutablePass {
+				return out, nil
+			}
 		}
 		rerr := &RsyncError{Argv: argv, Code: code}
 		if diag := tail.highlights(); diag != "" {
