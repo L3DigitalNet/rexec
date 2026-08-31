@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -119,7 +120,7 @@ func materialize(t *testing.T, local, remote string, gc GitContext) {
 	if _, err := s.Converge(t.Context()); err != nil {
 		t.Fatalf("Converge: %v", err)
 	}
-	if err := s.PushGitContext(t.Context(), gc); err != nil {
+	if err := s.PushGitContext(t.Context(), gc, ""); err != nil {
 		t.Fatalf("PushGitContext: %v", err)
 	}
 	writeFile(t, filepath.Join(s.GitContextDest(), "config"), RemoteGitConfig(gc.ObjectFormat))
@@ -179,7 +180,7 @@ func TestIntegrationGitContextWithholdsConfigAndHooks(t *testing.T) {
 		t.Fatalf("BuildRootExcludes: %v", err)
 	}
 	s := &Syncer{LocalRoot: local, RemoteWorktree: remote, Excludes: excludes, Stderr: os.Stderr}
-	if err := s.PushGitContext(t.Context(), gc); err != nil {
+	if err := s.PushGitContext(t.Context(), gc, ""); err != nil {
 		t.Fatalf("PushGitContext: %v", err)
 	}
 
@@ -468,7 +469,7 @@ func TestPushGitContextRefusesAnUnusableMirrorRoot(t *testing.T) {
 			// failed to fire would surface as a start failure rather than as a
 			// silent pass.
 			s := &Syncer{RemoteWorktree: root, RsyncPath: "rexec-rsync-must-never-run"}
-			if err := s.PushGitContext(t.Context(), GitContext{CommonDir: t.TempDir(), GitDir: t.TempDir()}); err == nil {
+			if err := s.PushGitContext(t.Context(), GitContext{CommonDir: t.TempDir(), GitDir: t.TempDir()}, ""); err == nil {
 				t.Fatalf("PushGitContext accepted mirror root %q", root)
 			}
 		})
@@ -520,14 +521,14 @@ func TestPushGitContextAbsorbsVanishedRefs(t *testing.T) {
 	t.Parallel()
 
 	const vanished = "file has vanished: \"/repo/.git/refs/heads/topic\"\n"
-	// Three scripted results: the object pass churns, its single retry
-	// succeeds, and the state pass follows.
-	r := &gitContextRunner{passes: []gitContextPass{{code: 24, stderr: vanished}, {}, {}}}
-	if err := gitContextSyncer(r).PushGitContext(t.Context(), GitContext{CommonDir: "/repo/.git", GitDir: "/repo/.git"}); err != nil {
+	// Five scripted results: the object pass's detection and transfer, then the
+	// mutable-metadata pass churning, its single retry, and the state pass.
+	r := &gitContextRunner{passes: []gitContextPass{{}, {}, {code: 24, stderr: vanished}, {}, {}}}
+	if err := gitContextSyncer(r).PushGitContext(t.Context(), GitContext{CommonDir: "/repo/.git", GitDir: "/repo/.git"}, ""); err != nil {
 		t.Fatalf("PushGitContext: %v", err)
 	}
-	if r.calls != 3 {
-		t.Errorf("rsync invocations = %d, want 3 (object pass, its retry, state pass)", r.calls)
+	if r.calls != 5 {
+		t.Errorf("rsync invocations = %d, want 5 (object detection and transfer, metadata pass, its retry, state pass)", r.calls)
 	}
 }
 
@@ -536,12 +537,12 @@ func TestPushGitContextAbsorbsVanishedRefs(t *testing.T) {
 func TestPushGitContextAbsorbsRepeatedVanishedRefs(t *testing.T) {
 	t.Parallel()
 
-	r := &gitContextRunner{passes: []gitContextPass{{code: 24}, {code: 24}, {}}}
-	if err := gitContextSyncer(r).PushGitContext(t.Context(), GitContext{CommonDir: "/repo/.git", GitDir: "/repo/.git"}); err != nil {
+	r := &gitContextRunner{passes: []gitContextPass{{}, {}, {code: 24}, {code: 24}, {}}}
+	if err := gitContextSyncer(r).PushGitContext(t.Context(), GitContext{CommonDir: "/repo/.git", GitDir: "/repo/.git"}, ""); err != nil {
 		t.Fatalf("PushGitContext: %v", err)
 	}
-	if r.calls != 3 {
-		t.Errorf("rsync invocations = %d, want 3 (object pass, its retry, state pass)", r.calls)
+	if r.calls != 5 {
+		t.Errorf("rsync invocations = %d, want 5 (object detection and transfer, metadata pass, its retry, state pass)", r.calls)
 	}
 }
 
@@ -552,7 +553,7 @@ func TestPushGitContextReportsRealFailures(t *testing.T) {
 		code:   23,
 		stderr: "rsync: [sender] send_files failed to open \"/repo/.git/objects/ab/cd\": Permission denied (13)\n",
 	}}}
-	err := gitContextSyncer(r).PushGitContext(t.Context(), GitContext{CommonDir: "/repo/.git", GitDir: "/repo/.git"})
+	err := gitContextSyncer(r).PushGitContext(t.Context(), GitContext{CommonDir: "/repo/.git", GitDir: "/repo/.git"}, "")
 	if err == nil {
 		t.Fatal("PushGitContext accepted exit 23")
 	}
@@ -574,7 +575,7 @@ func TestPushGitContextErrorQuotesTheVanishedLineBeforeArgv(t *testing.T) {
 
 	const vanished = "file has vanished: \"/repo/.git/refs/heads/topic\""
 	r := &gitContextRunner{passes: []gitContextPass{{code: 12, stderr: vanished + "\nrsync: connection unexpectedly closed\n"}}}
-	err := gitContextSyncer(r).PushGitContext(t.Context(), GitContext{CommonDir: "/repo/.git", GitDir: "/repo/.git"})
+	err := gitContextSyncer(r).PushGitContext(t.Context(), GitContext{CommonDir: "/repo/.git", GitDir: "/repo/.git"}, "")
 	if err == nil {
 		t.Fatal("PushGitContext accepted exit 12")
 	}
@@ -582,7 +583,7 @@ func TestPushGitContextErrorQuotesTheVanishedLineBeforeArgv(t *testing.T) {
 	if !strings.Contains(msg, vanished) {
 		t.Fatalf("error %q does not quote the vanished-file line", msg)
 	}
-	if strings.Index(msg, vanished) > strings.Index(msg, "--include=") {
+	if strings.Index(msg, vanished) > strings.Index(msg, " -- ") {
 		t.Errorf("error %q places the diagnostic after the argv", msg)
 	}
 }
@@ -621,4 +622,384 @@ func TestGitContextCanonicalizesSymlinkedRepositoryPaths(t *testing.T) {
 	if resolved, err := filepath.EvalSymlinks(real.CommonDir); err != nil || resolved != real.CommonDir {
 		t.Errorf("CommonDir %q is not symlink-free (EvalSymlinks = %q, err %v)", real.CommonDir, resolved, err)
 	}
+}
+
+// gitContextRecorder scripts rsync results while recording every argv and every
+// removal, in invocation order, so a test can assert on the *sequence* of
+// passes rather than only on their contents. Ordering is what several FR-029
+// properties reduce to: the reference must be materialized before the workspace
+// links against it, and each object pass must detect, then unlink, then
+// transfer.
+type gitContextRecorder struct {
+	stdout map[int]string // 1-based invocation index -> itemized output
+	codes  map[int]int    // 1-based invocation index -> exit status
+	calls  [][]string
+	events []string // "rsync <dest>" and "remove <root>: <paths>", in order
+	removals
+}
+
+type removals struct {
+	roots []string
+	paths [][]string
+	fail  error
+}
+
+func (r *gitContextRecorder) run(_ context.Context, c exec.Cmd) (string, int, error) {
+	r.calls = append(r.calls, c.Argv)
+	r.events = append(r.events, "rsync "+c.Argv[len(c.Argv)-1])
+	n := len(r.calls)
+	return r.stdout[n], r.codes[n], nil
+}
+
+func (r *gitContextRecorder) remove(_ context.Context, root string, rels []string) error {
+	if r.fail != nil {
+		return r.fail
+	}
+	r.roots = append(r.roots, root)
+	r.paths = append(r.paths, rels)
+	r.events = append(r.events, "remove "+root+": "+strings.Join(rels, ","))
+	return nil
+}
+
+func (r *gitContextRecorder) syncer() *Syncer {
+	return &Syncer{
+		Host:           "worker",
+		RemoteWorktree: "/wt",
+		Stderr:         io.Discard,
+		Run:            r.run,
+		RemoveRemote:   r.remove,
+		RsyncPath:      "rsync",
+	}
+}
+
+func newGitContextRecorder() *gitContextRecorder {
+	return &gitContextRecorder{stdout: map[int]string{}, codes: map[int]int{}}
+}
+
+const (
+	testCommonDir = "/repo/.git"
+	testReference = "/ws/git-context-8a1f05dddf7b/context"
+)
+
+func argvHas(argv []string, want string) bool { return slices.Contains(argv, want) }
+
+// PV-T3-001, PV-T3-005, PV-T3-006, PV-T3-008: the pass structure, the link
+// argument, the comparator split between the object passes and the released
+// passes, and the guard against in-place write semantics.
+func TestGitContextArgsLinkTheWorkspaceAgainstTheReference(t *testing.T) {
+	t.Parallel()
+
+	r := newGitContextRecorder()
+	if err := r.syncer().PushGitContext(t.Context(),
+		GitContext{CommonDir: testCommonDir, GitDir: testCommonDir}, testReference); err != nil {
+		t.Fatalf("PushGitContext: %v", err)
+	}
+
+	// Reference detection and transfer, the workspace's `objects` pre-removal,
+	// the workspace detection and transfer, then the two released passes.
+	want := []string{
+		"rsync worker:" + testReference + "/objects/",
+		"rsync worker:" + testReference + "/objects/",
+		"remove /wt/.git: objects",
+		"rsync worker:/wt/.git/objects/",
+		"rsync worker:/wt/.git/objects/",
+		"rsync worker:/wt/.git/",
+		"rsync worker:/wt/.git/",
+	}
+	if !slices.Equal(r.events, want) {
+		t.Fatalf("pass sequence =\n%s\nwant\n%s", strings.Join(r.events, "\n"), strings.Join(want, "\n"))
+	}
+
+	linked := r.calls[3]
+	if !argvHas(linked, "--link-dest="+testReference+"/objects") {
+		t.Errorf("workspace object pass %v carries no --link-dest at the reference's objects directory", linked)
+	}
+	if argvHas(r.calls[2], "--link-dest="+testReference+"/objects") {
+		t.Error("the detection pass carries --link-dest; it must compare against the destination, not the reference")
+	}
+	for _, i := range []int{0, 1} {
+		if argvHas(r.calls[i], "--link-dest="+testReference+"/objects") {
+			t.Errorf("reference pass %d links against itself: %v", i, r.calls[i])
+		}
+	}
+
+	// The comparator split: content comparison and no `-t` on the object
+	// passes, the released mode flags and no --checksum on the passes that
+	// carry mutable metadata and per-checkout state.
+	for _, i := range []int{0, 1, 2, 3} {
+		if !argvHas(r.calls[i], "--checksum") {
+			t.Errorf("object pass %d does not compare content: %v", i, r.calls[i])
+		}
+		if !argvHas(r.calls[i], gitContextObjectModeFlags) || argvHas(r.calls[i], modeFlags) {
+			t.Errorf("object pass %d does not carry %q without -t: %v", i, gitContextObjectModeFlags, r.calls[i])
+		}
+	}
+	for _, i := range []int{4, 5} {
+		if argvHas(r.calls[i], "--checksum") {
+			t.Errorf("released pass %d gained --checksum: %v", i, r.calls[i])
+		}
+		if !argvHas(r.calls[i], modeFlags) {
+			t.Errorf("released pass %d lost the released mode flags: %v", i, r.calls[i])
+		}
+		for _, arg := range r.calls[i] {
+			if strings.HasPrefix(arg, "--link-dest") {
+				t.Errorf("released pass %d links a mutable file: %v", i, r.calls[i])
+			}
+		}
+	}
+
+	// D-007: the shared-object tolerance depends on rsync writing a temporary
+	// file and renaming it, so a reader sees a whole file or none.
+	for _, argv := range r.calls {
+		for _, forbidden := range []string{"--inplace", "--append", "--append-verify"} {
+			if argvHas(argv, forbidden) {
+				t.Errorf("argv %v carries %s, which rewrites a shared inode in place", argv, forbidden)
+			}
+		}
+	}
+}
+
+// PV-T3-008: nothing but the object store is ever addressed to the reference,
+// and the released allow-list still governs what the workspace context holds.
+func TestGitContextObjectsOnlyReachTheReference(t *testing.T) {
+	t.Parallel()
+
+	r := newGitContextRecorder()
+	if err := r.syncer().PushGitContext(t.Context(),
+		GitContext{CommonDir: testCommonDir, GitDir: "/repo/.git/worktrees/leg"}, testReference); err != nil {
+		t.Fatalf("PushGitContext: %v", err)
+	}
+	for i, argv := range r.calls {
+		source, dest := argv[len(argv)-2], argv[len(argv)-1]
+		if !strings.Contains(dest, testReference) {
+			continue
+		}
+		if source != testCommonDir+"/objects/" {
+			t.Errorf("pass %d addresses the reference from %q, not the object store", i, source)
+		}
+		if dest != "worker:"+testReference+"/objects/" {
+			t.Errorf("pass %d writes %q inside the reference, which holds objects and nothing else", i, dest)
+		}
+	}
+	// The metadata pass keeps the allow-list and its deletion authority, with
+	// the object store protected from it rather than excluded from protection.
+	metadata := r.calls[4]
+	for _, want := range []string{"--delete", "--delete-excluded", "--filter=P /objects/***",
+		"--include=/refs/***", "--include=/packed-refs", "--include=/shallow", "--exclude=*"} {
+		if !argvHas(metadata, want) {
+			t.Errorf("metadata pass %v is missing %q", metadata, want)
+		}
+	}
+	if argvHas(metadata, "--include=/objects/***") {
+		t.Error("the metadata pass still carries the object store; objects must move only in the object pass")
+	}
+}
+
+// PV-T3-003, PV-T3-004: a reference failure is silent and withdraws exactly two
+// things — the link argument and the D-005 pre-removal — leaving the object
+// pass's content-and-mode detection and repair in force.
+func TestGitContextDegradesSilentlyWithoutTheReference(t *testing.T) {
+	t.Parallel()
+
+	linkedRun := newGitContextRecorder()
+	if err := linkedRun.syncer().PushGitContext(t.Context(),
+		GitContext{CommonDir: testCommonDir, GitDir: testCommonDir}, testReference); err != nil {
+		t.Fatalf("linked PushGitContext: %v", err)
+	}
+
+	for name, degraded := range map[string]*gitContextRecorder{
+		"no reference supplied": newGitContextRecorder(),
+		"reference pass failed": func() *gitContextRecorder {
+			r := newGitContextRecorder()
+			r.codes[2] = 23
+			return r
+		}(),
+		"pre-removal failed": func() *gitContextRecorder {
+			r := newGitContextRecorder()
+			r.fail = errors.New("worker refused the removal")
+			return r
+		}(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			reference := testReference
+			if name == "no reference supplied" {
+				reference = ""
+			}
+			if err := degraded.syncer().PushGitContext(t.Context(),
+				GitContext{CommonDir: testCommonDir, GitDir: testCommonDir}, reference); err != nil {
+				t.Fatalf("PushGitContext returned %v; a reference failure must never reach the caller", err)
+			}
+			// Only the workspace's own passes are compared: the reference's
+			// passes are what may legitimately be missing or failed.
+			workspacePasses := degraded.calls[len(degraded.calls)-4:]
+			linked := linkedRun.calls[2:]
+			for i := range workspacePasses {
+				got, want := workspacePasses[i], linked[i]
+				want = slices.DeleteFunc(slices.Clone(want), func(arg string) bool {
+					return strings.HasPrefix(arg, "--link-dest=")
+				})
+				if !slices.Equal(got, want) {
+					t.Errorf("degraded workspace pass %d =\n%v\nwant (linked argv minus --link-dest)\n%v", i, got, want)
+				}
+			}
+			for _, event := range degraded.events {
+				if event == "remove /wt/.git: objects" {
+					t.Error("the D-005 pre-removal ran without a usable reference; that forces a full re-transfer")
+				}
+			}
+		})
+	}
+}
+
+// PV-T3-007: the repair is detect, then unlink exactly the entries whose
+// content or mode differs, then transfer — in the reference and in the
+// workspace alike, and never by adjusting an existing entry in place.
+func TestGitContextRepairUnlinksMismatchingEntries(t *testing.T) {
+	t.Parallel()
+
+	// One content difference (`c`), one permission difference (`p`), one entry
+	// that only differs in modification time, and one that does not exist at
+	// the destination yet. Only the first two may be unlinked: a mtime-only
+	// difference is deliberately not a repair trigger, and a missing entry has
+	// nothing to unlink.
+	const itemized = `>f.st...... pack/damaged.pack
+>f...p..... pack/unreadable.pack
+>f..t...... pack/touched.pack
+>f+++++++++ pack/new.pack
+*deleting   pack/gone.pack
+`
+	r := newGitContextRecorder()
+	r.stdout[1] = itemized
+	r.stdout[3] = itemized
+	if err := r.syncer().PushGitContext(t.Context(),
+		GitContext{CommonDir: testCommonDir, GitDir: testCommonDir}, testReference); err != nil {
+		t.Fatalf("PushGitContext: %v", err)
+	}
+
+	want := []string{
+		"rsync worker:" + testReference + "/objects/",
+		"remove " + testReference + "/objects: pack/damaged.pack,pack/unreadable.pack",
+		"rsync worker:" + testReference + "/objects/",
+		"remove /wt/.git: objects",
+		"rsync worker:/wt/.git/objects/",
+		"remove /wt/.git/objects: pack/damaged.pack,pack/unreadable.pack",
+		"rsync worker:/wt/.git/objects/",
+		"rsync worker:/wt/.git/",
+		"rsync worker:/wt/.git/",
+	}
+	if !slices.Equal(r.events, want) {
+		t.Fatalf("repair sequence =\n%s\nwant\n%s", strings.Join(r.events, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// PV-T3-007: the unlink may name only paths inside the object pass's own
+// destination, whatever an itemized line claims.
+func TestGitContextRepairRefusesAPathOutsideTheObjectStore(t *testing.T) {
+	t.Parallel()
+
+	r := newGitContextRecorder()
+	r.stdout[1] = ">f.st...... ../../../etc/shadow\n"
+	err := r.syncer().PushGitContext(t.Context(),
+		GitContext{CommonDir: testCommonDir, GitDir: testCommonDir}, "")
+	if err == nil {
+		t.Fatal("PushGitContext accepted a repair path outside the object store")
+	}
+	if len(r.roots) != 0 {
+		t.Errorf("removal was issued for %v; containment must be proven before the round trip", r.paths)
+	}
+}
+
+func TestGitContextRepairPathsSelectsContentAndModeDifferences(t *testing.T) {
+	t.Parallel()
+
+	got := gitContextRepairPaths(`>f.st...... a/content
+>f...p..... b/mode
+>fcstp..... c/both
+>f..t...... d/time-only
+>f.....og.. e/ownership-only
+>f+++++++++ f/new
+cd+++++++++ g/dir
+*deleting   h/gone
+`)
+	want := []string{"a/content", "b/mode", "c/both"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("gitContextRepairPaths = %v, want %v", got, want)
+	}
+}
+
+// The linked pass against the real rsync: an object materialized into the
+// reference must arrive in the workspace as a hardlink to it, and the context
+// must still be complete. The unit tests above pin the argv; only the system
+// rsync can prove that the argv actually shares an inode.
+func TestIntegrationGitContextSharesObjectsWithTheReference(t *testing.T) {
+	local, _ := gitFixture(t)
+	base := t.TempDir()
+	remote := filepath.Join(base, "worktree")
+	reference := filepath.Join(base, "git-context-ref", "context")
+	for _, dir := range []string{remote, reference} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatalf("create %s: %v", dir, err)
+		}
+	}
+
+	gc, err := DiscoverGitContext(t.Context(), local)
+	if err != nil {
+		t.Fatalf("DiscoverGitContext: %v", err)
+	}
+	s := &Syncer{LocalRoot: local, RemoteWorktree: remote, Stderr: os.Stderr}
+	if err := s.PushGitContext(t.Context(), gc, reference); err != nil {
+		t.Fatalf("PushGitContext: %v", err)
+	}
+
+	var shared, checked int
+	objects := filepath.Join(s.GitContextDest(), "objects")
+	if err := filepath.WalkDir(objects, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		checked++
+		rel, err := filepath.Rel(objects, p)
+		if err != nil {
+			return err
+		}
+		if sameFile(t, p, filepath.Join(reference, "objects", rel)) {
+			shared++
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk %s: %v", objects, err)
+	}
+	if checked == 0 {
+		t.Fatal("no object files were materialized")
+	}
+	if shared != checked {
+		t.Errorf("%d of %d object files share an inode with the reference", shared, checked)
+	}
+
+	// Refs are mutable and must stay private: a shared ref would export one
+	// workspace's `git update-ref` to every sibling of the repository.
+	head := filepath.Join(s.GitContextDest(), "refs", "heads", "main")
+	if sameFile(t, head, filepath.Join(reference, "refs", "heads", "main")) {
+		t.Error("refs/heads/main is shared with the reference")
+	}
+	mustNotExist(t, filepath.Join(reference, "refs"))
+	mustNotExist(t, filepath.Join(reference, "HEAD"))
+	mustExist(t, filepath.Join(s.GitContextDest(), "HEAD"))
+	mustExist(t, filepath.Join(s.GitContextDest(), "refs", "heads", "main"))
+}
+
+// sameFile reports whether both paths name one inode; a missing path is
+// reported as unshared rather than as a failure, since several callers assert
+// exactly that.
+func sameFile(t *testing.T, a, b string) bool {
+	t.Helper()
+	ai, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	bi, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(ai, bi)
 }

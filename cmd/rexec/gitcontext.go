@@ -5,10 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path"
 	"strings"
 
 	"github.com/L3DigitalNet/remote-execution/internal/remote"
 	"github.com/L3DigitalNet/remote-execution/internal/sync"
+	"github.com/L3DigitalNet/remote-execution/internal/worker"
+	"github.com/L3DigitalNet/remote-execution/internal/workspace"
 )
 
 // The `[sync].git_context` opt-in, client side (issue #6).
@@ -86,7 +90,16 @@ func (rc *runContext) materializeGitContext(ctx context.Context, syncer *sync.Sy
 	slog.Info("materializing git context",
 		"git_dir", gc.GitDir, "common_dir", gc.CommonDir, "head", gc.Head, "dest", syncer.GitContextDest())
 
-	if err := syncer.PushGitContext(ctx, gc); err != nil {
+	// Cross-file contract with [sync.Syncer.PushGitContext]: its object pass is
+	// addressed at `{dest}/objects` and rsync creates only the final component
+	// of a destination path, so the context directory must exist before the
+	// transfer starts. It used to be created implicitly by the released
+	// combined pass, which was addressed one level higher.
+	if err := rc.client.EnsureDirs(ctx, syncer.GitContextDest()); err != nil {
+		return err
+	}
+
+	if err := syncer.PushGitContext(ctx, gc, rc.gitContextReference(ctx, gc, worktree)); err != nil {
 		return err
 	}
 
@@ -121,6 +134,66 @@ func (rc *runContext) materializeGitContext(ctx context.Context, syncer *sync.Sy
 	slog.Info("git context ready", "head", probe.head, "worktree", worktree)
 	return nil
 }
+
+// gitContextReference bootstraps this repository's shared object-store
+// reference and returns the absolute remote path of its `context` directory, or
+// "" when the invocation must materialize a private object store (FR-029).
+//
+// The reference is an ordinary workspaces-root entry: a directory named by
+// [workspace.ReferenceID] holding `context/objects` and a `last-used` stamp,
+// and nothing else. Bootstrapping it is therefore a *call* to the same
+// [remote.Client.EnsureWorkspace] that bootstraps a workspace, which is what
+// keeps the stamp identical to a workspace's — refreshed on every
+// materialization, so `reclaim` dates the reference by its `stamp` signal
+// rather than by a subtree scan and removes it as an ordinary idle entry when
+// it stops being used. That is the whole of the reference's lifecycle: there is
+// no collector, no interlock and no schema.
+//
+// Every failure here returns "" after a log line and never reaches the caller.
+// Sharing is an optimization; losing it costs disk on the worker and nothing
+// else, while failing the invocation over it would turn an optimization into a
+// correctness precondition (D-006).
+//
+// The workspaces root is derived from the worker-reported worktree
+// (`{workspaces}/{workspace-id}/worktree`, as workerPaths in run.go builds it)
+// rather than threaded down separately, so the reference can only ever be
+// created as a sibling of the workspace being materialized.
+func (rc *runContext) gitContextReference(ctx context.Context, gc sync.GitContext, worktree string) string {
+	host, err := os.Hostname()
+	if err != nil {
+		slog.Info("git context object sharing unavailable: local hostname unknown", "error", err)
+		return ""
+	}
+	workspaces := path.Dir(path.Dir(worktree))
+	if !path.IsAbs(workspaces) || path.Clean(workspaces) != workspaces || workspaces == "/" {
+		slog.Info("git context object sharing unavailable: unusable workspaces root", "workspaces", workspaces)
+		return ""
+	}
+	// WorkspacePath applies the worker's own segment grammar, so a reference
+	// name that could not be created remotely is refused here rather than
+	// producing a failing control operation.
+	reference, err := worker.Layout{Workspaces: workspaces}.WorkspacePath(workspace.ReferenceID(host, gc.CommonDir))
+	if err != nil {
+		slog.Info("git context object sharing unavailable: reference identity rejected", "error", err)
+		return ""
+	}
+	contextDir := path.Join(reference, gitContextReferenceDirName)
+	if err := rc.client.EnsureWorkspace(ctx, reference, contextDir); err != nil {
+		slog.Info("git context object sharing unavailable: reference could not be prepared",
+			"reference", reference, "error", err)
+		return ""
+	}
+	slog.Info("git context reference ready", "reference", contextDir)
+	return contextDir
+}
+
+// gitContextReferenceDirName is the one directory a context reference holds.
+// Its `objects` child is the shared object store and is the only thing ever
+// written under a reference: no ref, `packed-refs`, `shallow`, HEAD, index or
+// generated config may be materialized here, because those are mutable or
+// per-checkout and sharing them would export one workspace's Git state to its
+// siblings (FR-029, D-011).
+const gitContextReferenceDirName = "context"
 
 // probeGitContext runs [gitContextScript] and parses its report.
 //

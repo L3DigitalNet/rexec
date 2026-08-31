@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 
 	"github.com/L3DigitalNet/remote-execution/internal/exec"
+	"github.com/L3DigitalNet/remote-execution/internal/safety"
 	"github.com/L3DigitalNet/remote-execution/internal/workspace"
 )
 
@@ -80,21 +83,38 @@ const (
 	UnbornHead = "unborn"
 )
 
-// gitContextObjectFilters is the allow-list for the pass that carries history.
+// gitContextMetadataFilters is the allow-list for the pass that carries the
+// mutable metadata: refs, `packed-refs` and `shallow`.
 //
-// `/objects/***` matches the directory and everything below it; the leading
-// slash anchors each rule at the transfer root so a `refs` directory nested
-// inside the object store cannot be matched by accident. `packed-refs` and
-// `shallow` are files rather than directories and are absent from most
-// repositories, which costs nothing: rsync ignores an include that matches no
-// source path.
+// The leading slash anchors each rule at the transfer root so a `refs`
+// directory nested inside the object store cannot be matched by accident.
+// `packed-refs` and `shallow` are files rather than directories and are absent
+// from most repositories, which costs nothing: rsync ignores an include that
+// matches no source path.
 //
 // `shallow` is present because a shallow clone's history ends at the grafted
 // boundary. Without it the remote repository would advertise commits whose
 // parents are absent, and `git log` would fail with a missing-object error
 // instead of stopping at the same boundary the local checkout stops at.
-var gitContextObjectFilters = []string{
-	"--include=/objects/***",
+//
+// Objects deliberately do **not** travel here (FR-029, D-011): they have their
+// own pass, which is the only one that may share files across workspaces. This
+// pass keeps the released mode flags and comparator and is never given
+// `--link-dest`, so every ref, `packed-refs` and `shallow` stays a private
+// inode — a ref shared by hardlink would make one workspace's `git update-ref`,
+// branch deletion or `gc`-driven ref packing instantly visible in every sibling
+// workspace of the repository, which nothing in the specification authorizes or
+// discloses.
+//
+// The leading protect rule is what keeps this pass's `--delete-excluded`
+// sanitization compatible with that split. Deletion authority still lives here
+// — after both passes the context holds nothing the allow-list does not name —
+// but `objects` is now excluded from *this* pass, and without the protect rule
+// `--delete-excluded` would delete the whole object store on every
+// materialization and force a full re-transfer. It must precede the includes
+// and the trailing `--exclude=*`, because rsync applies the first matching rule.
+var gitContextMetadataFilters = []string{
+	"--filter=P /objects/***",
 	"--include=/refs/***",
 	"--include=/packed-refs",
 	"--include=/shallow",
@@ -260,6 +280,107 @@ func BuildGitContextArgs(rsyncPath, source, dest string, remoteShell, filters []
 	return argv
 }
 
+// GitContextObjectsDirName is the object store's directory name, both inside
+// the materialized context and inside the shared reference, where it is the
+// entire content of `{reference}/context`.
+//
+// Cross-file contract with cmd/rexec/gitcontext.go, which bootstraps
+// `{reference}/context` and its `last-used` stamp, and with the `--link-dest`
+// argument below: rsync resolves a link-dest candidate as
+// `{link-dest}/{path relative to the destination}`, so the reference's objects
+// directory and the workspace's objects directory must be the two transfer
+// roots for the paths to line up. Pointing either one a level higher silently
+// stops matching and degrades every workspace to a private copy.
+const GitContextObjectsDirName = "objects"
+
+// gitContextObjectModeFlags are [modeFlags] without `-t` (FR-029, D-008).
+//
+// Times are dropped because an object file at the destination may be a hardlink
+// shared with the context reference and with every sibling workspace of this
+// repository: a `utime` on it is an in-place write on state this invocation
+// does not own, reaching workspaces it is not materializing. `-p` is retained
+// so a *newly created* entry carries the source mode, which is safe precisely
+// because any mismatching entry is unlinked before the transfer runs and is
+// therefore re-created rather than adjusted in place.
+const gitContextObjectModeFlags = "-rlpD"
+
+// BuildGitContextObjectArgs returns the argv for one object-store pass.
+//
+// The object store is transferred as its own pass, addressed at the `objects`
+// directory on both ends, because that is the only granularity at which
+// `--link-dest` can hardlink object files without also hardlinking the mutable
+// metadata beside them (D-011).
+//
+// `--checksum` is the comparator, replacing rsync's default size-and-time
+// heuristic: FR-029 forbids treating a matching size and modification time as
+// proof that a destination object is intact, since an in-place write through
+// one workspace can damage a shared object without changing either. It also
+// makes the transfer decision content-based, which is why dropping `-t` from
+// [gitContextObjectModeFlags] causes no re-transfer churn.
+//
+// detect selects the dry run whose `--itemize-changes` report names the
+// destination entries to unlink. It deliberately carries no `--link-dest`: the
+// question that pass asks is whether the *destination* entry still matches its
+// source, and a link-dest candidate would answer about the reference instead.
+//
+// `--inplace`, `--append` and `--append-verify` are never emitted, here or
+// anywhere in this package. rsync's default write-a-temporary-then-rename
+// discipline is what makes concurrent materializations safe on a shared object
+// store: a reader either sees a complete file or does not see it, and a
+// replaced entry is a new inode rather than a partially rewritten shared one.
+func BuildGitContextObjectArgs(rsyncPath, source, dest string, remoteShell []string, linkDest string, detect bool) []string {
+	argv := make([]string, 0, 12)
+	argv = append(argv, rsyncPath, gitContextObjectModeFlags, "--delete", "--checksum", secludedArgs)
+	if rsh := remoteShellArg(remoteShell); rsh != "" {
+		argv = append(argv, "--rsh="+rsh)
+	}
+	if linkDest != "" {
+		argv = append(argv, "--link-dest="+linkDest)
+	}
+	if detect {
+		argv = append(argv, "--itemize-changes", "--dry-run")
+	}
+	argv = append(argv, "--", source, dest)
+	return argv
+}
+
+// gitContextRepairPaths returns the destination-relative paths an itemized dry
+// run reported as differing from their source in content or in mode.
+//
+// rsync's itemization is `YXcstpoguax path`: position 0 is the update type,
+// position 1 the file type, and the nine flags that follow name the attributes
+// that differ. `c` (or `s`, when a checksum comparison is not what decided it)
+// means the content differs and `p` means the permissions do; a file that does
+// not exist at the destination itemizes as `+++++++++` and needs no unlink,
+// which is why the flags are matched positively rather than by excluding `.`.
+//
+// Both content and mode are repair triggers because a shared pack made
+// unreadable is as broken as a truncated one, and mode cannot be corrected the
+// cheap way: a `chmod` on an object shared by hardlink reaches every workspace
+// naming that inode, including workspaces this invocation must not touch.
+func gitContextRepairPaths(itemized string) []string {
+	var paths []string
+	for line := range strings.SplitSeq(itemized, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if len(line) < 13 || line[11] != ' ' {
+			continue
+		}
+		if line[0] != '>' && line[0] != '<' && line[0] != 'c' {
+			continue
+		}
+		if line[1] != 'f' {
+			continue
+		}
+		if !strings.ContainsAny(line[2:11], "csp") {
+			continue
+		}
+		if rel := strings.TrimSpace(line[12:]); rel != "" {
+			paths = append(paths, rel)
+		}
+	}
+	return paths
+}
+
 // RemoteGitConfig renders the minimal configuration written into the
 // materialized context.
 //
@@ -286,22 +407,42 @@ func (s *Syncer) GitContextDest() string {
 
 // PushGitContext materializes gc under the remote mirror.
 //
-// The two passes are ordered and both are required. Pass one rebuilds the
-// destination from the common directory and, through --delete-excluded,
-// removes everything the allow-list does not name — including the HEAD, index
-// and config left by the previous invocation. Pass two then restores this
-// checkout's own HEAD and index. Reversing them would delete what pass two just
-// wrote; merging them is impossible, because the two sources are different
-// directories whenever the caller is in a `git worktree` checkout.
+// Four passes run in a fixed order and all of them are required:
 //
-// A ref deleted while pass one runs is absorbed rather than reported: see the
-// exit-24 handling below for why that is consistent and not a swallowed error.
+//  1. the reference object pass, transferring `objects/**` from the common
+//     directory into `{reference}/objects`, when a reference is supplied;
+//  2. the workspace object pass, transferring the same source into
+//     `{mirror}/.git/objects` with `--link-dest` at the reference's objects
+//     directory, so an object already materialized there arrives as a hardlink
+//     rather than as a transfer (FR-029);
+//  3. the mutable-metadata pass, which carries refs, `packed-refs` and
+//     `shallow` with the released flags and comparator and owns the
+//     `--delete-excluded` sanitization of the context as a whole;
+//  4. the state pass, which restores this checkout's own HEAD and index.
+//
+// Ordering is load bearing in both directions. The metadata pass must follow
+// the object passes and precede the state pass, because it deletes everything
+// the allow-list does not name — running it last would delete what the state
+// pass just wrote. Merging the metadata and state passes is impossible, because
+// the two sources are different directories whenever the caller is in a
+// `git worktree` checkout.
+//
+// reference is the absolute remote path of `{reference}/context`, already
+// bootstrapped by the caller, or "" to materialize without sharing. Failure
+// anywhere in the reference half is logged and swallowed: deduplication is an
+// optimization and never a correctness precondition, so it may cost sharing and
+// nothing else — never an exit status, a warning, or a byte of the resulting
+// context. The workspace half keeps exactly the released fail-closed behavior.
+//
+// A ref deleted while the metadata pass runs is absorbed rather than reported:
+// see the exit-24 handling in runGitContextPass for why that is consistent and
+// not a swallowed error.
 //
 // The config is deliberately not written here: the caller writes it remotely in
-// the same round trip that proves consistency, because pass one has just
-// deleted it and a context without it must never be left behind as if it were
-// usable.
-func (s *Syncer) PushGitContext(ctx context.Context, gc GitContext) error {
+// the same round trip that proves consistency, because the metadata pass has
+// just deleted it and a context without it must never be left behind as if it
+// were usable.
+func (s *Syncer) PushGitContext(ctx context.Context, gc GitContext, reference string) error {
 	// A misderived mirror root would hand --delete-excluded somewhere other than
 	// the context directory, and --delete-excluded removes everything the
 	// allow-list does not name. The mirror path is built from the
@@ -314,13 +455,32 @@ func (s *Syncer) PushGitContext(ctx context.Context, gc GitContext) error {
 		return fmt.Errorf("sync: refusing to materialize a Git context under %q, which is not a clean absolute mirror path", root)
 	}
 	dest := s.GitContextDest()
+	// The object pass is addressed at `{dest}/objects`, and rsync creates only
+	// the final component of a destination path, so `{dest}` must exist before
+	// it runs. Cross-file contract: cmd/rexec/gitcontext.go creates it with the
+	// same control operation that bootstraps the reference. Local mode has no
+	// control channel, so it creates the directory here — the same asymmetry
+	// [Syncer.removeFromMirror] and Pull already apply to a host-less Syncer.
+	if s.Host == "" {
+		if err := os.MkdirAll(dest, 0o750); err != nil {
+			return fmt.Errorf("sync: create the local Git context directory %q: %w", dest, err)
+		}
+	}
+	objectSource := withTrailingSlash(filepath.Join(gc.CommonDir, GitContextObjectsDirName))
+	workspaceObjects := path.Join(dest, GitContextObjectsDirName)
+
+	linkDest := s.materializeReferenceObjects(ctx, objectSource, reference, dest)
+
+	if err := s.pushGitContextObjects(ctx, objectSource, workspaceObjects, linkDest); err != nil {
+		return err
+	}
 
 	passes := []struct {
 		source         string
 		filters        []string
 		deleteExcluded bool
 	}{
-		{gc.CommonDir, gitContextObjectFilters, true},
+		{gc.CommonDir, gitContextMetadataFilters, true},
 		{gc.GitDir, gitContextStateFilters, false},
 	}
 	for _, p := range passes {
@@ -332,57 +492,191 @@ func (s *Syncer) PushGitContext(ctx context.Context, gc GitContext) error {
 			p.filters,
 			p.deleteExcluded,
 		)
-		// gitContextRetries bounds the churn retry to a single extra attempt:
-		// one retry is enough to rebuild a file list without the vanished ref,
-		// and looping further would let a repository under continuous ref
-		// activity stall the transfer instead of proceeding with a context that
-		// is already consistent.
-		const gitContextRetries = 1
-		for attempt := 0; ; attempt++ {
-			tail := &stderrTail{w: s.Stderr}
-			_, code, err := s.run(ctx, exec.Cmd{Argv: argv, Stderr: tail})
-			if err != nil {
-				return fmt.Errorf("sync: git context transfer: %w", err)
-			}
-			if code == 0 {
-				break
-			}
-			// Exit 24 is source-tree churn, not failure. `/refs/***` is part of
-			// pass one's allow-list and refs are mutable: `git branch -d`, a
-			// stash, `git worktree remove`, or a background fetch can delete one
-			// between rsync's file list and the transfer, which is precisely
-			// what 24 reports. Failing the pass on it killed unrelated remote
-			// gates at rexec exit 22 (Finding 2 of
-			// docs/reviews/2026-08-26-rexec-fleet-usage-review.md). One retry is
-			// attempted so the rebuilt file list can also --delete the now-absent ref from the worker; if the
-			// retry churns again the pass is accepted, because a ref that no
-			// longer exists locally cannot make the remote context wrong about
-			// any revision the caller can name.
-			//
-			// Exit 23 stays fatal here. The mirror's convergence loop can tell
-			// churn from a standing defect by re-running an itemized pass; this
-			// transfer has no such loop, and pass one carries
-			// --delete-excluded, so accepting an unexplained partial transfer
-			// would leave a half-deleted, half-rewritten Git directory behind
-			// and present it as usable.
-			if code == exitVanishedSource {
-				if attempt < gitContextRetries {
-					continue
-				}
-				break
-			}
-			rerr := &RsyncError{Argv: argv, Code: code}
-			if diag := tail.highlights(); diag != "" {
-				// The diagnostic precedes the argv-bearing RsyncError text on
-				// purpose: rexec output is commonly read through `tail -n`, and
-				// the argv of a git-context pass is long enough to push the one
-				// line that names the cause off the end.
-				return fmt.Errorf("sync: git context transfer failed (%s): %w", diag, rerr)
-			}
-			return rerr
+		if _, err := s.runGitContextPass(ctx, argv); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// materializeReferenceObjects transfers the object store into the shared
+// reference and reports the `--link-dest` argument the workspace object pass
+// should carry, or "" when the workspace must be materialized unshared.
+//
+// Two things are withdrawn together when this returns "": the `--link-dest`
+// argument and the pre-pass removal below. Nothing else changes — the workspace
+// object pass keeps `--checksum`, keeps no `-t`, and keeps its detect-then-
+// unlink repair — because FR-029 requires *the object pass*, not merely the
+// linked object pass, never to treat a matching size and modification time as
+// proof that a destination object is intact. A private object damaged without
+// changing its size or mtime must still be repaired when no reference is
+// available; degradation costs sharing, never repair.
+//
+// The pre-pass removal of the workspace's whole `objects` subtree is what makes
+// re-linking reachable at all (D-005). rsync skips a destination file that
+// already matches, so a workspace holding a private full copy from an earlier
+// materialization would never become a hardlink: every object would match and
+// nothing would be re-created through `--link-dest`. Removing the subtree first
+// is cheap because the reference is already populated, so the pass that follows
+// links rather than transfers. It is deliberately *not* unconditional: without a
+// reference it would force a full re-transfer on every materialization, which is
+// exactly the cost degradation must not have.
+func (s *Syncer) materializeReferenceObjects(ctx context.Context, objectSource, reference, dest string) string {
+	if reference == "" {
+		return ""
+	}
+	referenceObjects := path.Join(reference, GitContextObjectsDirName)
+	if err := s.pushGitContextObjects(ctx, objectSource, referenceObjects, ""); err != nil {
+		slog.Info("git context object sharing unavailable; materializing a private object store",
+			"reference", referenceObjects, "error", err)
+		return ""
+	}
+	if err := s.removeGitContextEntries(ctx, dest, []string{GitContextObjectsDirName}); err != nil {
+		slog.Info("git context objects could not be cleared for re-linking; materializing a private object store",
+			"dest", dest, "error", err)
+		return ""
+	}
+	return referenceObjects
+}
+
+// pushGitContextObjects runs one object-store destination as detect, unlink,
+// then transfer (D-008, D-008a).
+//
+// The three steps exist because rsync decides *transfers* separately from
+// *attribute application*: with `-p` retained, a mode-only difference would be
+// repaired by a chmod on the existing destination file, and that file may be a
+// hardlink shared with the context reference and with every sibling workspace
+// of this repository. Such a write reaches workspaces this invocation does not
+// own — it would silently repair, or damage, a workspace nobody asked it to
+// touch — which is precisely the propagation FR-029 denies. Unlinking every
+// mismatching entry first leaves rsync nothing to adjust in place: each repaired
+// entry is re-created, as a fresh transfer or as a hardlink to the reference's
+// already-repaired object, and therefore names a new inode carrying the correct
+// content and mode while every surviving entry is left untouched.
+//
+// The unlink is confined to destination-relative paths under this pass's own
+// destination and validated for containment, so a hostile or malformed itemized
+// line cannot name anything outside the object store being repaired.
+func (s *Syncer) pushGitContextObjects(ctx context.Context, objectSource, dest, linkDest string) error {
+	detect := BuildGitContextObjectArgs(
+		s.rsyncPath(), objectSource, remoteSpec(s.Host, withTrailingSlash(dest)), s.RemoteShell, "", true)
+	itemized, err := s.runGitContextPass(ctx, detect)
+	if err != nil {
+		return err
+	}
+	if stale := gitContextRepairPaths(itemized); len(stale) > 0 {
+		if err := s.removeGitContextEntries(ctx, dest, stale); err != nil {
+			return fmt.Errorf("sync: repair the Git context object store at %s: %w", dest, err)
+		}
+	}
+	argv := BuildGitContextObjectArgs(
+		s.rsyncPath(), objectSource, remoteSpec(s.Host, withTrailingSlash(dest)), s.RemoteShell, linkDest, false)
+	_, err = s.runGitContextPass(ctx, argv)
+	return err
+}
+
+// removeGitContextEntries unlinks root-relative paths under an object-store
+// destination, in one round trip.
+//
+// It is the object pass's repair half and the D-005 pre-removal, and it is
+// deliberately not [Syncer.removeFromMirror]: that helper is anchored at the
+// mirror worktree, while a context reference lives outside every mirror. The
+// containment guarantee is the same one, applied at this root — lexical
+// validation for every path, and, in local mode, an [os.Root] so the kernel
+// refuses a symlinked component rather than following it out of the store.
+//
+// The list is not bounded by count. Every path in it comes from rsync's own
+// itemization of this destination against its source, and a large list means a
+// badly damaged object store, which is exactly the case that must still be
+// repaired; refusing there would leave the damage in place.
+func (s *Syncer) removeGitContextEntries(ctx context.Context, root string, rels []string) error {
+	if len(rels) == 0 {
+		return nil
+	}
+	for _, rel := range rels {
+		if _, err := safety.ValidateUnderRoot(root, rel); err != nil {
+			return fmt.Errorf("sync: remove %q under %q: %w", rel, root, err)
+		}
+	}
+	if s.RemoveRemote != nil {
+		return s.RemoveRemote(ctx, root, rels)
+	}
+	if s.Host != "" {
+		return errors.New("sync: no removal hook for a hosted worker")
+	}
+	osRoot, err := os.OpenRoot(root)
+	if err != nil {
+		// A destination that does not exist holds nothing to remove: this is
+		// the cold path, before any pass has created it.
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("sync: open %q: %w", root, err)
+	}
+	defer func() { _ = osRoot.Close() }()
+	for _, rel := range rels {
+		if err := osRoot.RemoveAll(filepath.FromSlash(rel)); err != nil {
+			return fmt.Errorf("sync: remove %q under %q: %w", rel, root, err)
+		}
+	}
+	return nil
+}
+
+// runGitContextPass runs one git-context rsync invocation and returns its
+// standard output, applying the churn retry and exit-status discipline every
+// pass of this transfer shares.
+func (s *Syncer) runGitContextPass(ctx context.Context, argv []string) (string, error) {
+	// gitContextRetries bounds the churn retry to a single extra attempt:
+	// one retry is enough to rebuild a file list without the vanished ref,
+	// and looping further would let a repository under continuous ref
+	// activity stall the transfer instead of proceeding with a context that
+	// is already consistent.
+	const gitContextRetries = 1
+	for attempt := 0; ; attempt++ {
+		tail := &stderrTail{w: s.Stderr}
+		out, code, err := s.run(ctx, exec.Cmd{Argv: argv, Stderr: tail})
+		if err != nil {
+			return "", fmt.Errorf("sync: git context transfer: %w", err)
+		}
+		if code == 0 {
+			return out, nil
+		}
+		// Exit 24 is source-tree churn, not failure. `/refs/***` is part of
+		// the metadata pass's allow-list and refs are mutable: `git branch -d`,
+		// a stash, `git worktree remove`, or a background fetch can delete one
+		// between rsync's file list and the transfer, which is precisely
+		// what 24 reports. The object store churns the same way under a
+		// concurrent `git gc`, which repacks and then prunes loose objects.
+		// Failing the pass on it killed unrelated remote
+		// gates at rexec exit 22 (Finding 2 of
+		// docs/reviews/2026-08-26-rexec-fleet-usage-review.md). One retry is
+		// attempted so the rebuilt file list can also --delete the now-absent ref from the worker; if the
+		// retry churns again the pass is accepted, because a ref that no
+		// longer exists locally cannot make the remote context wrong about
+		// any revision the caller can name.
+		//
+		// Exit 23 stays fatal here. The mirror's convergence loop can tell
+		// churn from a standing defect by re-running an itemized pass; this
+		// transfer has no such loop, and the metadata pass carries
+		// --delete-excluded, so accepting an unexplained partial transfer
+		// would leave a half-deleted, half-rewritten Git directory behind
+		// and present it as usable.
+		if code == exitVanishedSource {
+			if attempt < gitContextRetries {
+				continue
+			}
+			return out, nil
+		}
+		rerr := &RsyncError{Argv: argv, Code: code}
+		if diag := tail.highlights(); diag != "" {
+			// The diagnostic precedes the argv-bearing RsyncError text on
+			// purpose: rexec output is commonly read through `tail -n`, and
+			// the argv of a git-context pass is long enough to push the one
+			// line that names the cause off the end.
+			return "", fmt.Errorf("sync: git context transfer failed (%s): %w", diag, rerr)
+		}
+		return "", rerr
+	}
 }
 
 // stderrTailLimit bounds the retained copy of rsync's diagnostics. rsync can
