@@ -406,3 +406,40 @@ Neither drift class was skipped, and neither has a skip path: the supplementary 
 Live-state footprint. Every entry this task created was removed by this task: the scratch workspaces with `"$CAND" clean --all` from each scratch repository (`R-on`, `R-on-wt2`, `R-on-wt3`, `R-off`, `R-off-wt2`, `R-fresh`, `H`, all exit `0`), and the scratch reference `git-context-daab78614864` with `"$CAND" reclaim --older-than 168h --yes`, which named exactly that one entry on each of its three runs. The only hand-made metadata mutations were the deliberate in-place writes EC-021 requires and the backdating of this session's own reference stamp, all on scratch entries this session created. Neither removal is stated anywhere as a repair.
 
 One session entry is left deliberately: the fresh-stamp control reference `git-context-04aa465784ca` from `R-fresh`, which the owner assigned to closeout. The local fixtures under `/tmp/fr029-t8/` were left in place. The workspaces root went from 74 entries to 73 across the whole task, the single difference being the session reference; the 62 foreign entries the first dry run listed were never selected again after the cutoff was raised.
+
+## Superseding candidate artifact (T10 rerun, orchestrator-authorized)
+
+**This section supersedes the "Candidate artifact" section above for T10 only.** The first candidate, `89e58a2f…`, remains the T8-era acceptance candidate: it is the artifact every T8 proof above was measured against, and nothing in this section retracts or re-runs T8.
+
+Reason for the rebuild, recorded as an authorized deviation from T11's recorded artifact: `89e58a2f…` was cut from `rev-022`, before any FR-031 code integrated, so its `reclaim --dry-run` rows carry no pre-protocol guard annotation. PV-T10-005 requires that annotation to be **present** on the reference's row — a context reference never carries an exclusion object, so FR-031's absent-object rule demands it, and its absence is an FR-031 failure rather than an FR-029 pass. The assertion is therefore not satisfiable with the first candidate, and T10 was re-run against a candidate rebuilt from the current integrated tree.
+
+Built from the `fr029-t10b` worktree at `rev-155`, which carries the guard-annotation change as `rev-062` ("fix(reclaim): name the pre-protocol guard on the dry-run report row (#17)"), the rebased equivalent of the `fabbd3e` the plan cites:
+
+```text
+rexec --pull dist -- make go-release-build VERSION=v0.6.0
+Building linux/amd64...
+Building darwin/arm64...
+cd dist && sha256sum rexec-v0.6.0-* > SHA256SUMS
+EXIT=0
+```
+
+| Item | Value |
+| --- | --- |
+| Candidate (`$CAND`), absolute path | `/home/dev/projects/remote-execution/.claude/worktrees/fr029-t10b/dist/rexec-v0.6.0-linux-amd64` |
+| Size | 4432034 bytes |
+| SHA-256 | `9b6b85a835123b6ff078e5ceeba9fc1d3064763fd23df8b6b4814b7a6cfc74f8` |
+| `"$CAND" --version` | `rexec v0.6.0` (exit `0`) |
+| Darwin/arm64 artifact | `dist/rexec-v0.6.0-darwin-arm64`, 4132866 bytes, sha256 `14003d928ae00528d96e95922764b13e75140f01e002751798723e7f24f860ce`; per NFR-005 it is built and hashed only, never executed |
+
+```text
+$ cat dist/SHA256SUMS
+14003d928ae00528d96e95922764b13e75140f01e002751798723e7f24f860ce  rexec-v0.6.0-darwin-arm64
+9b6b85a835123b6ff078e5ceeba9fc1d3064763fd23df8b6b4814b7a6cfc74f8  rexec-v0.6.0-linux-amd64
+
+$ sha256sum -c SHA256SUMS
+rexec-v0.6.0-darwin-arm64: OK
+rexec-v0.6.0-linux-amd64: OK
+CHECK_EXIT=0
+```
+
+The release status recorded above is unchanged and applies to this artifact too: nothing was tagged, published, installed, distributed, or copied onto a worker or any host; `bin/rexec` and the installed client are untouched; `dist/` remains gitignored and uncommitted.
