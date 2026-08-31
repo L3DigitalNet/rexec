@@ -516,8 +516,8 @@ func (s *Syncer) PushGitContext(ctx context.Context, gc GitContext, reference st
 	// control channel, so it creates the directory here — the same asymmetry
 	// [Syncer.removeFromMirror] and Pull already apply to a host-less Syncer.
 	if s.Host == "" {
-		if err := os.MkdirAll(dest, 0o750); err != nil {
-			return fmt.Errorf("sync: create the local Git context directory %q: %w", dest, err)
+		if err := ensureLocalGitContextDest(dest); err != nil {
+			return err
 		}
 	}
 	objectSource := withTrailingSlash(filepath.Join(gc.CommonDir, GitContextObjectsDirName))
@@ -548,6 +548,44 @@ func (s *Syncer) PushGitContext(ctx context.Context, gc GitContext, reference st
 		)
 		if _, err := s.runGitContextPass(ctx, argv, s.Stderr, gitContextMutablePass); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// ensureLocalGitContextDest creates the context directory and its object store
+// for a host-less Syncer, refusing to reach either one through a symlink.
+//
+// The remote half of this proof is [remote.Client.EnsureContainedDirs], called
+// by cmd/rexec before the transfer; this is the same guarantee for the local
+// mode that has no control channel. Both exist because the context is
+// disposable and the worker may run arbitrary commands inside the mirror: a
+// `.git` or `.git/objects` replaced by a symlink would be adopted by an
+// ordinary `MkdirAll`, and the D-005 pre-removal and the object passes would
+// then delete and write through it, outside the workspace (2026-08-31 Codex
+// review, finding 5).
+//
+// [os.Lstat] rather than Stat is the whole mechanism: Stat answers about the
+// link's target and would accept the escape. The refusal is deliberate and not
+// a silent repair — removing a path chosen by whatever wrote the link is a
+// destructive act on unowned state, and this caller can fail closed instead.
+func ensureLocalGitContextDest(dest string) error {
+	if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
+		return fmt.Errorf("sync: create the local mirror root %q: %w", filepath.Dir(dest), err)
+	}
+	for _, dir := range []string{dest, filepath.Join(dest, GitContextObjectsDirName)} {
+		info, err := os.Lstat(dir)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			if err := os.Mkdir(dir, 0o750); err != nil {
+				return fmt.Errorf("sync: create the local Git context directory %q: %w", dir, err)
+			}
+		case err != nil:
+			return fmt.Errorf("sync: inspect the local Git context directory %q: %w", dir, err)
+		case info.Mode()&fs.ModeSymlink != 0:
+			return fmt.Errorf("sync: refusing to materialize a Git context through the symlink %q, which points outside the paths this invocation owns", dir)
+		case !info.IsDir():
+			return fmt.Errorf("sync: refusing to materialize a Git context at %q, which is not a directory", dir)
 		}
 	}
 	return nil

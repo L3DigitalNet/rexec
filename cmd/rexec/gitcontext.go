@@ -95,9 +95,30 @@ func (rc *runContext) materializeGitContext(ctx context.Context, syncer *sync.Sy
 	// of a destination path, so the context directory must exist before the
 	// transfer starts. It used to be created implicitly by the released
 	// combined pass, which was addressed one level higher.
-	if err := rc.client.EnsureDirs(ctx, syncer.GitContextDest()); err != nil {
+	//
+	// It is [remote.Client.EnsureContainedDirs] rather than EnsureDirs because
+	// this destination is *disposable*: the worker may run arbitrary commands
+	// inside the mirror, and one of them can replace `.git` or its `objects`
+	// child with a symlink pointing anywhere. `mkdir -p` adopts such a link,
+	// and the D-005 pre-removal and every rsync pass below are then addressed
+	// through it — deleting and writing outside the workspace (2026-08-31 Codex
+	// review, finding 5). Both levels are proven, not just the top one, and the
+	// containment root is derived from the destination itself so it cannot
+	// disagree with the path the passes actually use.
+	dest := syncer.GitContextDest()
+	objects := path.Join(dest, sync.GitContextObjectsDirName)
+	if err := rc.client.EnsureContainedDirs(ctx, path.Dir(dest), dest, objects); err != nil {
 		return err
 	}
+
+	// The pre-transfer proof above is a point-in-time answer, so the removals
+	// the transfer itself performs re-establish it: this hook refuses a root
+	// that has become a symlink since. Restoring the released hook afterwards
+	// keeps the change scoped to the Git context — the mirror repair's roots
+	// have their containment semantics pinned by released tests.
+	released := syncer.RemoveRemote
+	syncer.RemoveRemote = rc.client.RemoveManyUnderContainedRoot
+	defer func() { syncer.RemoveRemote = released }()
 
 	if err := syncer.PushGitContext(ctx, gc, rc.gitContextReference(ctx, gc, worktree)); err != nil {
 		return err
@@ -181,6 +202,17 @@ func (rc *runContext) gitContextReference(ctx context.Context, gc sync.GitContex
 	if err := rc.client.EnsureWorkspace(ctx, reference, contextDir); err != nil {
 		slog.Info("git context object sharing unavailable: reference could not be prepared",
 			"reference", reference, "error", err)
+		return ""
+	}
+	// EnsureWorkspace's own `mkdir -p` would adopt a symlink planted at
+	// `context`, and the reference's object pass writes there with rsync. The
+	// same containment proof the workspace destination gets therefore applies
+	// here, and its failure degrades rather than fails: sharing is an
+	// optimization (D-006).
+	if err := rc.client.EnsureContainedDirs(ctx, reference, contextDir,
+		path.Join(contextDir, sync.GitContextObjectsDirName)); err != nil {
+		slog.Info("git context object sharing unavailable: reference path is not contained",
+			"reference", contextDir, "error", err)
 		return ""
 	}
 	slog.Info("git context reference ready", "reference", contextDir)

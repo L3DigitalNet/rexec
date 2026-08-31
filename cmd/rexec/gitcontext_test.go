@@ -411,3 +411,57 @@ func TestPullStillRetrievesOrdinaryArtifacts(t *testing.T) {
 		t.Errorf("pulled artifact = %q, want the bytes the remote command wrote", got)
 	}
 }
+
+// Issue #16 (2026-08-31 Codex review, finding 5): a worker-side command that
+// replaces the disposable context directory with a symlink must not turn the
+// next materialization into a removal and a transfer outside the workspace.
+//
+// The context is the one directory the worker is expected to have written into,
+// and `mkdir -p` adopts an existing symlink, so the released path resolved the
+// planted link and then handed its target to the D-005 pre-removal and to the
+// `--delete` object pass. The invocation must fail before the requested command
+// starts, and the external directory must be untouched — a sentinel file, not
+// merely the directory, because the failure mode is a recursive removal.
+func TestGitContextRefusesASymlinkedContextDirectory(t *testing.T) {
+	for name, target := range map[string]string{
+		"the context directory itself": ".git",
+		"the object store":             ".git/objects",
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newInproc(t)
+			installRealRsync(t, p)
+			p.rootConfig(t, "\n[sync]\ngit_context = true\n")
+			w := installFakeWorker(t)
+			seedHistory(t, p)
+
+			if code := run([]string{"--", "true"}); code != 0 {
+				_, stderr := p.output()
+				t.Fatalf("preparing the mirror: exit status = %d (stderr: %s)", code, stderr)
+			}
+
+			outside := t.TempDir()
+			sentinel := filepath.Join(outside, "must-survive")
+			if err := os.WriteFile(sentinel, []byte("sentinel"), 0o600); err != nil {
+				t.Fatalf("write the sentinel: %v", err)
+			}
+			planted := filepath.Join(worktreeFor(w, t), filepath.FromSlash(target))
+			if err := os.RemoveAll(planted); err != nil {
+				t.Fatalf("clear %s: %v", planted, err)
+			}
+			if err := os.Symlink(outside, planted); err != nil {
+				t.Fatalf("plant the symlink at %s: %v", planted, err)
+			}
+
+			canary := filepath.Join(p.repo, "ran.txt")
+			if code := run([]string{"--", "sh", "-c", "echo ran > " + canary}); code != statusSyncFailure {
+				t.Errorf("exit status = %d, want %d for a symlinked Git-context destination", code, statusSyncFailure)
+			}
+			if _, err := os.Stat(canary); !os.IsNotExist(err) {
+				t.Errorf("the requested command ran despite a symlinked context destination (stat error: %v)", err)
+			}
+			if got, err := os.ReadFile(sentinel); err != nil || string(got) != "sentinel" { // #nosec G304 -- test sandbox path.
+				t.Fatalf("the external target was reached: content %q, err %v", got, err)
+			}
+		})
+	}
+}

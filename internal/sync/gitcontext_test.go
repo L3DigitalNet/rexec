@@ -1155,3 +1155,66 @@ func TestGitContextReferenceObjectChurnDegradesInsteadOfFailing(t *testing.T) {
 		}
 	}
 }
+
+// PV-T3-010 (2026-08-31 Codex review, finding 5): a Git-context destination
+// reached through a symlink is refused, and the directory it points at is not
+// touched.
+//
+// The disposable context is the one place a worker-side command is expected to
+// have written, so `.git` and `.git/objects` are exactly the paths an attacker
+// can replace with a link. Both levels are staged, because proving only the top
+// one leaves the object store — the destination of the pass that carries
+// `--delete` — reachable.
+//
+// The external directory carries a sentinel file rather than being empty: the
+// failure this excludes is a recursive removal, and an empty directory could
+// survive one.
+func TestGitContextRefusesASymlinkedDestination(t *testing.T) {
+	local, _ := gitFixture(t)
+	gc, err := DiscoverGitContext(t.Context(), local)
+	if err != nil {
+		t.Fatalf("DiscoverGitContext: %v", err)
+	}
+
+	for name, plant := range map[string]func(t *testing.T, remote, external string){
+		"the context directory itself": func(t *testing.T, remote, external string) {
+			t.Helper()
+			if err := os.Symlink(external, filepath.Join(remote, GitContextDirName)); err != nil {
+				t.Fatalf("plant the symlink: %v", err)
+			}
+		},
+		"the object store": func(t *testing.T, remote, external string) {
+			t.Helper()
+			context := filepath.Join(remote, GitContextDirName)
+			if err := os.MkdirAll(context, 0o750); err != nil {
+				t.Fatalf("create %s: %v", context, err)
+			}
+			if err := os.Symlink(external, filepath.Join(context, GitContextObjectsDirName)); err != nil {
+				t.Fatalf("plant the symlink: %v", err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base := t.TempDir()
+			remote := filepath.Join(base, "worktree")
+			external := filepath.Join(base, "outside")
+			for _, dir := range []string{remote, filepath.Join(external, GitContextObjectsDirName)} {
+				if err := os.MkdirAll(dir, 0o750); err != nil {
+					t.Fatalf("create %s: %v", dir, err)
+				}
+			}
+			sentinel := filepath.Join(external, GitContextObjectsDirName, "must-survive")
+			writeFile(t, sentinel, "sentinel")
+			plant(t, remote, external)
+
+			s := &Syncer{LocalRoot: local, RemoteWorktree: remote, Stderr: io.Discard}
+			if err := s.PushGitContext(t.Context(), gc, ""); err == nil {
+				t.Error("PushGitContext materialized a context through a symlinked destination")
+			}
+			got, err := os.ReadFile(sentinel) // #nosec G304 -- inside the test sandbox.
+			if err != nil || string(got) != "sentinel" {
+				t.Fatalf("the external target was reached: content %q, err %v", got, err)
+			}
+		})
+	}
+}

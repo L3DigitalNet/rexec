@@ -136,3 +136,140 @@ func TestRemoveManyUnderRootMissingRootIsClean(t *testing.T) {
 		t.Fatalf("missing root = %v, want idempotent success", err)
 	}
 }
+
+// EnsureContainedDirs is the pre-transfer half of the Git-context containment
+// proof (2026-08-31 Codex review, finding 5). `mkdir -p` succeeds on an
+// existing symlink to a directory, so the escape it excludes is invisible to
+// any check that only looks at the final path's type.
+//
+// The real shell is required: the defect is in what `mkdir -p` accepts, which
+// only the shell can demonstrate.
+func TestEnsureContainedDirsRefusesASymlinkedComponent(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no POSIX shell available")
+	}
+
+	for name, plant := range map[string]func(t *testing.T, root, external string){
+		"the first component": func(t *testing.T, root, external string) {
+			t.Helper()
+			if err := os.Symlink(external, root+"/.git"); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a deeper component": func(t *testing.T, root, external string) {
+			t.Helper()
+			if err := os.MkdirAll(root+"/.git", 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(external, root+"/.git/objects"); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, external := t.TempDir(), t.TempDir()
+			victim := external + "/must-survive"
+			if err := os.WriteFile(victim, []byte("sentinel"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			plant(t, root, external)
+
+			err := testClient(shRunner{}).EnsureContainedDirs(context.Background(), root,
+				root+"/.git", root+"/.git/objects")
+			if KindOf(err) != RemoteExit {
+				t.Fatalf("err = %v (kind %v), want a remote refusal", err, KindOf(err))
+			}
+			if got, readErr := os.ReadFile(victim); readErr != nil || string(got) != "sentinel" { // #nosec G304 -- inside the test sandbox.
+				t.Fatalf("outside victim changed: content %q, err %v", got, readErr)
+			}
+		})
+	}
+}
+
+// The ordinary path still creates what it is asked for, parents before
+// children, and is idempotent across invocations: the Git context is
+// materialized on every run.
+func TestEnsureContainedDirsCreatesAndIsIdempotent(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no POSIX shell available")
+	}
+	root := t.TempDir()
+	c := testClient(shRunner{})
+	for range 2 {
+		if err := c.EnsureContainedDirs(context.Background(), root, root+"/.git", root+"/.git/objects"); err != nil {
+			t.Fatalf("EnsureContainedDirs() = %v", err)
+		}
+	}
+	for _, dir := range []string{root + "/.git", root + "/.git/objects"} {
+		if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+			t.Errorf("%q: info %v, err %v", dir, info, err)
+		}
+	}
+	if err := c.EnsureContainedDirs(context.Background(), root, t.TempDir()+"/elsewhere"); err == nil {
+		t.Error("EnsureContainedDirs accepted a directory outside its containment root")
+	}
+}
+
+// A removal root that is itself a symlink is the escape the shared prelude
+// legitimizes by resolving it: `realpath` answers with the link's target, and
+// every named child is then "inside" that target (2026-08-31 Codex review,
+// finding 5). The contained variant refuses instead.
+func TestRemoveManyUnderContainedRootRefusesASymlinkedRoot(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no POSIX shell available")
+	}
+	if _, err := exec.LookPath("realpath"); err != nil {
+		t.Skip("no realpath available")
+	}
+
+	base, external := t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(external+"/objects", 0o750); err != nil {
+		t.Fatal(err)
+	}
+	victim := external + "/objects/must-survive"
+	if err := os.WriteFile(victim, []byte("sentinel"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root := base + "/.git"
+	if err := os.Symlink(external, root); err != nil {
+		t.Fatal(err)
+	}
+
+	c := testClient(shRunner{})
+	if err := c.RemoveManyUnderContainedRoot(context.Background(), root, []string{"objects"}); KindOf(err) != RemoteExit {
+		t.Fatalf("err = %v (kind %v), want a remote refusal", err, KindOf(err))
+	}
+	if got, readErr := os.ReadFile(victim); readErr != nil || string(got) != "sentinel" { // #nosec G304 -- inside the test sandbox.
+		t.Fatalf("outside victim changed: content %q, err %v", got, readErr)
+	}
+
+	// A symlinked component *inside* an honest root is covered by the released
+	// per-target containment check, which this variant keeps.
+	real := base + "/real"
+	if err := os.MkdirAll(real, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(external, real+"/objects"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RemoveManyUnderContainedRoot(context.Background(), real, []string{"objects/must-survive"}); KindOf(err) != RemoteExit {
+		t.Fatalf("err = %v (kind %v), want a remote refusal", err, KindOf(err))
+	}
+	if got, readErr := os.ReadFile(victim); readErr != nil || string(got) != "sentinel" { // #nosec G304 -- inside the test sandbox.
+		t.Fatalf("outside victim changed: content %q, err %v", got, readErr)
+	}
+
+	// The honest case still removes, and a missing root is still clean.
+	if err := os.MkdirAll(real+"/pack", 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RemoveManyUnderContainedRoot(context.Background(), real, []string{"pack"}); err != nil {
+		t.Fatalf("RemoveManyUnderContainedRoot() = %v", err)
+	}
+	if _, err := os.Stat(real + "/pack"); !os.IsNotExist(err) {
+		t.Errorf("pack survived removal: %v", err)
+	}
+	if err := c.RemoveManyUnderContainedRoot(context.Background(), base+"/never-created", []string{"pack"}); err != nil {
+		t.Fatalf("missing root = %v, want idempotent success", err)
+	}
+}

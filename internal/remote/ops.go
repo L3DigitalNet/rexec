@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -114,6 +116,93 @@ func (c *Client) EnsureDirs(ctx context.Context, dirs ...string) error {
 	return c.runControl(ctx, "mkdir", cmd)
 }
 
+// EnsureContainedDirs creates directories below root, refusing any path whose
+// components below root are not real directories the worker owns.
+//
+// It exists because [EnsureDirs] is `mkdir -p`, which *follows* an existing
+// symlink: a worker-side command that replaced a disposable directory — the
+// Git context's `.git`, or its `objects` child — with a link to somewhere else
+// would have that link silently adopted, and every later removal and rsync pass
+// addressed at the same path would then write and delete outside the workspace
+// (2026-08-31 Codex review, finding 5). Lexical validation alone cannot see
+// that; only an `lstat` of each component can.
+//
+// Containment is checked against root *lexically*, and root is deliberately
+// never resolved with `realpath`. Resolving it is the defect being fixed: it
+// answers "where does this path point", when the question is "is this path
+// still the directory we created". A symlinked ancestor above root is out of
+// scope by the same reasoning — the workspaces root is worker-owned
+// infrastructure, while everything below it is written by synchronization.
+//
+// Each directory is expanded into its ancestor chain below root and every link
+// in that chain is checked and created in order, so on success the whole path
+// from root down is symlink-free. A component that exists as a symlink, or as
+// anything other than a directory, is a refusal rather than a repair: the
+// removal is a destructive operation on attacker-chosen state, and the caller
+// (a Git-context materialization) is free to fail closed or degrade.
+func (c *Client) EnsureContainedDirs(ctx context.Context, root string, dirs ...string) error {
+	fail := func(err error) error {
+		return &Error{Kind: ClientFailure, Op: "mkdir", Host: c.Host, Err: err}
+	}
+	if strings.TrimSpace(root) == "" || strings.ContainsAny(root, "\r\n") {
+		return fail(fmt.Errorf("%w: unusable containment root %q", ErrInvalidCommand, root))
+	}
+	if len(dirs) == 0 {
+		return nil
+	}
+	var chain []string
+	for _, dir := range dirs {
+		validated, err := safety.ValidateUnderRoot(root, dir)
+		if err != nil {
+			return fail(err)
+		}
+		if strings.ContainsAny(validated, "\r\n") {
+			return fail(errors.New("remote directory paths must not contain newlines"))
+		}
+		// Ancestors first: the script checks and creates in argument order, so
+		// a deeper path may not be reached before its parent has been proven.
+		rel := strings.TrimPrefix(validated, root+"/")
+		prefix := root
+		for component := range strings.SplitSeq(rel, "/") {
+			prefix = path.Join(prefix, component)
+			if !slices.Contains(chain, prefix) {
+				chain = append(chain, prefix)
+			}
+		}
+	}
+
+	slog.Info("ensuring contained remote directories", "host", c.Host, "root", root, "paths", chain)
+	argv := append([]string{"sh", "-c", ensureContainedDirsScript, "rexec-mkdir", root}, chain...)
+	return c.runControl(ctx, "mkdir", shell.QuoteCommand(argv))
+}
+
+// ensureContainedDirsScript runs on the remote host: root in $1, then every
+// path to prove and create, parents before children.
+//
+// `mkdir` is used without `-p` on purpose. `-p` accepts an existing symlink to
+// a directory as success, which is exactly the escape this refuses; the
+// unconditional `-L` test before it is what turns that case into an error.
+const ensureContainedDirsScript = `if [ -L "$1" ] || [ ! -d "$1" ]; then
+  printf 'rexec: containment root is not a directory: %s\n' "$1" >&2; exit 1
+fi
+root=$1
+shift
+for arg in "$@"; do
+  case "$arg" in
+    "$root"/*) ;;
+    *) printf 'rexec: refusing path outside %s: %s\n' "$root" "$arg" >&2; exit 1 ;;
+  esac
+  if [ -L "$arg" ]; then
+    printf 'rexec: refusing symlinked path %s\n' "$arg" >&2; exit 1
+  elif [ -e "$arg" ]; then
+    if [ ! -d "$arg" ]; then
+      printf 'rexec: refusing non-directory path %s\n' "$arg" >&2; exit 1
+    fi
+  elif ! mkdir -- "$arg"; then
+    exit 1
+  fi
+done`
+
 // RemoveUnderRoot deletes target, which must resolve strictly below root.
 //
 // Validation happens before any command string is built, so an empty, relative,
@@ -159,37 +248,44 @@ func (c *Client) RemoveUnderRoot(ctx context.Context, root, target string) error
 // cannot end up with a partially applied list it believes was fully validated.
 // An empty list makes no connection at all.
 func (c *Client) RemoveManyUnderRoot(ctx context.Context, root string, targets []string) error {
-	if len(targets) == 0 {
-		return nil
-	}
-	if strings.ContainsAny(root, "\r\n") {
-		return &Error{
-			Kind: ClientFailure,
-			Op:   "remove",
-			Host: c.Host,
-			Err:  errors.New("remote removal paths must not contain newlines"),
-		}
-	}
-	validated := make([]string, 0, len(targets))
-	for _, target := range targets {
-		v, err := safety.ValidateUnderRoot(root, target)
-		if err != nil {
-			return &Error{Kind: ClientFailure, Op: "remove", Host: c.Host, Err: err}
-		}
-		if strings.ContainsAny(v, "\r\n") {
-			return &Error{
-				Kind: ClientFailure,
-				Op:   "remove",
-				Host: c.Host,
-				Err:  errors.New("remote removal paths must not contain newlines"),
-			}
-		}
-		validated = append(validated, v)
+	validated, err := c.validateRemovalBatch(root, targets)
+	if err != nil || len(validated) == 0 {
+		return err
 	}
 
 	slog.Info("removing remote paths", "host", c.Host, "paths", validated)
 	argv := append([]string{"sh", "-c", removeManyUnderRootScript, "rexec-remove", root}, validated...)
 	return c.runControl(ctx, "remove", shell.QuoteCommand(argv))
+}
+
+// validateRemovalBatch is the local half of both multi-target removals: an
+// empty batch (reported as a nil slice, so the caller makes no connection), the
+// newline rejection the generated command string depends on, and lexical
+// containment for every target. Sharing it keeps the two entry points from
+// drifting into different local guarantees, which is the same reason the two
+// remote scripts share their loop text.
+func (c *Client) validateRemovalBatch(root string, targets []string) ([]string, error) {
+	fail := func(err error) ([]string, error) {
+		return nil, &Error{Kind: ClientFailure, Op: "remove", Host: c.Host, Err: err}
+	}
+	if len(targets) == 0 {
+		return nil, nil
+	}
+	if strings.ContainsAny(root, "\r\n") {
+		return fail(errors.New("remote removal paths must not contain newlines"))
+	}
+	validated := make([]string, 0, len(targets))
+	for _, target := range targets {
+		v, err := safety.ValidateUnderRoot(root, target)
+		if err != nil {
+			return fail(err)
+		}
+		if strings.ContainsAny(v, "\r\n") {
+			return fail(errors.New("remote removal paths must not contain newlines"))
+		}
+		validated = append(validated, v)
+	}
+	return validated, nil
 }
 
 // removeUnderRootPrelude resolves the root and is shared by both removal
@@ -226,11 +322,54 @@ const removeUnderRootScript = removeUnderRootPrelude + removeUnderRootTarget
 // the shared fragment above keep reading its target from "$2" instead of being
 // duplicated with a different parameter name. The loop aborts on the first
 // refusal, matching the single-target script's exit-on-refusal.
-const removeManyUnderRootScript = removeUnderRootPrelude + `shift
+const removeManyUnderRootScript = removeUnderRootPrelude + removeManyUnderRootLoop
+
+// removeManyUnderRootLoop is the multi-target loop both multi-target scripts
+// share, so the two preludes are the only thing that differs between them.
+const removeManyUnderRootLoop = `shift
 for arg in "$@"; do
   set -- "$root" "$arg"
   ` + removeUnderRootTarget + ` || exit 1
 done`
+
+// RemoveManyUnderContainedRoot is [Client.RemoveManyUnderRoot] with one extra
+// refusal: a root that is itself a symlink.
+//
+// It exists for the Git-context materialization, whose removal roots are the
+// disposable `.git`, its `objects` child and the shared reference's `objects`.
+// Every one of those is a directory a worker-side command can replace with a
+// link, and the shared prelude resolves the root with `realpath` before
+// checking the targets — so a symlinked root becomes the accepted containment
+// root and its target's children are removed instead (2026-08-31 Codex review,
+// finding 5). Refusing the root closes that, and the released per-target check
+// then covers a symlinked component *inside* the root, whose resolved path
+// falls outside.
+//
+// It is a separate method rather than a change to [Client.RemoveManyUnderRoot]
+// because the released mirror-repair and reclamation callers have their
+// containment semantics pinned by released tests; consolidating the two is
+// safe only once those semantics are re-proven.
+func (c *Client) RemoveManyUnderContainedRoot(ctx context.Context, root string, targets []string) error {
+	validated, err := c.validateRemovalBatch(root, targets)
+	if err != nil || len(validated) == 0 {
+		return err
+	}
+	slog.Info("removing contained remote paths", "host", c.Host, "root", root, "paths", validated)
+	argv := append([]string{"sh", "-c", removeManyUnderContainedRootScript, "rexec-remove", root}, validated...)
+	return c.runControl(ctx, "remove", shell.QuoteCommand(argv))
+}
+
+// removeUnderContainedRootPrelude refuses a symlinked root before resolving it.
+// The `-e`/`-L` test above it is the released idempotence rule: a root that
+// never existed is already clean.
+const removeUnderContainedRootPrelude = `if [ ! -e "$1" ] && [ ! -L "$1" ]; then exit 0; fi
+if [ -L "$1" ]; then
+  printf 'rexec: refusing a symlinked removal root: %s\n' "$1" >&2; exit 1
+fi
+root=$(realpath -e -- "$1") || exit 1
+`
+
+const removeManyUnderContainedRootScript = removeUnderContainedRootPrelude + removeManyUnderRootLoop
 
 // ResolveUnderRoot returns target's canonical remote path after verifying that
 // both it and root exist and that the resolved target is strictly below the
