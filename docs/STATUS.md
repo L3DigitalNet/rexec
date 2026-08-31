@@ -39,13 +39,19 @@
 - A fleet usage review of 1,421 telemetry records and 4,468 agent invocations is published at `docs/reviews/2026-08-26-rexec-fleet-usage-review.md`.
 - The review's source defect (git-context aborting on rsync exit 24) and diagnostic gaps 1-5, 7 were fixed 2026-08-26.
 - Version-alias 8 was also fixed 2026-08-26; recs 6/13, 8's history reader, and 9-12 landed 2026-08-26 too (26 commits, `rev-285..rev-356`).
-- Spec `docs/specs/rexec-tool.md` is at revision 0.7: perishable exclusions (FR-025), nested-worktree purge (FR-026), bounded recovery (FR-027, ERR-011).
+- Spec `docs/specs/rexec-tool.md` is at revision 0.9: FR-029 (Git-context deduplication, GitHub #16) and FR-030 (specifies the shipped `rexec reclaim`).
+- FR-029 is the whole of v0.6.0 and is target scope; nothing in revision 0.9 changes shipped behavior. MS-8 is the only incomplete milestone.
+- The spec's lifecycle sections are rebased onto the released v0.5.0 baseline; revisions 0.7 and 0.8 shipped in v0.4.0 and v0.5.0 respectively.
+- GitHub #16: the opt-in Git context stores one full object store per workspace; 31 of 49 workspaces held a byte-identical 285 MB pack (8.4 GiB for 285 MB of unique data).
+- The fix hardlinks a per-common-directory context reference; verified that a missing, partial, or concurrent reference degrades to a full copy rather than a failure.
+- GitHub #17 tracks the deferred worker-visible exclusion protocol that would close `reclaim`'s disclosed synchronization race; FR-029 does not require it.
 - FR-019 through FR-027, including mirror self-healing (perishable exclusions, nested-worktree purge, bounded divergence recovery), are released in v0.4.0.
 - Issues #9 (wedged mirror), #10 (orphan misreported as local churn), and #11 (sibling worktree leaking into the mirror) are resolved and released in v0.4.0.
 - Remaining owner-decision item (fleet rollout of the new optional keys to the rest of the fleet) is tracked in `docs/TODO.md`.
 - Observed economics: 68.5% of completed invocations run under five seconds at a 4.7:1 transport-to-work ratio, while the top 1% consume 72.1% of remote execution time.
 - The worker runs the v0.2 worker baseline (pinned mise 2026.8.3, store-v1); rollback is the manifest-removal switch per the operations runbook.
 - `docs/usage.md` documents the CLI, migration, and coupled cutover/rollback; revised 2026-08-27 to name v0.5.0.
+- `doctor`, the generated config template, and the direct-Git warning no longer call the Git context read-only; they say sanitized and disposable (`rev-189`).
 - Installed state at cutover: see `docs/handoff/deployed.md` for the current `~/.local/bin/rexec` version.
 - AC-32 Debian parity is live-verified (apt install of ccache on a Debian 13 target); all acceptance criteria now pass on live hardware.
 - Released review fixes harden SSH/config boundaries, canonical path containment, execution logs, cancellation, and concurrent logging.

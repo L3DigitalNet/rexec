@@ -18,6 +18,7 @@ Recommendations 1-5, 7, 8 (version-alias and history reader), 9-12, plus follow-
 - Rollout order is binary before config: older binaries reject `[routing]` and `[project].executables` and require an explicit `[remote].host`.
   - Not done this session; each repo's own change.
 - `legacy spec checker validate docs/specs/rexec-tool.md` fails `SV-APX-FULLONLY`: Appendix C is Full-profile-only under the declared `standard` profile.
+  - This is why the `Validate project specs` CI workflow is red on `main`; failing since 2026-08-27 (`rev-269`), unrelated to any change since.
   - Resolve by widening the profile in `the old tool configuration`, moving Appendix C out of the affected section, or filing a package exception — owner decision.
 - Migration commit inventory: `docs/evidence/rexec-v0.2/external-checkpoints.md` (all listed repositories are now published).
 - Fix the host root umask 0027 defect breaking CLI unprivileged `pct create`/`start` (recorded in EV-001).
@@ -30,7 +31,14 @@ Recommendations 1-5, 7, 8 (version-alias and history reader), 9-12, plus follow-
 
 - Worker-side tmpfs caps for worker depend on `private deployment record`; not resolvable in this repository.
 - Establish an operator cadence for running `rexec reclaim` (idle-workspace sweep); no schedule exists yet.
-- Spec §18.3 still names v0.4.0 as the "next release" text; owner decision on rolling it forward to v0.5.0.
+
+### From the #16 git-context deduplication work (2026-08-31)
+
+- Implement FR-029 for v0.6.0: hardlink a per-common-directory context reference; see MS-8 and the v0.6.0 Definition of Done in the spec.
+- FR-029 acceptance owes an adversarial fixture where one repository's canonical root equals another's canonical Git common directory.
+- Every Git-context surface must carry FR-029's narrowed-boundary wording before v0.6.0 ships; the spec's DoD enumerates the five surfaces.
+- GitHub #17: specify the worker-visible exclusion protocol for `reclaim` versus in-progress synchronization; six constraints are recorded on the issue.
+- Worker hygiene: golangci-lint's shared cache can replay another workspace's findings into a rexec Go gate; `cache clean` on the worker clears it.
 
 ## Post-review hardening (code review 2026-08-09)
 
