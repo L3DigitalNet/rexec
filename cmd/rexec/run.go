@@ -286,7 +286,7 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 		}
 	}
 
-	return rc.execute(ctx, inv, argv, activation, paths, syncer, rec)
+	return rc.execute(ctx, inv, argv, activation, paths, syncer, span, rec)
 }
 
 // lockWaitNotice is the single line a queued invocation prints before it
@@ -407,9 +407,14 @@ func workerPaths(a worker.Activation, relDir string) (runPaths, error) {
 // execute starts the requested command and reconciles its outcome with any
 // requested artifact pull.
 //
-// Everything before the [remote.Client.Run] call is still pre-command: the
-// caller may cancel and be told the command never started. From that call
-// onward only the completion-unknown classification is honest.
+// The pre-command boundary is the go-ahead this function sends, not the
+// [remote.Client.Run] call and not the wrapper's `exec`. Command start is not
+// observable to a client, so FR-031 defines every "before command start" rule
+// by the client's own answer to the wrapper's proven-hold report: until that
+// answer is written, the wrapper is blocked reading for it and the requested
+// command provably has not run, so a cancellation there is still ERR-008 and
+// nothing is completion-unknown. From the go-ahead onward only the
+// completion-unknown classification is honest.
 func (rc *runContext) execute(
 	ctx context.Context,
 	inv targetInvocation,
@@ -417,6 +422,7 @@ func (rc *runContext) execute(
 	activation worker.Activation,
 	paths runPaths,
 	syncer *sync.Syncer,
+	span *spanHolder,
 	rec *runRecorder,
 ) (int, error) {
 	jobs := targetEffectiveJobs(inv.opts, rc.root.Execution, rc.cpus, rc.cpus > 0)
@@ -439,12 +445,20 @@ func (rc *runContext) execute(
 
 	rec.enterPhase(phaseExecute)
 	execStart := time.Now()
-	stdout := &groupPreamble{dst: os.Stdout}
+	// The identity triple the span holder reported, carried to the wrapper on
+	// its stdin so the wrapper can prove it holds the same object this span
+	// began on rather than a replacement at the same path (EC-033).
+	stdin, err := newWrapperStdin(span.triple, os.Stdin)
+	if err != nil {
+		return rc.fail(rec, reasonClientConfig, err)
+	}
+	defer stdin.close()
+	stdout := &groupPreamble{dst: os.Stdout, onProvenHold: stdin.goAhead}
 	code, runErr := rc.client.Run(ctx, remote.Command{
 		Dir:    paths.workDir,
 		Env:    env,
-		Argv:   groupedArgv(activated, env["TMPDIR"], path.Join(paths.workspace, remote.WorkspaceStampName)),
-		Stdin:  os.Stdin,
+		Argv:   groupedArgv(activated, env["TMPDIR"], path.Join(paths.workspace, remote.WorkspaceStampName), wrapperHoldFor(paths)),
+		Stdin:  stdin.child,
 		Stdout: stdout,
 		Stderr: os.Stderr,
 	})
@@ -462,6 +476,16 @@ func (rc *runContext) execute(
 			// would forbid the retry the caller is entitled to make.
 			return rc.fail(rec, reasonClientConfig, runErr)
 		}
+		if !stdin.sentGoAhead() && ctx.Err() != nil {
+			// Cancelled while the wrapper was still short of the go-ahead —
+			// blocked in its own shared flock wait behind a legitimate
+			// exclusive hold, or anywhere earlier. No go-ahead was ever
+			// written, so nothing started and nothing is unknown: this is
+			// ERR-008, and never ERR-012, because nothing failed to acquire
+			// and no acquired hold was observed lost.
+			rc.terminateRemoteGroup(ctx, stdout.groupID())
+			return rc.fail(rec, reasonPreCommandCancelled, runErr)
+		}
 		// Completion is unknown after a transport failure, so artifacts are not
 		// pulled and the command is never re-run: a partially written output
 		// copied back would look authoritative, and a retry could duplicate side
@@ -472,6 +496,23 @@ func (rc *runContext) execute(
 			return rc.fail(rec, reasonCompletionUnknownCancelled, runErr)
 		}
 		return rc.fail(rec, reasonCompletionUnknown, runErr)
+	}
+
+	if !stdin.sentGoAhead() {
+		// The wrapper exited without ever reporting a proven hold: it could not
+		// open the object, could not take the lock, read no complete token, or
+		// holds a different object than the span began on. No go-ahead was
+		// sent, so the requested command did not run and its status is not what
+		// `code` carries — the wrapper's own no-proven-hold status is
+		// (ERR-012). Nothing is retrieved and nothing is retried.
+		//
+		// TODO(with the ERR-012 holder-loss classification): report this under
+		// the dedicated `exclusion_lost` reason instead of the client-failure
+		// token. Both resolve to the same pre-command status here, so only the
+		// recorded reason's specificity is pending.
+		return rc.fail(rec, reasonClientConfig, fmt.Errorf(
+			"the remote command wrapper proved no hold on the workspace exclusion object for %s and started nothing (wrapper status %d)",
+			paths.workspace, code))
 	}
 
 	rec.observeCommandResult(code, "started")
@@ -520,17 +561,32 @@ func (rc *runContext) execute(
 // a process exit, which no shell can lose the way an unflushed stdio buffer can
 // be lost across exec.
 //
-// The leader script holds the workspace lease for the command's whole lifetime.
+// The leader script holds two independent worker-visible holds for the
+// command's whole lifetime, and they are not interchangeable.
 //
-// internal/remote/stamp.go only touches [remote.WorkspaceStampName] before
-// synchronization, so a command that runs for hours leaves a stamp that ages
-// the whole time it is working and the workspace becomes reclaimable underneath
-// it; a workspace re-activated after `reclaim` listed it could likewise be
-// deleted between the listing and the removal. The wrapper therefore opens the
-// stamp on fd 9 and takes a SHARED flock before the command starts, and never
-// closes it: the lock is released by process exit, including SIGKILL and host
-// loss, which is exactly the set of endings no trap can cover. It is shared so
-// that concurrent invocations from one checkout can hold the lease together.
+// The EXCLUSION HOLD (fd 7) is custody. The wrapper opens the workspace's
+// exclusion object, proves under its own shared lock that the object it holds
+// is the same one the client's span holder acquired — same device, same inode,
+// same generation token — and holds it shared until it exits, which is what
+// makes the workspace unremovable for as long as the requested command is alive
+// whatever becomes of that separate holder (FR-031 **Execution hold**).
+//
+// The STAMP LEASE (fd 9) is a signal, never custody, and nothing above rests on
+// it (REQ-024). It is retained exactly as released for one reason: a
+// pre-v0.6.0 `reclaim`, which opens no exclusion object, still honors it on its
+// pre-removal recheck. It cannot be custody, because the stamp's inode is
+// replaced by ordinary use — a concurrent `clean --cache` can unlink it under a
+// running wrapper, leaving this wrapper locked on the discarded inode while
+// another party locks its replacement, which is the two-inode defeat FR-031
+// rejects (plan D-015). It also binds `reclaim` only and never `clean --all`.
+//
+// Why the lease exists at all: internal/remote/stamp.go only touches
+// [remote.WorkspaceStampName] before synchronization, so a command that runs
+// for hours leaves a stamp that ages the whole time it is working. The wrapper
+// opens the stamp on fd 9, takes a SHARED flock before the command starts, and
+// never closes it: the lock is released by process exit, including SIGKILL and
+// host loss, which is exactly the set of endings no trap can cover. It is
+// shared so that concurrent invocations from one checkout can hold it together.
 // The EXIT trap touches the stamp again so its mtime records when the command
 // ended rather than when it started.
 //
@@ -541,10 +597,32 @@ func (rc *runContext) execute(
 // change on either side (the basename comes from [remote.WorkspaceStampName],
 // declared in internal/remote/stamp.go) silently disables the lease.
 //
-// fd 9 is inherited by the requested command and by everything it forks. That
-// is accepted deliberately: a command that closes or rewrites fd 9 forfeits its
-// own lease and nothing else, whereas dropping the lock before exec would
-// reopen the whole reclaim race the lease exists to close.
+// Why the go-ahead travels on stdin, and not as an operand or on stderr (plan
+// D-002): argv is persisted verbatim by internal/remote/ops.go's debug record
+// into `.rexec/diagnostics.log`, and neither the token nor the triple may reach
+// such a record (REQ-028); stderr is caller-visible output, so using it would
+// be a new output mode FR-031 forbids. Stdout already carries a filtered
+// sentinel, which is the released precedent for the wrapper's report, and stdin
+// is the only remaining client-to-wrapper direction. [remote.Client.SSHArgs]
+// requests no pty, so the remote standard input is a pipe and a POSIX `read`
+// consumes no byte past the newline: the caller's own stream reaches the
+// requested command intact behind the two preamble lines.
+//
+// What the exclusion hold does NOT close, stated rather than defended away.
+//
+// The guarantee is conditional on participation: it holds for a workspace only
+// while every client touching it implements FR-031, because a protocol binds
+// only its participants. A released pre-v0.6.0 client honors the stamp and the
+// age threshold and takes no lock at all, which is the v0.5.0 status quo rather
+// than a regression, and is exactly why the stamp lease above is retained.
+//
+// Both descriptors are inherited by the requested command and by everything it
+// forks. That is accepted deliberately: a command that closes or rewrites fd 7
+// or fd 9 forfeits its own invocation's custody and nothing else, whereas
+// dropping either before exec would reopen the removal race they exist to
+// close. The same boundary covers a command that overwrites the exclusion
+// object's token with another well-formed value — caller-authoritative
+// forfeiture, not a detected fault.
 //
 // Scratch creation and removal are symlink-safe even though both run through
 // ancestors the requested command itself can write, which is the threat: the
@@ -563,15 +641,17 @@ func (rc *runContext) execute(
 // the parent is not re-resolved at cleanup (H4). Without them `rm -rf` follows
 // the planted link and deletes somewhere else entirely on the worker.
 //
-// LIMITATION (Codex round-3 review): the checks above are validated at
-// cleanup TIME, not held across it — there is no lock protecting the window
-// between the check and the `rm -rf`. A background descendant the command
-// left running (e.g. a detached daemon it spawned) can swap the parent for a
-// symlink after cleanup's checks pass but before `rm -rf` walks it, and
-// redirect the removal. The worker runs caller-authoritative code, and
-// nothing here defends against that command's own descendants racing its own
-// cleanup — only against an unrelated, uninvolved path being reached by
-// mistake.
+// LIMITATION (Codex round-3 review), and not one FR-031 closes: the checks
+// above are validated at cleanup TIME, not held across it — there is no lock
+// protecting the window between the check and the `rm -rf`. A background
+// descendant the command left running (e.g. a detached daemon it spawned) can
+// swap the parent for a symlink after cleanup's checks pass but before
+// `rm -rf` walks it, and redirect the removal. The worker runs
+// caller-authoritative code, and nothing here defends against that command's
+// own descendants racing its own cleanup — only against an unrelated,
+// uninvolved path being reached by mistake. The exclusion hold is orthogonal:
+// it excludes whole-workspace removal by another rexec operation, not a
+// command's own descendants rearranging the tree under its own TMPDIR.
 //
 // Cross-file contract with [groupPreamble], which strips exactly this line from
 // the command's stdout, and with [remote.Client.TerminateGroup], which signals
@@ -581,8 +661,39 @@ func (rc *runContext) execute(
 // Requirements beyond the POSIX shell: util-linux `flock(1)` for the lease and
 // GNU `readlink -f` for the cleanup containment check, both guaranteed by the
 // Debian worker baseline the compatibility probe validates.
+// wrapperExitNoProvenHold is the wrapper's own status for every no-proven-hold
+// outcome: an unusable object, a lock it could not take, a token that is not
+// complete, a triple that differs, or a go-ahead that never arrived. It is the
+// wrapper's report of why it started nothing and is never the requested
+// command's status, because the requested command provably never ran.
+//
+// The client does not classify on it: the discriminator is whether the client
+// ever sent the go-ahead, which is the only boundary FR-031 makes observable.
+// The status exists so a worker-side diagnostic can say which wrapper failed.
+const wrapperExitNoProvenHold = 71
+
+// wrapperExitNoProvenHoldText is the same status as shell text, because the
+// leader script below is a const expression and strconv is not available in
+// one. TestWrapperExitStatusTextMatches pins the two together.
+const wrapperExitNoProvenHoldText = "71"
+
 const (
 	runGroupSentinel = "rexec-run-pgid "
+
+	// runHoldSentinel is the whole proven-hold report: one fixed line, on the
+	// same filtered stdout as the process-group line and carrying no field at
+	// all. It deliberately carries neither the identity triple nor the token,
+	// because stdout is a stream a caller can capture and a diagnostic can
+	// quote, and REQ-028 forbids either value on any such surface; the client
+	// already knows the triple it supplied, so a report that merely says "the
+	// triple I hold equals the one you sent" is complete.
+	runHoldSentinel = "rexec-run-hold"
+
+	// runGoAheadLine is the client's answer, the second line of the wrapper's
+	// stdin preamble. Withholding it is expressed by ending that stream without
+	// it, so the wrapper distinguishes "start" from "stop" without a second
+	// vocabulary.
+	runGoAheadLine = "rexec-run-go"
 
 	runGroupScript = `inner=$1; sentinel=$2; shift 2
 setsid sh -c "$inner" rexec-group "$sentinel" "$@"
@@ -593,8 +704,62 @@ exit "$status"`
 ( printf '%s%s\n' "$1" "$pgid" )
 scratch=$2
 stamp=$3
+workspace=$4
+object=$5
+holdline=$6
+goahead=$7
+deadline=$8
 parent=${scratch%/*}
-shift 3
+shift 8
+
+` + remote.ExclusionShellFunctions + `
+
+# FR-031 execution hold and proven-hold handshake, run before the workspace
+# lease and the scratch setup so that a wrapper which cannot prove custody has
+# created nothing, leased nothing, and started nothing.
+#
+# Line one of the two-line stdin preamble carries the identity triple the span
+# holder reported. It arrives on stdin rather than in argv because argv is
+# persisted verbatim -- internal/remote/ops.go logs it at debug level into
+# .rexec/diagnostics.log -- and the token must reach no such record (REQ-028).
+# A POSIX read consumes no byte past the newline from a pipe, and SSHArgs never
+# requests a pty, so the caller's own stdin reaches the requested command below
+# byte for byte.
+rexec_dev=''
+rexec_ino=''
+rexec_token=''
+read -r rexec_dev rexec_ino rexec_token || exit ` + wrapperExitNoProvenHoldText + `
+canonical=$(rexec_exclusion_canonical "$workspace" "$object") || exit ` + wrapperExitNoProvenHoldText + `
+# lstat first, then the read-only open and the descriptor verification under the
+# open-and-verify deadline; the shared flock is taken outside it, because a wait
+# behind a legitimate exclusive hold is contention rather than a hang and must
+# never be cut short (FR-031 Containment, Bounded open and verification).
+rexec_exclusion_open "$object" "$canonical" "$deadline" ` + wrapperExitNoProvenHoldText + ` || exit ` + wrapperExitNoProvenHoldText + `
+flock -s 7 || exit ` + wrapperExitNoProvenHoldText + `
+# The token is read from the locked descriptor under that same lock: a token
+# read without a held lock proves nothing (FR-031 Publication).
+held_token=''
+read -r held_token <&7 2>/dev/null || :
+rexec_exclusion_token_ok "$held_token" || exit ` + wrapperExitNoProvenHoldText + `
+held_identity=$(rexec_exclusion_identity || :)
+# All three components, never the path: the path resolves just as well to a
+# replacement object bootstrapped after a removal, and a freed inode number is
+# reusable by that very replacement (EC-033).
+[ "$held_identity" = "$rexec_dev $rexec_ino" ] || exit ` + wrapperExitNoProvenHoldText + `
+[ "$held_token" = "$rexec_token" ] || exit ` + wrapperExitNoProvenHoldText + `
+printf '%s\n' "$holdline"
+# Nothing starts until the client answers. An ended stream, or any line that is
+# not the go-ahead, means the go-ahead was withheld: the wrapper exits having
+# started nothing, which is what makes "no command started" enforceable rather
+# than an assertion about the unobservable instant of exec.
+rexec_go=''
+read -r rexec_go || exit ` + wrapperExitNoProvenHoldText + `
+[ "$rexec_go" = "$goahead" ] || exit ` + wrapperExitNoProvenHoldText + `
+# fd 7 stays open, unlocked by nothing but this shell's death, for the whole of
+# the wrapper's lifetime, and is inherited by the requested command exactly as
+# fd 9 below is: a command that closes it forfeits its own invocation's custody
+# and nothing else, whereas dropping the hold before exec would reopen the
+# removal race the hold exists to close (FR-031 Execution hold).
 # Probe the stamp before exec redirects onto it: a redirection failure on the
 # special builtin exec kills a non-interactive shell outright, so the caller
 # would get a bare status with no explanation of which path was unusable.
@@ -664,10 +829,144 @@ exit "$status"`
 // rather than derived in the shell so the basename never becomes a literal the
 // worker and internal/remote/stamp.go could disagree about. The wrapper leases
 // the workspace through it for the command's whole lifetime.
-func groupedArgv(argv []string, scratch, stamp string) []string {
-	wrapped := make([]string, 0, len(argv)+8)
-	wrapped = append(wrapped, "sh", "-c", runGroupScript, "rexec-run", runGroupLeaderScript, runGroupSentinel, scratch, stamp)
+func groupedArgv(argv []string, scratch, stamp string, hold wrapperHold) []string {
+	wrapped := make([]string, 0, len(argv)+11)
+	wrapped = append(wrapped, "sh", "-c", runGroupScript, "rexec-run", runGroupLeaderScript, runGroupSentinel,
+		scratch, stamp, hold.workspace, hold.object, runHoldSentinel, runGoAheadLine,
+		strconv.Itoa(int(remote.ExclusionOpenVerifyDeadline.Seconds())))
 	return append(wrapped, argv...)
+}
+
+// wrapperHold names the exclusion object the wrapper must prove custody of.
+//
+// Both values are worker paths derived by the client and passed as operands,
+// never re-derived in the shell, so the wrapper and internal/remote cannot
+// disagree about the object's basename. Neither carries a secret: the identity
+// triple travels on stdin (REQ-028) and nothing in this struct reaches it.
+type wrapperHold struct {
+	// workspace is the workspace root directory, resolved on the worker to the
+	// canonical path the opened descriptor must match.
+	workspace string
+	// object is the exclusion object's path inside that workspace.
+	object string
+}
+
+// wrapperHoldFor derives the wrapper's hold operands from the run's paths.
+func wrapperHoldFor(paths runPaths) wrapperHold {
+	return wrapperHold{workspace: paths.workspace, object: remote.ExclusionObjectPath(paths.workspace)}
+}
+
+// wrapperStdin is the client half of the two-line stdin preamble: the identity
+// triple the span holder reported, then — once the wrapper has reported a
+// proven hold — the go-ahead, and then the caller's own stream unaltered
+// (FR-031 Identity propagation, plan D-002).
+//
+// It is a real pipe rather than an io.Reader handed to os/exec, and that is
+// load-bearing. os/exec interposes a copy goroutine for any stdin that is not
+// an *os.File, and Cmd.WaitDelay then bounds that goroutine after the child
+// exits: every run whose caller keeps stdin open — an interactive terminal is
+// the ordinary case — would pay that delay and come back with ErrWaitDelay
+// instead of the command's own status. Writing into a pipe the child owns
+// keeps the released status pass-through exactly as it was.
+//
+// Why the go-ahead cannot simply be written up front: it is an answer. The
+// wrapper must have proved custody before the client commits to starting the
+// command, so line two is written only when the report arrives, and a client
+// that withholds it closes the write end instead — which the wrapper reads as
+// end of stream and exits without starting anything.
+type wrapperStdin struct {
+	// child is the read end handed to the transport; caller keeps its own end.
+	child *os.File
+	w     *os.File
+	// caller is the invocation's own standard input, spliced in after the
+	// go-ahead. It is copied by this type rather than dup'ed, because the
+	// preamble and the caller's bytes must share one stream.
+	caller io.Reader
+
+	once stdsync.Once
+	sent atomicBool
+	// closeOnce guards the write end against the double close of a normal
+	// return racing the splice goroutine's own end-of-stream close.
+	closeOnce stdsync.Once
+}
+
+// newWrapperStdin opens the pipe and writes line one immediately.
+//
+// Line one is written before the transport starts, which is safe because a
+// pipe's buffer far exceeds one identity line, so no reader is needed yet.
+func newWrapperStdin(triple remote.IdentityTriple, caller io.Reader) (*wrapperStdin, error) {
+	child, w, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("preparing the remote command's standard input: %w", err)
+	}
+	s := &wrapperStdin{child: child, w: w, caller: caller}
+	// The triple is written and never logged: it carries the generation token
+	// (REQ-028).
+	if _, err := fmt.Fprintf(w, "%d %d %s\n", triple.Device, triple.Inode, triple.Token); err != nil {
+		s.close()
+		return nil, fmt.Errorf("sending the exclusion identity to the remote command: %w", err)
+	}
+	return s, nil
+}
+
+// goAhead answers a proven-hold report: it writes line two and then splices the
+// caller's own stdin behind it.
+//
+// It is idempotent and safe to call from the stdout-copying goroutine. The
+// splice runs on its own goroutine because the caller's stdin may never end;
+// closing the write end is what releases it, and a blocked copy holds nothing
+// this invocation needs.
+func (s *wrapperStdin) goAhead() {
+	s.once.Do(func() {
+		if _, err := io.WriteString(s.w, runGoAheadLine+"\n"); err != nil {
+			slog.Debug("sending the go-ahead to the remote command wrapper", "error", err)
+			return
+		}
+		s.sent.set()
+		go func() {
+			if s.caller != nil {
+				_, _ = io.Copy(s.w, s.caller)
+			}
+			// End of the caller's stream is end of the command's stdin.
+			s.closeWrite()
+		}()
+	})
+}
+
+// sentGoAhead reports whether the client ever committed to starting the
+// requested command. It is the client-side half of FR-031's start boundary: no
+// go-ahead means the wrapper started nothing, whatever else happened.
+func (s *wrapperStdin) sentGoAhead() bool { return s.sent.get() }
+
+func (s *wrapperStdin) closeWrite() {
+	s.closeOnce.Do(func() { _ = s.w.Close() })
+}
+
+// close releases both ends. The read end is the client's own copy of the
+// descriptor the transport duplicated into the child, so closing it after the
+// run neither disturbs the child nor leaks a descriptor per invocation.
+func (s *wrapperStdin) close() {
+	s.closeWrite()
+	_ = s.child.Close()
+}
+
+// atomicBool is a mutex-guarded flag rather than sync/atomic so that this file
+// keeps one concurrency vocabulary; it is written once and read once.
+type atomicBool struct {
+	mu stdsync.Mutex
+	v  bool
+}
+
+func (b *atomicBool) set() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.v = true
+}
+
+func (b *atomicBool) get() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.v
 }
 
 // maxGroupPreamble bounds how many bytes may be withheld while the preamble is
@@ -677,82 +976,176 @@ func groupedArgv(argv []string, scratch, stamp string) []string {
 const maxGroupPreamble = 256
 
 // groupPreamble forwards the remote command's stdout to dst after removing the
-// single line [runGroupLeaderScript] writes ahead of it, and records the process
-// group id that line carries.
+// two protocol lines [runGroupLeaderScript] writes ahead of it — the process
+// group id and the proven-hold report — and records what each carries.
 //
 // The caller's stdout must receive exactly the command's own bytes, so this is a
 // filter rather than a parser of command output: it inspects only the bytes
-// before the wrapper's first newline, and any stream that does not begin with
-// the sentinel is passed through untouched — including one where the wrapper
-// never ran because the transport failed first.
+// before each protocol line's newline, and any stream that does not begin with
+// the expected sentinel is passed through untouched — including one where the
+// wrapper never ran because the transport failed first, and one where the
+// wrapper failed to prove a hold and therefore never reported.
+//
+// Ordering is guaranteed by the wrapper rather than assumed here: the group id
+// is printed before anything else, the report follows it, and the requested
+// command cannot write a byte until the client has answered the report, so no
+// command output can ever be mistaken for either line.
 //
 // The mutex is not decorative. os/exec copies the child's output on its own
-// goroutine, while groupID and flush are called from the goroutine that drove
-// Run once it returns.
+// goroutine, while groupID, provenHold and flush are called from the goroutine
+// that drove Run once it returns.
 type groupPreamble struct {
 	dst io.Writer
 
+	// onProvenHold is called exactly once, on the stdout-copying goroutine, the
+	// moment the wrapper's report is classified. It is how the report reaches
+	// the client's answer: the go-ahead cannot be sent before this fires, which
+	// is what makes "the command had not started" decidable (FR-031 Proven
+	// hold). A nil value disables the handshake's client half, which is what
+	// the tests exercising the released filter alone use.
+	onProvenHold func()
+
 	mu stdsync.Mutex
-	// buf holds the bytes withheld while the preamble is still undecided; it is
-	// empty once resolved is true.
-	buf []byte
-	// resolved records that the leading bytes have been classified, after which
-	// every write goes straight through.
-	resolved bool
+	// buf holds the bytes withheld while a protocol line is still undecided; it
+	// is empty once stage reaches preambleDone.
+	buf   []byte
+	stage preambleStage
+	// notified records that onProvenHold has already run, so a second Write
+	// cannot answer the same report twice.
+	notified bool
 	pgid     int
+	proven   bool
 }
 
+// preambleStage is which protocol line the filter is still looking for.
+type preambleStage int
+
+const (
+	preambleGroupID preambleStage = iota
+	preambleProvenHold
+	preambleDone
+)
+
 func (g *groupPreamble) Write(p []byte) (int, error) {
+	n, notify, err := g.write(p)
+	// Called outside the mutex: the callback writes the go-ahead into the
+	// wrapper's stdin, and holding this filter's lock across another stream's
+	// write is how one blocked pipe would stall the other.
+	if notify != nil {
+		notify()
+	}
+	return n, err
+}
+
+func (g *groupPreamble) write(p []byte) (int, func(), error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.resolved {
-		return g.dst.Write(p)
+	if g.stage == preambleDone {
+		n, err := g.dst.Write(p)
+		return n, nil, err
 	}
 
 	g.buf = append(g.buf, p...)
-	if !g.resolve() {
-		return len(p), nil
+	notify := g.resolve()
+	if g.stage != preambleDone {
+		return len(p), notify, nil
 	}
 	rest := g.buf
 	g.buf = nil
 	if len(rest) == 0 {
-		return len(p), nil
+		return len(p), notify, nil
 	}
 	// The count reported is always the caller's own, because the buffered bytes
 	// it is now paying for were already acknowledged by an earlier call.
 	_, err := g.dst.Write(rest)
-	return len(p), err
+	return len(p), notify, err
 }
 
-// resolve classifies the withheld bytes, reporting whether a decision was
-// reached. When it returns true, buf holds exactly the bytes still owed to dst:
-// empty or the remainder after a consumed preamble line, and the whole buffer
-// for any stream that turned out not to carry one.
-func (g *groupPreamble) resolve() bool {
-	sentinel := []byte(runGroupSentinel)
-	switch {
-	case len(g.buf) < len(sentinel):
-		// Still a possible prefix of the sentinel: withhold and wait for more.
-		if bytes.HasPrefix(sentinel, g.buf) {
-			return false
-		}
-	case bytes.HasPrefix(g.buf, sentinel):
-		end := bytes.IndexByte(g.buf, '\n')
-		if end < 0 {
-			if len(g.buf) <= maxGroupPreamble {
-				return false
+// resolve classifies as many of the withheld protocol lines as the buffer
+// allows, returning the callback the caller must run once it has released the
+// mutex. When stage reaches preambleDone, buf holds exactly the bytes still
+// owed to dst: empty, the remainder after the consumed lines, or the whole
+// buffer for a stream that turned out not to carry them.
+func (g *groupPreamble) resolve() func() {
+	for {
+		switch g.stage {
+		case preambleGroupID:
+			rest, end, state := g.peekLine(runGroupSentinel)
+			switch state {
+			case preambleNeedMore:
+				return nil
+			case preambleNoMatch:
+				g.stage = preambleDone
+				return nil
 			}
-			break
-		}
-		// A malformed id is not worth a diagnostic: the line is forwarded like
-		// any other output and the invocation simply has no group to kill.
-		if pgid, err := strconv.Atoi(string(g.buf[len(sentinel):end])); err == nil {
+			// A malformed id is not worth a diagnostic: the line is forwarded
+			// like any other output and the invocation simply has no group to
+			// kill. It also ends the classification, because a stream that did
+			// not carry a well-formed group line is not this wrapper's.
+			pgid, err := strconv.Atoi(rest)
+			if err != nil {
+				g.stage = preambleDone
+				return nil
+			}
 			g.pgid = pgid
 			g.buf = g.buf[end+1:]
+			g.stage = preambleProvenHold
+		case preambleProvenHold:
+			rest, end, state := g.peekLine(runHoldSentinel)
+			// The report is the bare sentinel: a line carrying anything after
+			// it is not this protocol's and is surrendered to the caller.
+			if state == preambleNeedMore {
+				return nil
+			}
+			if state == preambleNoMatch || rest != "" {
+				g.stage = preambleDone
+				return nil
+			}
+			g.buf = g.buf[end+1:]
+			g.proven = true
+			g.stage = preambleDone
+			if g.notified || g.onProvenHold == nil {
+				return nil
+			}
+			g.notified = true
+			return g.onProvenHold
+		default:
+			return nil
 		}
 	}
-	g.resolved = true
-	return true
+}
+
+// peekLineState is what the buffer can currently say about one protocol line.
+type peekLineState int
+
+const (
+	preambleNeedMore peekLineState = iota
+	preambleNoMatch
+	preambleFound
+)
+
+// peekLine classifies the head of buf against one sentinel without consuming
+// it, returning the text between the sentinel and the newline and that
+// newline's index.
+func (g *groupPreamble) peekLine(sentinel string) (string, int, peekLineState) {
+	if len(g.buf) < len(sentinel) {
+		// Still a possible prefix of the sentinel: withhold and wait for more.
+		if bytes.HasPrefix([]byte(sentinel), g.buf) {
+			return "", 0, preambleNeedMore
+		}
+		return "", 0, preambleNoMatch
+	}
+	if !bytes.HasPrefix(g.buf, []byte(sentinel)) {
+		return "", 0, preambleNoMatch
+	}
+	end := bytes.IndexByte(g.buf, '\n')
+	if end < 0 {
+		if len(g.buf) <= maxGroupPreamble {
+			return "", 0, preambleNeedMore
+		}
+		return "", 0, preambleNoMatch
+	}
+	return string(g.buf[len(sentinel):end]), end, preambleFound
 }
 
 // flush releases any withheld bytes. It must be called once the run has ended,
@@ -762,7 +1155,7 @@ func (g *groupPreamble) flush() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	rest := g.buf
-	g.buf, g.resolved = nil, true
+	g.buf, g.stage = nil, preambleDone
 	if len(rest) == 0 {
 		return nil
 	}
@@ -776,6 +1169,15 @@ func (g *groupPreamble) groupID() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.pgid
+}
+
+// provenHold reports whether the wrapper reported a proven hold on the
+// exclusion object. It is false for every wrapper that could not prove one, and
+// for every run whose transport died before the report.
+func (g *groupPreamble) provenHold() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.proven
 }
 
 // terminateRemoteGroup makes the bounded best-effort attempt to stop a command

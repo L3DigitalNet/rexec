@@ -652,6 +652,10 @@ func TestStdinReachesTheCommandUnchanged(t *testing.T) {
 		input []byte
 	}{
 		{name: "small argv", args: []string{"--", "sh", "-c", "cat > stdin.out"}, input: []byte("hello\n")},
+		// One unterminated byte is the case a wrapper that reads past its own
+		// go-ahead line loses: the caller's first byte follows that newline
+		// immediately, with nothing after it to hide the loss (FR-031 D-002).
+		{name: "first byte after the preamble", args: []string{"--", "sh", "-c", "cat > stdin.out"}, input: []byte("x")},
 		{name: "small shell", args: []string{"--shell", "cat > stdin.out"}, input: []byte("hello\n")},
 		{name: "large argv", args: []string{"--", "sh", "-c", "cat > stdin.out"}, input: []byte(strings.Repeat("payload-", 40000))},
 		{name: "binary shell", args: []string{"--shell", "cat > stdin.out"}, input: binary},
@@ -732,11 +736,15 @@ func TestRunWrapperKeepsCommandStatusUnderASessionLeader(t *testing.T) {
 	workspace := t.TempDir()
 	scratch := filepath.Join(workspace, "scratch", "rexec-inv-1")
 	stamp := filepath.Join(workspace, remote.WorkspaceStampName)
-	wrapped := shell.QuoteCommand(groupedArgv([]string{"sh", "-c", `test -d "$TMPDIR"; printf 'out\n'; exit 7`}, scratch, stamp))
+	f := stageWrapperFixture(t, workspace)
+	wrapped := shell.QuoteCommand(groupedArgv([]string{"sh", "-c", `test -d "$TMPDIR"; printf 'out\n'; exit 7`}, scratch, stamp, f.hold))
 
 	var out strings.Builder
 	preamble := &groupPreamble{dst: &out}
 	cmd := exec.Command("setsid", "sh", "-c", wrapped) // #nosec G204 -- the argv is built by the code under test.
+	// The wrapper proves its hold before it runs anything, so every direct
+	// launch supplies the two-line preamble the client would have sent.
+	cmd.Stdin = f.preamble("")
 	cmd.Stdout = preamble
 	err := cmd.Run()
 	if flushErr := preamble.flush(); flushErr != nil {
@@ -885,7 +893,15 @@ const detachedSSH = `#!/bin/sh
 set -u
 for cmd; do :; done
 printf '%s\n' "$cmd" >> "$REXEC_TEST_SSH_LOG"
-setsid sh -c 'eval "$1"' rexec-fake-sshd "$cmd" &
+# fd 3 carries this transport's own stdin into the background job, and the
+# save is not decorative: POSIX redirects an asynchronous command's standard
+# input to /dev/null before any explicit redirection, so a plain
+# re-dup of fd 0 would only re-dup that /dev/null. Without the forward the run
+# wrapper never receives the identity line of its stdin preamble, and every
+# detached case would fail the handshake instead of reaching the execute phase.
+# A real ssh forwards stdin to the remote command.
+exec 3<&0
+setsid sh -c 'eval "$1"' rexec-fake-sshd "$cmd" <&3 &
 wait $!
 `
 
@@ -1976,8 +1992,10 @@ func TestRunWrapperCreatesTheScratchParentAndRemovesTheInvocationDirectory(t *te
 	scratch := filepath.Join(scratchParent, "rexec-inv-1")
 	probe := filepath.Join(workspace, "seen")
 
-	argv := groupedArgv([]string{"sh", "-c", `printf '%s' "$TMPDIR" > "$0"; test -d "$TMPDIR"`, probe}, scratch, filepath.Join(workspace, remote.WorkspaceStampName))
+	f := stageWrapperFixture(t, workspace)
+	argv := groupedArgv([]string{"sh", "-c", `printf '%s' "$TMPDIR" > "$0"; test -d "$TMPDIR"`, probe}, scratch, filepath.Join(workspace, remote.WorkspaceStampName), f.hold)
 	cmd := exec.Command(argv[0], argv[1:]...) // #nosec G204 -- the argv is built by the code under test.
+	cmd.Stdin = f.preamble("")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("wrapped command failed: %v (output %q)", err, out)
 	}
@@ -2007,6 +2025,7 @@ func TestRunWrapperLeasesTheWorkspaceWhileTheCommandRuns(t *testing.T) {
 	stamp := filepath.Join(workspace, remote.WorkspaceStampName)
 	probe := filepath.Join(workspace, "seen")
 
+	f := stageWrapperFixture(t, workspace)
 	if err := os.WriteFile(stamp, nil, 0o600); err != nil {
 		t.Fatalf("create stamp: %v", err)
 	}
@@ -2020,8 +2039,9 @@ func TestRunWrapperLeasesTheWorkspaceWhileTheCommandRuns(t *testing.T) {
 		"sh", "-c",
 		`flock -n -x "$0" true && printf UNLOCKED > "$1" || printf LEASED > "$1"`,
 		stamp, probe,
-	}, scratch, stamp)
+	}, scratch, stamp, f.hold)
 	cmd := exec.Command(argv[0], argv[1:]...) // #nosec G204 -- the argv is built by the code under test.
+	cmd.Stdin = f.preamble("")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("wrapped command failed: %v (output %q)", err, out)
 	}
@@ -2095,8 +2115,10 @@ func TestRunWrapperRefusesSymlinkedScratchPaths(t *testing.T) {
 			scratch := tc.link(t, workspace, victim)
 			stamp := filepath.Join(workspace, remote.WorkspaceStampName)
 
-			argv := groupedArgv([]string{"sh", "-c", "exit 0"}, scratch, stamp)
+			f := stageWrapperFixture(t, workspace)
+			argv := groupedArgv([]string{"sh", "-c", "exit 0"}, scratch, stamp, f.hold)
 			cmd := exec.Command(argv[0], argv[1:]...) // #nosec G204 -- the argv is built by the code under test.
+			cmd.Stdin = f.preamble("")
 			out, err := cmd.CombinedOutput()
 
 			var exitErr *exec.ExitError
@@ -2126,8 +2148,10 @@ func TestRunWrapperCleanupDoesNotRemoveThroughASwappedSymlink(t *testing.T) {
 		t.Fatalf("seed victim: %v", err)
 	}
 
-	argv := groupedArgv([]string{"sh", "-c", `rmdir "$TMPDIR" && ln -s "$0" "$TMPDIR"`, victim}, scratch, stamp)
+	f := stageWrapperFixture(t, workspace)
+	argv := groupedArgv([]string{"sh", "-c", `rmdir "$TMPDIR" && ln -s "$0" "$TMPDIR"`, victim}, scratch, stamp, f.hold)
 	cmd := exec.Command(argv[0], argv[1:]...) // #nosec G204 -- the argv is built by the code under test.
+	cmd.Stdin = f.preamble("")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("wrapped command failed: %v (output %q)", err, out)
 	}
@@ -2162,8 +2186,10 @@ func TestRunWrapperCleanupDoesNotRemoveThroughASwappedAncestor(t *testing.T) {
 	}
 
 	swap := `cd "$0" && mv ` + scratchDirName + ` ` + scratchDirName + `.real && ln -s "$1" ` + scratchDirName
-	argv := groupedArgv([]string{"sh", "-c", swap, workspace, victim}, scratch, stamp)
+	f := stageWrapperFixture(t, workspace)
+	argv := groupedArgv([]string{"sh", "-c", swap, workspace, victim}, scratch, stamp, f.hold)
 	cmd := exec.Command(argv[0], argv[1:]...) // #nosec G204 -- the argv is built by the code under test.
+	cmd.Stdin = f.preamble("")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("wrapped command failed: %v (output %q)", err, out)
 	}
@@ -2207,5 +2233,465 @@ func TestCleanVariantsTreatLeakedScratchAsWorkspaceState(t *testing.T) {
 				mustBeGone(t, leaked, tc.name+" clean left leaked scratch behind")
 			}
 		})
+	}
+}
+
+// ---- FR-031 T4: the wrapper's execution hold and the proven-hold handshake ----
+//
+// The wrapper is exercised at two levels, and the split is deliberate. The
+// cases below that drive a whole invocation prove the client half — what the
+// caller's exit status and record say — while the cases that launch the wrapper
+// directly prove the worker half against a real filesystem, with util-linux
+// `flock(1)` from a second process as the oracle, exactly as a concurrent
+// `reclaim` would observe it.
+
+// wrapperFixture is a staged workspace the wrapper can prove custody of: a
+// well-formed exclusion object, the hold operands the client derives, and the
+// two-line stdin preamble the client sends.
+type wrapperFixture struct {
+	workspace string
+	object    string
+	hold      wrapperHold
+	triple    remote.IdentityTriple
+}
+
+// stageWrapperFixture prepares a workspace carrying a valid exclusion object
+// and reads back the identity triple a live span holder would have reported for
+// it. The triple is read here rather than invented because the wrapper compares
+// all three components against what it finds under its own lock, so a fabricated
+// device or inode would fail the case for the wrong reason.
+func stageWrapperFixture(t *testing.T, workspace string) wrapperFixture {
+	t.Helper()
+	object := stageExclusionObject(t, workspace)
+	info, err := os.Stat(object)
+	if err != nil {
+		t.Fatalf("stat the staged exclusion object: %v", err)
+	}
+	sys, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Skip("the exclusion identity needs a POSIX stat")
+	}
+	bytes, err := os.ReadFile(object) // #nosec G304 -- the test's own staged object.
+	if err != nil {
+		t.Fatalf("read the staged token: %v", err)
+	}
+	return wrapperFixture{
+		workspace: workspace,
+		object:    object,
+		hold:      wrapperHold{workspace: workspace, object: object},
+		triple: remote.IdentityTriple{
+			Device: uint64(sys.Dev),
+			Inode:  sys.Ino,
+			Token:  strings.TrimSpace(string(bytes)),
+		},
+	}
+}
+
+// identityLine is line one of the wrapper's stdin preamble.
+func (f wrapperFixture) identityLine() string {
+	return fmt.Sprintf("%d %d %s\n", f.triple.Device, f.triple.Inode, f.triple.Token)
+}
+
+// preamble is the complete two-line preamble followed by caller bytes, which is
+// what a client that answered the report sends.
+func (f wrapperFixture) preamble(caller string) io.Reader {
+	return strings.NewReader(f.identityLine() + runGoAheadLine + "\n" + caller)
+}
+
+// The wrapper's status text is spliced into the leader script as a literal
+// because a const expression cannot call strconv; the two must agree or a
+// no-proven-hold wrapper would exit with a status nothing recognizes.
+func TestWrapperExitStatusTextMatchesItsNumber(t *testing.T) {
+	if got := strconv.Itoa(wrapperExitNoProvenHold); got != wrapperExitNoProvenHoldText {
+		t.Errorf("wrapperExitNoProvenHoldText = %q, want %q", wrapperExitNoProvenHoldText, got)
+	}
+}
+
+// ---- PV-T4-001: the wrapper's own hold covers its whole lifetime ----
+
+// The wrapper holds the exclusion object shared for as long as it lives, with
+// no separate span holder in existence at all (REQ-009).
+//
+// No holder is the strongest form of the claim the proof needs: execution must
+// not depend on a separate holder that can die under a live command, so the
+// probe that fails here fails because of the wrapper's own hold and nothing
+// else. It is the same `flock -n -x` probe `reclaim` makes.
+func TestWrapperHoldExcludesRemovalForItsWholeLifetime(t *testing.T) {
+	flockBin := exclusionFlock(t)
+	workspace := t.TempDir()
+	f := stageWrapperFixture(t, workspace)
+	scratch := filepath.Join(workspace, scratchDirName, "rexec-inv-1")
+	stamp := filepath.Join(workspace, remote.WorkspaceStampName)
+	probe := filepath.Join(workspace, "probe")
+
+	argv := groupedArgv([]string{
+		"sh", "-c",
+		flockBin + ` -n -x "$0" -c true >/dev/null 2>&1 && printf 'acquired' > "$1" || printf 'excluded' > "$1"`,
+		f.object, probe,
+	}, scratch, stamp, f.hold)
+	cmd := exec.Command(argv[0], argv[1:]...) // #nosec G204 -- the argv is built by the code under test.
+	cmd.Stdin = f.preamble("")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("wrapped command failed: %v (output %q)", err, out)
+	}
+
+	seen, err := os.ReadFile(probe) // #nosec G304 -- the test's own temp directory.
+	if err != nil {
+		t.Fatalf("read the exclusion probe: %v", err)
+	}
+	if string(seen) != "excluded" {
+		t.Errorf("exclusive probe of %s while the command ran = %q, want excluded", f.object, seen)
+	}
+	if !probeExclusive(t, flockBin, f.object) {
+		t.Error("the wrapper's hold survived its own exit")
+	}
+}
+
+// ---- PV-T4-002: the report, and that nothing starts before the go-ahead ----
+
+// Only a matching triple is reported, and a reported wrapper starts nothing
+// until the go-ahead arrives (REQ-010).
+//
+// The withheld-go-ahead case ends the stdin stream after line one, which is how
+// a client refuses: the wrapper reads end of stream where the answer would be
+// and exits having started nothing.
+func TestProvenHoldWaitsForTheGoAhead(t *testing.T) {
+	exclusionFlock(t)
+	for _, tc := range []struct {
+		name     string
+		stdin    func(f wrapperFixture) io.Reader
+		wantRun  bool
+		wantCode int
+	}{
+		{
+			name:     "go-ahead sent",
+			stdin:    func(f wrapperFixture) io.Reader { return f.preamble("") },
+			wantRun:  true,
+			wantCode: 0,
+		},
+		{
+			name:     "go-ahead withheld",
+			stdin:    func(f wrapperFixture) io.Reader { return strings.NewReader(f.identityLine()) },
+			wantCode: wrapperExitNoProvenHold,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workspace := t.TempDir()
+			f := stageWrapperFixture(t, workspace)
+			marker := filepath.Join(workspace, "command-ran")
+
+			argv := groupedArgv([]string{"sh", "-c", `printf 'ran' > "$0"`, marker},
+				filepath.Join(workspace, scratchDirName, "rexec-inv-1"),
+				filepath.Join(workspace, remote.WorkspaceStampName), f.hold)
+			var out strings.Builder
+			preamble := &groupPreamble{dst: &out}
+			cmd := exec.Command(argv[0], argv[1:]...) // #nosec G204 -- the argv is built by the code under test.
+			cmd.Stdin = tc.stdin(f)
+			cmd.Stdout = preamble
+			err := cmd.Run()
+			if flushErr := preamble.flush(); flushErr != nil {
+				t.Fatalf("flush: %v", flushErr)
+			}
+
+			if code := wrapperStatus(t, err); code != tc.wantCode {
+				t.Errorf("wrapper status = %d, want %d (stdout %q)", code, tc.wantCode, out.String())
+			}
+			if _, statErr := os.Stat(marker); (statErr == nil) != tc.wantRun {
+				t.Errorf("requested command ran = %v, want %v", statErr == nil, tc.wantRun)
+			}
+			// The report is protocol traffic on the filtered stream: a matching
+			// wrapper reports, and the caller's stdout never sees the line.
+			if got := preamble.provenHold(); got != true {
+				t.Errorf("proven hold reported = %v, want true", got)
+			}
+			if strings.Contains(out.String(), runHoldSentinel) {
+				t.Errorf("the proven-hold report reached the caller's stdout: %q", out.String())
+			}
+		})
+	}
+}
+
+// wrapperStatus reports the wrapper's exit status from a direct exec.
+func wrapperStatus(t *testing.T, err error) int {
+	t.Helper()
+	if err == nil {
+		return 0
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("the wrapper failed to run: %v", err)
+	}
+	return exitErr.ExitCode()
+}
+
+// ---- PV-T4-003: every no-proven-hold class ----
+
+// mutatingRsyncScript is the harness's fake rsync with one hook: the first
+// transfer of an invocation runs a shell snippet against the workspace.
+//
+// The synchronization phase is the one moment that lies between the span
+// holder's acquisition and the wrapper's own open, so it is where a test stages
+// what the wrapper will find — the same window in which a real requested
+// command, a `reclaim`, or a crashed bootstrap could leave exactly these
+// residues.
+const mutatingRsyncScript = `#!/bin/sh
+set -u
+printf '%s\n' "$*" >> "$REXEC_TEST_RSYNC_LOG"
+if [ -n "${REXEC_TEST_OBJECT_MUTATION:-}" ] && [ ! -f "$REXEC_TEST_MUTATION_DONE" ]; then
+	: > "$REXEC_TEST_MUTATION_DONE"
+	sh -c "$REXEC_TEST_OBJECT_MUTATION"
+fi
+exit 0
+`
+
+// A wrapper that cannot prove a hold reports nothing, starts nothing, and ends
+// the invocation before the command with the pre-command status (REQ-010,
+// ERR-012).
+//
+// Each mutation is applied during synchronization, after the span holder has
+// acquired and revalidated: the holder therefore succeeds and the wrapper is
+// the party that fails, which is exactly the case the handshake exists for.
+func TestProvenHoldFailuresNeverStartTheCommand(t *testing.T) {
+	flockBin := exclusionFlock(t)
+	for _, tc := range []struct {
+		name string
+		// mutation is a shell snippet run with $OBJECT set to the exclusion
+		// object's path.
+		mutation string
+	}{
+		{name: "object removed", mutation: `rm -f "$OBJECT"`},
+		{name: "object replaced by a directory", mutation: `rm -f "$OBJECT" && mkdir -p "$OBJECT"`},
+		{name: "token replaced by another well-formed token", mutation: `printf '%s\n' cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd > "$OBJECT"`},
+		{name: "token truncated", mutation: `printf 'abcd\n' > "$OBJECT"`},
+		{name: "shared lock refused", mutation: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newInproc(t)
+			p.rootConfig(t, "")
+			w := installFakeWorker(t)
+			name, started := canary(t, p)
+
+			workspace := workspaceFor(w, t)
+			object := filepath.Join(workspace, remote.ExclusionObjectName)
+			stageExclusionObject(t, workspace)
+			p.script(t, "rsync", mutatingRsyncScript)
+			t.Setenv("REXEC_TEST_MUTATION_DONE", filepath.Join(t.TempDir(), "mutated"))
+			if tc.mutation != "" {
+				t.Setenv("REXEC_TEST_OBJECT_MUTATION", "OBJECT="+object+"; "+tc.mutation)
+			} else {
+				// The lock class needs no residue: a shim refuses the wrapper's
+				// own `flock -s 7` while letting the span holder's identical
+				// first call through, so the two parties differ only in whether
+				// the lock could be taken.
+				p.script(t, "flock", refusingSecondFlockShim(flockBin, filepath.Join(t.TempDir(), "flock-seen")))
+			}
+
+			code := run([]string{"--", name})
+			if code != statusClientOrCancelled {
+				_, stderr := p.output()
+				t.Errorf("exit status = %d, want %d (stderr %q)", code, statusClientOrCancelled, stderr)
+			}
+			if started() {
+				t.Error("a wrapper that proved no hold started the requested command")
+			}
+			rec := onlyRecord(t, p)
+			if rec.Outcome == string(reasonCommandExit) {
+				t.Errorf("outcome = %q, want a pre-command failure", rec.Outcome)
+			}
+		})
+	}
+}
+
+// refusingSecondFlockShim lets the first `flock -s 7` of a test succeed and
+// refuses every later one.
+//
+// Cross-file contract with internal/remote's ExclusionShellFunctions and with
+// the wrapper's own call site: both take the object's shared lock with exactly
+// `flock -s 7`, the holder first and the wrapper second, so counting that argv
+// separates them without either script knowing it is being observed.
+func refusingSecondFlockShim(flockBin, counter string) string {
+	return `#!/bin/sh
+case "$*" in
+"-s 7")
+	if [ -f ` + counter + ` ]; then
+		exit 1
+	fi
+	: > ` + counter + `
+	;;
+esac
+exec ` + flockBin + ` "$@"
+`
+}
+
+// ---- PV-T4-005: neither the token nor the triple reaches an argv or a log ----
+
+// The generation token and the identity triple travel on the wrapper's stdin
+// and appear in no argv the transport records and no persisted record
+// (REQ-028).
+//
+// The token is the fixture's own staged value, so the search is for a string
+// this test knows is in play rather than for a pattern: passing it as an
+// operand instead would make the same search find it in the recorded ssh argv
+// and in diagnostics.log, which is what keeps the assertion from being vacuous.
+func TestTokenNeverInArgvOrPersistedRecords(t *testing.T) {
+	exclusionFlock(t)
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+
+	workspace := workspaceFor(w, t)
+	stageExclusionObject(t, workspace)
+	f := stageWrapperFixture(t, workspace)
+
+	if code := run([]string{"--", "true"}); code != 0 {
+		_, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0 (stderr %q)", code, stderr)
+	}
+
+	stdout, stderr := p.output()
+	surfaces := map[string]string{
+		"local ssh argv":  p.sshArgvs(t),
+		"remote commands": p.sshCommands(t),
+		"history.jsonl":   readLog(t, filepath.Join(p.repo, runlog.DirName, runlog.HistoryName)),
+		"diagnostics.log": readLog(t, filepath.Join(p.repo, runlog.DirName, runlog.DiagnosticsName)),
+		"stdout":          stdout,
+		"stderr":          stderr,
+	}
+	secrets := map[string]string{
+		"token":  f.triple.Token,
+		"device": strconv.FormatUint(f.triple.Device, 10),
+		"inode":  strconv.FormatUint(f.triple.Inode, 10),
+	}
+	for surface, text := range surfaces {
+		if strings.Contains(text, secrets["token"]) {
+			t.Errorf("the generation token reached %s: %q", surface, text)
+		}
+	}
+	// Device and inode are searched only where a whole triple would have been
+	// written as one field: a bare decimal number is too common to search for
+	// across every surface without producing accidental matches.
+	identity := secrets["device"] + " " + secrets["inode"]
+	for surface, text := range surfaces {
+		if strings.Contains(text, identity) {
+			t.Errorf("the identity triple reached %s: %q", surface, text)
+		}
+	}
+}
+
+// ---- PV-T4-006: cancellation while the wrapper is blocked in its own wait ----
+
+// Cancelling the caller while the wrapper is blocked in its shared `flock` wait
+// ends the invocation at the pre-command status, not as a lost hold and not as
+// completion-unknown (REQ-009, ERR-008, NFR-002).
+//
+// The staging is a focused wrapper integration rather than a whole invocation,
+// and that is forced rather than chosen: a live span holder's shared hold would
+// make the fixture's exclusive acquisition impossible, and a shared hold
+// compatible with the wrapper's own could never block it. No other party
+// contends here — the fixture takes its exclusive hold first, and the wrapper
+// is launched through the same transport seam the lifecycle uses, with the
+// identity line and no go-ahead.
+func TestWrapperExclusionSharedLockCancellation(t *testing.T) {
+	flockBin := exclusionFlock(t)
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	name, started := canary(t, p)
+
+	workspace := filepath.Join(t.TempDir(), "workspace")
+	f := stageWrapperFixture(t, workspace)
+	releaseFixture := holdExclusive(t, f.object)
+
+	marker := filepath.Join(t.TempDir(), "blocked")
+	p.script(t, "flock", blockedFlockShim(flockBin, marker))
+
+	rc, err := newRunContext()
+	if err != nil {
+		t.Fatalf("newRunContext: %v", err)
+	}
+	inv := targetInvocation{argv: []string{name}}
+	rec := rc.newRecorder(inv, inv.argv)
+	paths := runPaths{
+		workspace: workspace,
+		worktree:  filepath.Join(workspace, worktreeDirName),
+		workDir:   filepath.Join(workspace, worktreeDirName),
+		scratch:   filepath.Join(workspace, scratchDirName),
+	}
+	if err := os.MkdirAll(paths.worktree, 0o700); err != nil {
+		t.Fatalf("stage the mirror: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		waitForFile(marker)
+		// The blocked state is established from the wrapper's own report plus
+		// the fixture's hold still being in force — never from a sleep.
+		if probeExclusive(t, flockBin, f.object) {
+			t.Error("the fixture's exclusive hold was not in force when the caller was cancelled")
+		}
+		cancel()
+	}()
+
+	// The span holder is absent by construction; only the triple it would have
+	// reported is needed, and the fixture carries it.
+	span := &spanHolder{triple: f.triple, workspace: workspace}
+	code, runErr := rc.execute(ctx, inv, inv.argv, worker.Activation{}, paths, nil, span, rec)
+	rec.finish(code, runErr)
+	rec.close()
+
+	// (a) The wrapper really reached the shared wait.
+	blocked := readLog(t, marker)
+	if blocked == "" {
+		t.Fatal("the wrapper never reported entering the shared flock wait")
+	}
+
+	// (c) ERR-008, not ERR-012: the wrapper failed to prove nothing, because it
+	// was never asked for a report.
+	if code != statusClientOrCancelled {
+		t.Errorf("exit status = %d, want %d", code, statusClientOrCancelled)
+	}
+	if runErr == nil {
+		t.Error("a cancelled wrapper wait reported no diagnostic")
+	}
+	rec2 := onlyRecord(t, p)
+	if rec2.Outcome != string(reasonPreCommandCancelled) {
+		t.Errorf("outcome = %q, want %q", rec2.Outcome, reasonPreCommandCancelled)
+	}
+	stdout, stderr := p.output()
+	history := readLog(t, filepath.Join(p.repo, runlog.DirName, runlog.HistoryName))
+	for what, text := range map[string]string{"stdout": stdout, "stderr": stderr, "history": history} {
+		if strings.Contains(text, "exclusion_lost") {
+			t.Errorf("%s reports exclusion_lost for a cancelled wait: %q", what, text)
+		}
+	}
+
+	// (d) Nothing transferred and no side effect of the requested command.
+	if rsyncs := p.rsyncCommands(t); rsyncs != "" {
+		t.Errorf("a cancelled wrapper wait transferred something: %q", rsyncs)
+	}
+	if started() {
+		t.Error("a cancelled wrapper wait started the requested command")
+	}
+
+	// (e) The wrapper shell and the flock process it was blocked in are reaped.
+	fields := strings.Fields(blocked)
+	if len(fields) != 2 {
+		t.Fatalf("malformed progress report %q", blocked)
+	}
+	for i, label := range []string{"wrapper shell", "flock wait"} {
+		pid, convErr := strconv.Atoi(fields[i])
+		if convErr != nil {
+			t.Fatalf("malformed %s pid in %q: %v", label, blocked, convErr)
+		}
+		if processAlive(pid) {
+			t.Errorf("the %s (pid %d) survived the cancellation", label, pid)
+		}
+	}
+
+	// (f), (g) The wrapper's descriptor and lock are gone: once the fixture
+	// drops its own hold, an independent exclusive probe succeeds first try.
+	releaseFixture()
+	if !probeExclusive(t, flockBin, f.object) {
+		t.Error("an exclusive probe failed on its first attempt after the fixture released")
 	}
 }
