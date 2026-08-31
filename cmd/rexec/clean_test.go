@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/L3DigitalNet/remote-execution/internal/remote"
 	"github.com/L3DigitalNet/remote-execution/internal/safety"
 )
 
@@ -204,4 +206,141 @@ func TestCleanCacheRemovesEntriesWithHostileNames(t *testing.T) {
 		"clean --cache removed a name the transport refuses to address")
 	mustExist(t, f.worktree, "clean --cache removed the mirror")
 	mustExist(t, f.neighbour, "clean --cache reached another workspace")
+}
+
+// ---- FR-031 T7: the clean span, and what `--cache` withholds ----
+
+// spanProbingRemoveScript shadows `rm` for the duration of one test and probes
+// the exclusion object exclusively before delegating to the real binary.
+//
+// Every worker-side removal a clean performs runs `rm -rf -- <target>` through
+// PATH from internal/remote's containment script, so shadowing `rm` is what
+// puts an independent exclusive probe inside the removal itself — the moment a
+// concurrent `reclaim` would have to lose. The real binary's path arrives in an
+// environment variable resolved before the shim is installed, or this shim
+// would re-exec itself.
+const spanProbingRemoveScript = `#!/bin/sh
+set -u
+if "$REXEC_TEST_FLOCK" -n -x "$REXEC_TEST_EXCLUSION_OBJECT" -c true >/dev/null 2>&1; then
+	printf 'acquired remove\n' >> "$REXEC_TEST_PROBE_LOG"
+else
+	printf 'excluded remove\n' >> "$REXEC_TEST_PROBE_LOG"
+fi
+exec "$REXEC_TEST_REAL_RM" "$@"
+`
+
+// PV-T7-001, the `clean` half: every clean variant other than `--all` holds the
+// protected span across its whole worker-side work (FR-031 **Protected span**).
+//
+// `--all` is deliberately absent: it is an exclusive holder, not a span
+// participant, and T8 owns its custody.
+func TestCleanVariantsHoldTheExclusionSpanWhileWorking(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "default", args: []string{"clean"}},
+		{name: "cache", args: []string{"clean", "--cache"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flockBin := exclusionFlock(t)
+			realRM, err := exec.LookPath("rm")
+			if err != nil {
+				t.Skipf("a real rm is required to shadow the removal: %v", err)
+			}
+			p := newInproc(t)
+			p.rootConfig(t, "")
+			w := installFakeWorker(t)
+			workerDirs(t, w)
+			f := newCleanFixture(t, w)
+			object := stageExclusionObject(t, f.workspace)
+
+			probeLog := filepath.Join(t.TempDir(), "probe.log")
+			t.Setenv("REXEC_TEST_FLOCK", flockBin)
+			t.Setenv("REXEC_TEST_EXCLUSION_OBJECT", object)
+			t.Setenv("REXEC_TEST_PROBE_LOG", probeLog)
+			t.Setenv("REXEC_TEST_REAL_RM", realRM)
+			p.script(t, "rm", spanProbingRemoveScript)
+
+			if code := run(tc.args); code != 0 {
+				stdout, stderr := p.output()
+				t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+			}
+
+			probes := readLog(t, probeLog)
+			if strings.Contains(probes, "acquired") {
+				t.Errorf("an exclusive probe succeeded during the clean span: %q", probes)
+			}
+			if !strings.Contains(probes, "excluded remove") {
+				t.Errorf("probe log %q never recorded a removal; the span was never probed", probes)
+			}
+			// The span must already be held when the first worker-side step
+			// that reads or writes the workspace runs, not only by the time the
+			// removals start, so the holder has to be the earlier command.
+			commands := p.sshCommands(t)
+			holder := strings.Index(commands, "rexec-exclusion-holder")
+			removal := strings.Index(commands, "rexec-remove")
+			if holder < 0 {
+				t.Fatalf("%s clean started no exclusion holder: %s", tc.name, commands)
+			}
+			if removal < 0 || holder > removal {
+				t.Errorf("%s clean removed before acquiring the span: %s", tc.name, commands)
+			}
+			if !probeExclusive(t, flockBin, object) {
+				t.Errorf("the exclusion object is still held after the %s clean ended", tc.name)
+			}
+		})
+	}
+}
+
+// PV-T7-003: `clean --cache` withholds the exclusion object from removal
+// exactly as it withholds the mirror, and leaves that object's inode unchanged
+// (FR-031 **Stability**, REQ-017).
+//
+// The `last-used` stamp is the control on the other side of the withholding:
+// it is an ordinary workspace-root entry that `--cache` still removes, so a
+// variant that withheld everything it did not recognize would fail here. The
+// inode assertion is what the protocol actually rests on — an object removed
+// and recreated at the same path excludes nobody, because two parties then hold
+// two inodes at one path.
+func TestCleanCacheWithholdsTheExclusionObject(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	f := newCleanFixture(t, w)
+	object := stageExclusionObject(t, f.workspace)
+	stamp := filepath.Join(f.workspace, remote.WorkspaceStampName)
+	if err := os.WriteFile(stamp, nil, 0o600); err != nil {
+		t.Fatalf("stage the last-used stamp: %v", err)
+	}
+	before, err := os.Stat(object)
+	if err != nil {
+		t.Fatalf("stat the staged exclusion object: %v", err)
+	}
+
+	if code := run([]string{"clean", "--cache"}); code != 0 {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+
+	after, err := os.Stat(object)
+	if err != nil {
+		t.Fatalf("clean --cache removed the exclusion object: %v", err)
+	}
+	if !os.SameFile(before, after) {
+		t.Error("clean --cache replaced the exclusion object's inode")
+	}
+	mustExist(t, f.worktree, "clean --cache removed the mirror")
+	mustBeGone(t, f.sibling, "clean --cache kept mutable state beside the mirror")
+	mustBeGone(t, stamp, "clean --cache kept the last-used stamp, which it does remove")
+	mustExist(t, f.neighbour, "clean --cache reached another workspace")
+
+	// Withheld from the target set, not merely surviving the removal: the
+	// object must never have been named as a removal target at all.
+	for line := range strings.SplitSeq(p.sshCommands(t), "\n") {
+		if strings.Contains(line, "rexec-remove") && strings.Contains(line, remote.ExclusionObjectName) {
+			t.Errorf("clean --cache aimed a removal at the exclusion object: %s", line)
+		}
+	}
 }

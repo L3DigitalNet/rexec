@@ -230,6 +230,20 @@ func (rc *runContext) holdWorkspaceLock(ctx context.Context, inv targetInvocatio
 	}, nil
 }
 
+// spanPaths names the two workspace paths [runContext.acquireSpan] needs for a
+// management command.
+//
+// A management command has no requested command and therefore no working
+// directory, cache or scratch path, so the remaining [runPaths] fields are
+// deliberately zero: the holder is given only the workspace it covers and the
+// mirror it may have to bootstrap. It lives here, private to this file, only
+// because run mode derives the same two paths through [workerPaths] from a
+// worker activation this side never has; the T14 consolidation pass is where
+// the two derivations become one.
+func spanPaths(view workerView) runPaths {
+	return runPaths{workspace: view.workspace, worktree: view.worktree}
+}
+
 // control runs one fixed read-only probe and returns its standard output.
 //
 // The argv is always a real argument vector built from compiled script text
@@ -383,7 +397,30 @@ func cmdSyncTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		}
 		defer release()
 
+		// A standalone sync is a client operation that uses the workspace, so
+		// it holds exactly the span run mode holds and for the same reason: a
+		// sync that dropped the workspace's exclusion object between its passes
+		// would let `reclaim` delete the mirror it is still writing (FR-031
+		// **Protected span**, plan D-015). The span therefore opens before the
+		// first byte reaches the workspace and closes when this function
+		// returns, after the last one.
+		//
+		// It precedes EnsureWorkspace because the holder performs the arbitrated
+		// bootstrap itself when the object is absent; EnsureWorkspace stays
+		// after it for the stamp refresh, its mkdir being idempotent by then.
 		rec.enterPhase(phaseLayout)
+		span, err := rc.acquireSpan(ctx, view.compat.Layout.Workspaces, spanPaths(view))
+		if err != nil {
+			if cancelled := rc.cancellation(ctx, rec, phaseLayout); cancelled != nil {
+				return rc.fail(rec, reasonPreCommandCancelled, cancelled)
+			}
+			return rc.fail(rec, spanFailureReason(err), err)
+		}
+		// Released by holder-process death alone: this defer is the graceful
+		// path, and a killed or disconnected client releases the same hold with
+		// no cleanup step at all.
+		defer span.release()
+
 		if err := rc.client.EnsureWorkspace(ctx, view.workspace, view.worktree); err != nil {
 			return rc.fail(rec, reasonWorkerUnavailable, err)
 		}
@@ -463,6 +500,35 @@ func cmdCleanTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		}
 		defer release()
 
+		// Every clean variant other than `--all` uses the workspace rather than
+		// removing it, so it holds the same shared span a run and a sync hold,
+		// from before the remote enumeration through the last removal (FR-031
+		// **Protected span**). `--all` is deliberately excluded here: it is an
+		// exclusive holder under its own custody, and a shared hold taken first
+		// would be a hold it then had to upgrade.
+		//
+		// Acquiring the span bootstraps a workspace that does not exist yet,
+		// because the holder owns the arbitrated bootstrap. A clean of an
+		// absent workspace therefore creates it and then removes the selected
+		// targets from it, which costs a round trip and preserves the outcome;
+		// skipping the span for that case instead would leave the enumeration
+		// and the removals unprotected in exactly the case a concurrent
+		// bootstrap is most likely.
+		if !inv.opts.cleanAll {
+			rec.enterPhase(phaseLayout)
+			span, spanErr := rc.acquireSpan(ctx, view.compat.Layout.Workspaces, spanPaths(view))
+			if spanErr != nil {
+				if cancelled := rc.cancellation(ctx, rec, phaseLayout); cancelled != nil {
+					return rc.fail(rec, reasonPreCommandCancelled, cancelled)
+				}
+				return rc.fail(rec, spanFailureReason(spanErr), spanErr)
+			}
+			// Released by holder-process death alone; this defer is only the
+			// graceful path, and it deliberately outlives the removal loop
+			// below rather than ending at the enumeration.
+			defer span.release()
+		}
+
 		targets, err := rc.cleanTargets(ctx, inv, view)
 		if err != nil {
 			return rc.fail(rec, reasonWorkerUnavailable, err)
@@ -503,7 +569,16 @@ func (rc *runContext) cleanTargets(ctx context.Context, inv targetInvocation, vi
 		}
 		targets := make([]string, 0, len(entries))
 		for _, entry := range entries {
-			if entry == worktreeDirName {
+			// The exclusion object is withheld exactly as the mirror is, and
+			// for a stronger reason: FR-031's **Stability** clause is what the
+			// whole protocol rests on, because an object removed and recreated
+			// at one path leaves two parties holding two inodes at that path,
+			// each believing it excludes the other. Removing it here would also
+			// unlink the object this very invocation's span is holding. Note
+			// what is *not* withheld beside it — the `last-used` stamp is an
+			// ordinary target, which is precisely why the stamp could never be
+			// the lock (plan D-015).
+			if entry == worktreeDirName || entry == remote.ExclusionObjectName {
 				continue
 			}
 			targets = append(targets, path.Join(view.workspace, entry))

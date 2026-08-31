@@ -1298,3 +1298,116 @@ func TestCapacityFloorMatchesTheWorkerContract(t *testing.T) {
 		t.Errorf("MinFreeKiB = %d, want 5 GiB in KiB", worker.MinFreeKiB)
 	}
 }
+
+// ---- FR-031 T7: the sync span and the inspection commands that take none ----
+
+// spanProbingRsyncScript is the harness's fake rsync with an independent
+// exclusive probe of the exclusion object prepended, so every pass a `sync`
+// performs records whether a remover could have taken the workspace at that
+// moment.
+//
+// It transfers nothing, exactly as [fakeRsync] does: what is under test is
+// whether the span is held while rexec is working on the workspace, not what
+// rsync moves. The probe's binary and paths arrive in environment variables
+// rather than being resolved from the ambient PATH inside the script, matching
+// the rule the other probing shims in this package follow.
+const spanProbingRsyncScript = `#!/bin/sh
+set -u
+printf '%s\n' "$*" >> "$REXEC_TEST_RSYNC_LOG"
+if "$REXEC_TEST_FLOCK" -n -x "$REXEC_TEST_EXCLUSION_OBJECT" -c true >/dev/null 2>&1; then
+	printf 'acquired push\n' >> "$REXEC_TEST_PROBE_LOG"
+else
+	printf 'excluded push\n' >> "$REXEC_TEST_PROBE_LOG"
+fi
+exit 0
+`
+
+// PV-T7-001, the `sync` half: a standalone sync holds the same protected span
+// run mode holds, across its whole worker-side work (FR-031 **Protected
+// span**).
+//
+// The workspace is staged with a well-formed exclusion object so the holder
+// takes the ordinary object-present path; a workspace without one would send it
+// through the arbitrated bootstrap, which is a different code path from the one
+// a repeat sync exercises.
+func TestSyncHoldsTheExclusionSpanWhileItWorks(t *testing.T) {
+	flockBin := exclusionFlock(t)
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	object := stageExclusionObject(t, workspaceFor(w, t))
+
+	probeLog := filepath.Join(t.TempDir(), "probe.log")
+	t.Setenv("REXEC_TEST_FLOCK", flockBin)
+	t.Setenv("REXEC_TEST_EXCLUSION_OBJECT", object)
+	t.Setenv("REXEC_TEST_PROBE_LOG", probeLog)
+	p.script(t, "rsync", spanProbingRsyncScript)
+
+	if code := run([]string{"sync"}); code != 0 {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+
+	probes := readLog(t, probeLog)
+	if strings.Contains(probes, "acquired") {
+		t.Errorf("an exclusive probe succeeded during the sync span: %q", probes)
+	}
+	// Without this the absence of "acquired" would prove nothing: a sync that
+	// never ran a pass would also never be probed.
+	if !strings.Contains(probes, "excluded push") {
+		t.Errorf("probe log %q never recorded a synchronization pass", probes)
+	}
+	// Released no earlier than the last byte, and released completely.
+	if !probeExclusive(t, flockBin, object) {
+		t.Error("the exclusion object is still held after the sync ended")
+	}
+}
+
+// PV-T7-002: `doctor` and `setup --check` inspect a workspace without writing
+// it, so they take no span at all (FR-031 **Protected span**).
+//
+// The assertion is that no holder was ever started and that the staged object
+// is untouched and free afterwards, rather than an in-flight probe blocked
+// behind a planted exclusive hold: a regression that took the span would block
+// on that hold inside the holder's shared acquisition and hang this test
+// instead of failing it.
+func TestInspectionCommandsTakeNoExclusionSpan(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "doctor", args: []string{"doctor"}},
+		{name: "setup --check", args: []string{"setup", "--check"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flockBin := exclusionFlock(t)
+			p := newInproc(t)
+			p.rootConfig(t, "")
+			w := installFakeWorker(t)
+			workerDirs(t, w)
+			baselineDebianWorker(t)
+			object := stageExclusionObject(t, workspaceFor(w, t))
+			before, err := os.Stat(object)
+			if err != nil {
+				t.Fatalf("stat the staged exclusion object: %v", err)
+			}
+
+			run(tc.args)
+
+			if commands := p.sshCommands(t); strings.Contains(commands, "rexec-exclusion-holder") {
+				t.Errorf("%s started an exclusion holder: %s", tc.name, commands)
+			}
+			after, err := os.Stat(object)
+			if err != nil {
+				t.Fatalf("%s disturbed the exclusion object: %v", tc.name, err)
+			}
+			if !os.SameFile(before, after) {
+				t.Errorf("%s replaced the exclusion object", tc.name)
+			}
+			if !probeExclusive(t, flockBin, object) {
+				t.Errorf("%s left the exclusion object held", tc.name)
+			}
+		})
+	}
+}
