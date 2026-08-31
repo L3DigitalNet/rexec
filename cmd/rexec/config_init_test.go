@@ -37,6 +37,34 @@ func TestRootTemplateParses(t *testing.T) {
 	}
 }
 
+// FR-029 narrows FR-015: the git_context template comment must state the
+// replacement-versus-in-place distinction, the blast radius (this
+// repository's workspaces, never another repository's context or the local
+// checkout), the repaired and unrepaired attributes, and the per-client
+// recovery — never offering removal of the context reference as a repair,
+// or `clean --all` alone as the metadata-drift remedy (D-010). v0.6.0 adds
+// no configuration key, so this is a comment-only assertion (PV-T6-001).
+func TestRootTemplateGitContextCommentStatesTheNarrowedBoundary(t *testing.T) {
+	t.Parallel()
+
+	for _, want := range []string{
+		"a replacement write (commit, reset, gc) is discarded",
+		"in-place modification of\n# a shared object is repaired, per workspace",
+		"never\n# another repository's context and never your local checkout",
+		"re-materializing that workspace with a\n# current client",
+		"rexec clean --all for a released pre-v0.6.0 client",
+		"repaired by no materialization",
+		"context reference via rexec reclaim",
+	} {
+		if !strings.Contains(rootConfigTemplate, want) {
+			t.Errorf("the root template's git_context comment does not state %q", want)
+		}
+	}
+	if !strings.Contains(rootConfigTemplate, "#git_context = true") {
+		t.Error("v0.6.0 must add no configuration key: git_context stays the sole, unchanged commented key")
+	}
+}
+
 // The template documents every section schema 1 accepts, because it is what a
 // user reads before writing a configuration by hand.
 func TestRootTemplateCoversEverySection(t *testing.T) {

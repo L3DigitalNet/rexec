@@ -153,8 +153,13 @@ func warnDirectGit(w io.Writer, inv targetInvocation, gitContext func() bool) {
 		"operations fail there; run Git locally instead"
 	if gitContext != nil && gitContext() {
 		message = "rexec: [sync].git_context materializes a sanitized, disposable Git context on the worker, " +
-			"so history, refs and the index are readable there; a write this command makes succeeds but is " +
-			"discarded on the next sync"
+			"so history, refs and the index are readable there; a write that replaces a file is discarded " +
+			"on the next sync, but an in-place modification of a shared object reaches every workspace of " +
+			"this repository (never another repository, never your local checkout) and the context " +
+			"reference — repaired, per workspace, by re-materializing that workspace with a current client " +
+			"(rexec clean --all for a released pre-v0.6.0 client), except a modification-time-only or " +
+			"ownership-only difference, which no materialization repairs and which clears only once every " +
+			"entry naming the drifted inode, including the reference via rexec reclaim, is removed"
 	}
 	// A failed warning must not change what the invocation does: the command is
 	// permitted either way, and a diagnostic that could not be printed is not a

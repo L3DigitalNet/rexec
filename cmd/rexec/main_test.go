@@ -117,6 +117,31 @@ func TestDirectGitCommandsAreWarnedAboutButNotBlocked(t *testing.T) {
 	}
 }
 
+// FR-029 narrows FR-015: with the opt-in on, the direct-Git warning must state
+// the replacement-versus-in-place distinction, the blast radius (this
+// repository's workspaces, never another repository or the local checkout),
+// the repaired and unrepaired attributes, and the per-client recovery —
+// never offering removal of the context reference as a repair, or
+// `clean --all` alone as the metadata-drift remedy (D-010).
+func TestDirectGitWarningWithContextStatesTheNarrowedBoundary(t *testing.T) {
+	var out bytes.Buffer
+	warnDirectGit(&out, targetInvocation{argv: []string{"git", "log"}}, func() bool { return true })
+	got := out.String()
+	for _, want := range []string{
+		"a write that replaces a file",
+		"in-place modification of a shared object",
+		"never another repository, never your local checkout",
+		"repaired, per workspace, by re-materializing that workspace with a current client",
+		"rexec clean --all for a released pre-v0.6.0 client",
+		"a modification-time-only or ownership-only difference, which no materialization repairs",
+		"rexec reclaim",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("warning = %q, want it to state %q", got, want)
+		}
+	}
+}
+
 // The warning accompanies the command rather than replacing it: the requested
 // Git command still reaches the worker and returns its own status.
 func TestDirectGitCommandStillRuns(t *testing.T) {

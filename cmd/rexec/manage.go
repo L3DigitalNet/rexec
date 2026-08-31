@@ -1045,8 +1045,15 @@ func doctorChecks(ctx context.Context, rc *runContext, c *checklist, rec *runRec
 	if rc.root.Sync.GitContext {
 		c.ok("remote git metadata is present: [sync].git_context materializes a sanitized, disposable Git "+
 			"context inside the mirror on %s, so history, refs and the index are readable there; the working "+
-			"tree still carries your uncommitted changes, and a worker-side Git write succeeds but is "+
-			"discarded on the next sync",
+			"tree still carries your uncommitted changes, and a worker-side write that replaces a file, "+
+			"such as a commit, reset or gc, is discarded on the next sync. This repository's workspaces "+
+			"share that context's object store by hardlink (never another repository's context, never your "+
+			"local checkout), so an in-place modification of a shared object reaches every workspace and "+
+			"the context reference; a content or mode difference is repaired, per workspace, by "+
+			"re-materializing that workspace with a current client (rexec clean --all for a released "+
+			"pre-v0.6.0 client), and a modification-time-only or ownership-only difference is repaired by "+
+			"no materialization and clears only once every entry naming the drifted inode, including the "+
+			"context reference by rexec reclaim, is removed",
 			rc.root.Remote.Host)
 		return
 	}

@@ -218,6 +218,42 @@ func TestDoctorReportsAReadyWorker(t *testing.T) {
 	}
 }
 
+// FR-029 narrows FR-015: with the opt-in on, the present-context doctor line
+// must state the replacement-versus-in-place distinction, the blast radius
+// (this repository's workspaces only), which attributes are repaired and
+// which are not, and the per-client recovery — never offering removal of the
+// context reference as a repair, or `clean --all` alone as the metadata-drift
+// remedy (D-010).
+func TestDoctorPresentContextLineStatesTheNarrowedBoundary(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "\n[provision.debian]\npackages = [\"rsync\"]\n\n[sync]\ngit_context = true\n")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	debianWorker(t, "rsync")
+
+	if code := run([]string{"doctor"}); code != 0 {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	stdout, _ := p.output()
+	for _, want := range []string{
+		"remote git metadata is present",
+		"replaces a file",
+		"discarded on the next sync",
+		"share that context's object store by hardlink",
+		"never another repository's context, never your local checkout",
+		"content or mode difference is repaired",
+		"modification-time-only or ownership-only difference is repaired by no materialization",
+		"re-materializing that workspace with a current client",
+		"rexec clean --all for a released pre-v0.6.0 client",
+		"context reference by rexec reclaim",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("doctor report = %q, want a line containing %q", stdout, want)
+		}
+	}
+}
+
 // The compiled Debian baseline is rexec's own expectation about a worker, not a
 // statement the repository made, so a worker of another family makes it
 // inapplicable rather than wrong. A declared list is the opposite: the

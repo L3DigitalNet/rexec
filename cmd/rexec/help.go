@@ -981,6 +981,26 @@ WHAT IT COSTS, AND WHAT IT CANNOT DO
   git status works but is slow the first time: the index carries your machine's stat data,
   which never matches the worker's, so Git re-reads file contents to decide what changed.
 
+WHAT SHARING BETWEEN WORKSPACES CHANGES
+
+  The discard guarantee above covers a replacement write, which is what Git performs: a
+  commit, reset or gc creates new object files and unlinks the old ones, and
+  re-materialization removes them. The workspaces of one repository — never another
+  repository's context, and never your local checkout — share that repository's object
+  store by hardlink through a context reference, so an in-place modification of a shared
+  object file is visible in every one of them and in the reference, and
+  re-materialization does not necessarily detect it.
+
+  A difference in the object's content or mode is repaired, per workspace: re-materializing
+  the affected workspace with a current client repairs that workspace and the context
+  reference, and no sibling, while a released pre-v0.6.0 client leaves the workspace linked
+  until you run rexec clean --all there. A modification-time-only or ownership-only
+  difference lives on the shared inode and is repaired by no materialization; it clears
+  only once every entry naming that inode is removed — each affected workspace by
+  rexec clean --all or rexec reclaim, and the context reference by rexec reclaim, never
+  rexec clean --all alone, which leaves the reference to hardlink the same inode back.
+  Removing the context reference repairs nothing.
+
   A repository whose object store borrows from another through objects/info/alternates is
   refused, because the borrowed store does not exist on the worker and history reads would
   fail after HEAD resolved correctly.

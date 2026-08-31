@@ -516,6 +516,50 @@ func TestExclusionsTopicExplainsMirrorConsequences(t *testing.T) {
 	}
 }
 
+// FR-029 narrows the FR-015 discard guarantee: it no longer covers an
+// in-place modification of a shared object file, only a replacement write.
+// The topic must state the replacement-versus-in-place distinction, the
+// blast radius (this repository's workspaces, never another repository's
+// context, never the local checkout), which attributes are repaired and
+// which are not, and the recovery for each client generation — while never
+// offering removal of the context reference as a repair, or `clean --all`
+// alone as the metadata-drift remedy (D-010).
+func TestGitContextTopicStatesTheNarrowedBoundary(t *testing.T) {
+	t.Parallel()
+
+	topic, ok := lookupTopic("git-context")
+	if !ok {
+		t.Fatal("the git-context topic is missing")
+	}
+	for _, want := range []string{
+		// (a) replacement-versus-in-place distinction.
+		"a replacement write",
+		"in-place modification of a shared\n  object file",
+		// (b) blast radius.
+		"never another\n  repository's context, and never your local checkout",
+		// (c) attributes repaired and not repaired.
+		"content or mode is repaired",
+		"modification-time-only or ownership-only\n  difference",
+		"repaired by no materialization",
+		// (d) per-client recovery.
+		"re-materializing\n  the affected workspace with a current client",
+		"rexec clean --all",
+		"rexec reclaim",
+	} {
+		if !strings.Contains(topic.body, want) {
+			t.Errorf("the git-context topic does not state %q", want)
+		}
+	}
+	// Negative control (D-010): the reference is never offered as a repair,
+	// and the metadata remedy is never `clean --all` alone.
+	if !strings.Contains(topic.body, "Removing the context reference repairs nothing") {
+		t.Error("the git-context topic does not state that removing the context reference repairs nothing")
+	}
+	if strings.Contains(topic.body, "clean --all alone") == false {
+		t.Error("the git-context topic does not name the clean --all alone pitfall for metadata-only drift")
+	}
+}
+
 // Exit 22 covers two failures with opposite remedies, and the status alone
 // cannot tell them apart: the topic must name the failure_kind that does.
 func TestExitCodesTopicNamesBothSynchronizationFailures(t *testing.T) {

@@ -147,8 +147,14 @@ host = "rexec"
 # git_context: materialize a sanitized, disposable Git context inside the mirror so remote commands
 # can read history, refs and the index — what a whole-repository verification gate needs.
 # Off by default: it costs a one-time transfer of the object store. Nothing that carries
-# credentials is sent, and a worker-side write succeeds but is discarded on the next sync.
-# See rexec help git-context.
+# credentials is sent, and a replacement write (commit, reset, gc) is discarded on the next
+# sync. This repository's workspaces share that context's object store by hardlink, never
+# another repository's context and never your local checkout, so an in-place modification of
+# a shared object is repaired, per workspace, only by re-materializing that workspace with a
+# current client (rexec clean --all for a released pre-v0.6.0 client); a modification-time-
+# only or ownership-only difference is repaired by no materialization and clears only once
+# every entry naming the drifted inode, including the context reference via rexec reclaim,
+# is removed. See rexec help git-context.
 #git_context = true
 
 [execution]
