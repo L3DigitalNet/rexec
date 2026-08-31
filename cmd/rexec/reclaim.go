@@ -161,6 +161,13 @@ const workspaceClockName = "#now"
 // the parser keeps it out of the candidates entirely: an unknown age is not
 // evidence of idleness (H3).
 //
+// The signal also carries whether the workspace has an exclusion object at all,
+// as the [signalUnprotectedSuffix] on the dating word: an operator reading the
+// table can then see which workspaces the FR-031 guarantee covers. The check is
+// an lstat and an `-f` test on a path this script never opens — a listing that
+// opened, locked, or created the object would be a removing party creating a
+// lock object, which is the two-inode state FR-031 exists to prevent.
+//
 // It is strictly read-only. Nothing here creates, moves or removes anything, so
 // `--dry-run` is a client-side decision about a report this script has already
 // finished producing.
@@ -197,6 +204,8 @@ for d in "$root"/*; do
   fi
   if [ -z "$idle" ] || [ -z "$size" ]; then
     signal=unmeasured
+  elif [ -L "$d/` + remote.ExclusionObjectName + `" ] || [ ! -f "$d/` + remote.ExclusionObjectName + `" ]; then
+    signal="$signal` + signalUnprotectedSuffix + `"
   fi
   printf '%s\0%s\0%s\0%s\0' "$base" "$size" "$idle" "$signal"
 done`
@@ -211,6 +220,25 @@ const (
 	// signalUnmeasured marks a workspace the worker could not date or size. It
 	// is reported to the operator and never selected for removal.
 	signalUnmeasured = "unmeasured"
+
+	// signalUnprotectedSuffix marks a dating signal that came from a workspace
+	// carrying no usable exclusion object, so the pre-protocol v0.5.0 rules —
+	// the stamp or the subtree scan, plus the age threshold, with no exclusion
+	// lock participating — are the only thing standing between it and a
+	// concurrent synchronization (FR-031 **Absent object**, REQ-015).
+	//
+	// It is a suffix on the released signal words rather than a signal of its
+	// own, and it is stripped back off by [parseWorkspaceListing], so the SIGNAL
+	// column keeps exactly its released vocabulary and a released v0.5.0 worker
+	// script — which never emits the suffix — is still read correctly. What the
+	// operator sees instead is the note [writeReclaimReport] appends, which is
+	// where REQ-015's "report line names that guard" is satisfied.
+	//
+	// It is advisory only. The removal script re-classifies the object under its
+	// own custody, so a workspace that acquired an object between the listing
+	// and the removal is removed under that object's exclusive hold whatever
+	// this listing said.
+	signalUnprotectedSuffix = "-unprotected"
 )
 
 // workspaceNamePattern is the shape a workspace directory name must have to be
@@ -243,6 +271,10 @@ type workspaceRow struct {
 	kiB       int64
 	idleEpoch int64
 	signal    string
+
+	// unprotected records that the worker found no usable exclusion object at
+	// this workspace's root when it listed it (see [signalUnprotectedSuffix]).
+	unprotected bool
 }
 
 // workspaceListing is one complete enumeration, carrying the worker clock the
@@ -322,6 +354,7 @@ func parseWorkspaceListing(out string) (workspaceListing, error) {
 	seen := make(map[string]int, len(fields)/4)
 	for i := 4; i < len(fields); i += 4 {
 		name, sizeText, idleText, signal := fields[i], fields[i+1], fields[i+2], fields[i+3]
+		signal, unprotected := strings.CutSuffix(signal, signalUnprotectedSuffix)
 		if !validWorkspaceName(name) {
 			listing.unreadable++
 			continue
@@ -347,10 +380,11 @@ func parseWorkspaceListing(out string) (workspaceListing, error) {
 			continue
 		}
 		listing.rows = append(listing.rows, workspaceRow{
-			name:      name,
-			kiB:       kiB,
-			idleEpoch: idle,
-			signal:    signal,
+			name:        name,
+			kiB:         kiB,
+			idleEpoch:   idle,
+			signal:      signal,
+			unprotected: unprotected,
 		})
 	}
 
@@ -613,28 +647,68 @@ func confirmReclaim(yes, interactive bool, in io.Reader, out io.Writer, count in
 //     whose mtime cannot be read or is not a plain number is `failed`, never
 //     removed on a guess.
 //
-// LIMITATION (Codex round-3 review): the lease above only covers a run
-// wrapper's lifetime, and two things fall outside that window.
+// FR-031 closes that exposure for a workspace carrying an exclusion object,
+// and this script is one of the two exclusive removers: it acquires
+// [remote.ExclusionObjectName] exclusively and non-blockingly before it touches
+// anything, so a `sync` — which now holds that same object shared for its whole
+// span, synchronization included — excludes this removal outright rather than
+// racing it. The closure is conditional and the condition is stated wherever it
+// is documented: it holds for a workspace only while every client touching that
+// workspace implements FR-031, because a protocol binds only its participants.
 //
-//	(a) The lease begins when the command wrapper starts, not when
-//	    synchronization begins. `rexec sync` alone, or the synchronization
-//	    phase inside a run, is not covered by the shared flock — only the
-//	    fresh stamp [remote.WorkspaceStampName] carries beforehand guards it,
-//	    and only if that phase finishes inside `--older-than` (minimum 1h).
-//	    A sync slower than the threshold is a real gap, not a bug the lock
-//	    could close: the lock is scoped to command execution deliberately,
-//	    so an unrelated cold sync elsewhere cannot make an execution phase
-//	    queue behind it.
-//	(b) The lease is a lock on the stamp file's inode, not on the workspace.
-//	    A remote command that unlinks and recreates `last-used` — deliberately
-//	    or through a build step that clobbers the directory — is now flocking
-//	    a file reclaim no longer looks at, and defeats its own lease. The
-//	    worker runs caller-authoritative code; this is not a boundary rexec
-//	    defends, the same as the file header's LOCAL-lock limitation above.
-//	(d) A workspace no `last-used`-writing run or sync has ever touched (any
-//	    workspace predating v0.5.0, or one built by hand) has no stamp to
-//	    lease at all: the subtree-mtime scan is its only guard, and that scan
-//	    runs without a lock, so (a) and (b) apply to it identically.
+// The two custodies have deliberately different durations, and reading one
+// duration onto the other reopens a hole FR-031 closes:
+//
+//	object-bearing — the exclusive descriptor on fd 7 is retained from before
+//	    the rename until the deletion of the renamed tree has completed or
+//	    failed. It is NOT released at the rename: a removal is one indivisible
+//	    custody, so no observer may find the object unlocked while any part of
+//	    the removal is still in flight, and the descriptor stays valid on the
+//	    unlinked inode once the deletion removes the object with the tree.
+//	objectless — the arbitration lock on the workspaces root DIRECTORY (fd 6,
+//	    read-only, nothing created for it) is retained from the final absence
+//	    re-check until the rename has succeeded and is released there, the
+//	    deletion following outside any hold. Holding the root across a deletion
+//	    would queue every unrelated bootstrap on this worker behind it, and it
+//	    buys nothing: a renamed tree can no longer be found, opened, or
+//	    bootstrapped by any party.
+//
+// The under-lock stamp re-stat below is no longer only FR-030's freshness
+// guard: it is now load-bearing as FR-031's **Eligibility re-check**, and it is
+// what makes the bootstrap's publication interval safe. A creating client
+// releases its exclusive hold on a freshly published object and re-acquires it
+// shared, and that unlock interval is genuinely open to this remover, which
+// never takes the arbitration lock for an object-bearing workspace. What closes
+// it is eligibility rather than exclusion: the bootstrap refreshes the stamp
+// under its exclusive hold, so a remover that does acquire the object inside the
+// interval re-reads a stamp seconds old against a threshold floored at an hour,
+// fails the age test by orders of magnitude, releases, and reports the workspace
+// kept at exit 0. Moving the re-stat above the exclusive acquisition, or
+// dropping it because "the lock already excludes everyone", reopens that
+// interval.
+//
+// LIMITATION: two exposures remain, and neither is a bug this lock could close.
+//
+//	(a) Mixed fleets and objectless workspaces. A workspace carrying no usable
+//	    exclusion object — one last touched by a pre-v0.6.0 client, one built by
+//	    hand, or one whose object was unlinked — is dated and decided by the
+//	    pre-protocol v0.5.0 rules alone: the stamp lease, the subtree scan when
+//	    there is no stamp, and the age threshold, with no exclusion lock
+//	    participating. That is the released behaviour rather than a regression,
+//	    and the recovery is an operation that already exists, since any current
+//	    -client invocation of that workspace bootstraps the object. The removal
+//	    is arbitrated at the root instead, so it cannot be mid-decision when such
+//	    a bootstrap lands. `reclaim` says which rule applied on that workspace's
+//	    report line (see [signalUnprotectedSuffix]).
+//	(b) Caller-authoritative forfeiture. The worker runs the caller's own code
+//	    as the same account that owns the workspace, so a requested command can
+//	    unlink the exclusion object, replace it, or overwrite its token with a
+//	    different well-formed value, and the guarantee is forfeit for that
+//	    workspace exactly as the file header's LOCAL-lock limitation describes.
+//	    A destroyed token makes a workspace unusable, never unremovable: this
+//	    remover requires no token at all, precisely so a corrupted one cannot
+//	    pin the workspace on the volume — the storage exhaustion this command
+//	    exists to relieve.
 //
 // `flock -E 75` is what separates contention from breakage (M1). Without a
 // distinct conflict exit code every nonzero status — a missing flock binary, an
@@ -695,18 +769,175 @@ func confirmReclaim(yes, interactive bool, in io.Reader, out io.Writer, count in
 // be atomic, which it is because the grave name is a sibling inside the same
 // directory and therefore the same filesystem), GNU `find` (for -printf) and a
 // util-linux `flock` new enough to accept `-E`, all part of the Debian worker
-// baseline the compatibility probe validates.
+// baseline the compatibility probe validates. The embedded
+// [remote.ExclusionShellFunctions] add coreutils `timeout` and `readlink` plus
+// /proc/self/fd, and state their own reasons; none of them is new to this
+// script's baseline.
+//
+// Descriptor contract, which is fixed numbers because POSIX sh has no portable
+// variable-numbered redirection: fd 8 is this script's released stamp lease, fd
+// 7 is the exclusion object and fd 6 the workspaces-root arbitration lock, both
+// owned by the embedded acquisition rules. run.go's wrapper holds the stamp on
+// fd 9. Renumbering any of them requires changing the other end.
 //
 // Shell semantics trap: the stamp is probed with `: >>"$stamp"` before `exec
 // 8>>"$stamp"` because a redirection failure on the special builtin `exec` kills
 // a non-interactive shell outright, which would abandon every remaining name in
 // the argument list with no output at all — the client would then report "the
 // worker reported no outcome" for workspaces it never even looked at. The same
-// guard, for the same reason, appears in run.go's lease.
-const reclaimWorkspacesScript = `set -u
+// guard, for the same reason, appears in run.go's lease and in the root open of
+// the objectless custody below.
+//
+// Each candidate's two custody attempts run in SUBSHELLS, which is a
+// correctness requirement rather than decomposition: an expiry of the
+// open-and-verify deadline exits the acquiring shell by
+// [remote.ExclusionShellFunctions]' documented contract, so calling it in this
+// loop's own shell would abandon every remaining name in the argument list.
+// Subshell exit is also what releases fds 6 and 7 on every path that does not
+// reach the deletion.
+// It is assembled at package initialization rather than declared as a single
+// constant only because the embedded rules carry the open-and-verify deadline
+// as a number; the text is never modified afterwards.
+var reclaimWorkspacesScript = `set -u
 root="$1"
 cutoff="$2"
 shift 2
+deadline='` + strconv.Itoa(int(remote.ExclusionOpenVerifyDeadline.Seconds())) + `'
+object_name='` + remote.ExclusionObjectName + `'
+
+` + remote.ExclusionShellFunctions + `
+
+# remove_locked is the object-bearing custody: the exclusion object is acquired
+# exclusively and non-blockingly and fd 7 is retained across the rename AND the
+# deletion. It runs in a subshell, so an expiry of the open-and-verify deadline
+# -- which exits the acquiring shell by contract -- abandons this candidate
+# rather than the whole argument list, and so the descriptor is released by the
+# subshell's exit whatever path it takes.
+#
+# Exit 66 means "no usable object at the workspace path" and is the caller's
+# signal to take the objectless custody instead; every classified outcome is
+# printed here and exits 0.
+remove_locked() {
+  canonical=$(rexec_exclusion_canonical "$target" "$object") || exit 66
+  rexec_exclusion_open "$object" "$canonical" "$deadline" 66 || exit 66
+  flock -E 75 -n -x 7
+  rc=$?
+  if [ "$rc" -eq 75 ]; then
+    printf 'active\0%s\0' "$base"
+    exit 0
+  fi
+  if [ "$rc" -ne 0 ]; then
+    printf 'failed\0%s\0' "$base"
+    exit 0
+  fi
+  # No token is read and none is required: this party holds the object
+  # exclusively and has no successor to convince, and requiring one would pin a
+  # workspace whose token a requested command destroyed on the volume forever.
+  if ! rexec_exclusion_revalidate "$object"; then
+    printf 'failed\0%s\0' "$base"
+    exit 0
+  fi
+  remove_workspace object
+  exit 0
+}
+
+# remove_unprotected is the objectless custody: the arbitration lock on the
+# workspaces root DIRECTORY, held from the final absence re-check through the
+# rename and released there, with the deletion following outside any hold.
+# Nothing is created for it and nothing is created at the object's path.
+#
+# Exit 67 means the re-check found a usable object after all, so the caller
+# discards its earlier observation and returns to the object-bearing path.
+remove_unprotected() {
+  if [ ! -d "$root" ] || ! : <"$root" 2>/dev/null; then
+    printf 'failed\0%s\0' "$base"
+    exit 0
+  fi
+  exec 6<"$root"
+  if ! flock -x 6; then
+    printf 'failed\0%s\0' "$base"
+    exit 0
+  fi
+  # The re-check asks the same question the classification asked, not merely
+  # whether an entry exists: an entry that fails containment (a symlink at the
+  # object's name above all) is not an object this remover could ever hold, so
+  # bouncing back to the object-bearing path on its mere presence would leave
+  # the workspace unremovable -- the outcome FR-031 rejects in terms.
+  # It runs in a subshell so that a rejection, and an expiry that exits the
+  # acquiring shell, leave this removal's root hold intact.
+  if ( rexec_exclusion_open "$object" "$(rexec_exclusion_canonical "$target" "$object")" "$deadline" 1 ) >/dev/null 2>&1; then
+    exit 67
+  fi
+  remove_workspace root
+  exit 0
+}
+
+# remove_workspace is every released FR-030 guard, unchanged and in order: the
+# stamp lease probe, the under-lock stamp re-stat (or the subtree rescan when
+# there is no stamp), the age recheck against the client's cutoff, the rename
+# out of the identity grammar, and the [ ! -e "$grave" ] success oracle. The
+# exclusion custody is added around it and never replaces any of it.
+#
+# $1 is the custody the caller holds and decides one thing only: when the root
+# arbitration lock is released. "root" releases it at the rename, because a
+# renamed tree can no longer be found, opened, or bootstrapped by anyone;
+# "object" releases nothing here, because the exclusion-object hold is one
+# indivisible custody that must span the deletion as well.
+remove_workspace() {
+  idle=
+  leased=0
+  if [ -f "$stamp" ]; then
+    if ! : >>"$stamp" 2>/dev/null; then
+      printf 'failed\0%s\0' "$base"
+      return 0
+    fi
+    exec 8>>"$stamp"
+    leased=1
+    flock -E 75 -n -x 8
+    rc=$?
+    if [ "$rc" -eq 75 ]; then
+      exec 8>&-
+      printf 'active\0%s\0' "$base"
+      return 0
+    fi
+    if [ "$rc" -ne 0 ]; then
+      exec 8>&-
+      printf 'failed\0%s\0' "$base"
+      return 0
+    fi
+    idle=$(stat -c %Y -- "$stamp" 2>/dev/null) || idle=
+  elif scan=$(find "$target" -printf '%Ts\n' 2>/dev/null); then
+    idle=$(printf '%s\n' "$scan" | awk 'BEGIN {m = 0} {if ($1 + 0 > m) m = $1 + 0} END {print m}')
+  fi
+  case "$idle" in
+    ''|*[!0-9]*)
+      [ "$leased" -eq 0 ] || exec 8>&-
+      printf 'failed\0%s\0' "$base"
+      return 0
+      ;;
+  esac
+  if [ "$idle" -ge "$cutoff" ]; then
+    [ "$leased" -eq 0 ] || exec 8>&-
+    printf 'skipped-newer\0%s\0' "$base"
+    return 0
+  fi
+  grave="$root/.reclaim-$base.$$"
+  if mv -- "$target" "$grave"; then
+    [ "$leased" -eq 0 ] || exec 8>&-
+    [ "$1" != root ] || exec 6<&-
+    rm -rf -- "$grave" || :
+    if [ ! -e "$grave" ]; then
+      printf 'removed\0%s\0' "$base"
+    else
+      printf 'failed\0%s\0' "$base"
+    fi
+  else
+    [ "$leased" -eq 0 ] || exec 8>&-
+    [ "$1" != root ] || exec 6<&-
+    printf 'failed\0%s\0' "$base"
+  fi
+}
+
 for leftover in "$root"/.reclaim-*; do
   [ -e "$leftover" ] || continue
   rm -rf -- "$leftover" || :
@@ -719,54 +950,27 @@ for base in "$@"; do
     continue
   fi
   stamp="$target/` + remote.WorkspaceStampName + `"
-  idle=
-  leased=0
-  if [ -f "$stamp" ]; then
-    if ! : >>"$stamp" 2>/dev/null; then
-      printf 'failed\0%s\0' "$base"
-      continue
-    fi
-    exec 8>>"$stamp"
-    leased=1
-    flock -E 75 -n -x 8
+  object="$target/$object_name"
+  attempt=1
+  while :; do
+    ( remove_locked )
     rc=$?
-    if [ "$rc" -eq 75 ]; then
-      exec 8>&-
-      printf 'active\0%s\0' "$base"
-      continue
-    fi
-    if [ "$rc" -ne 0 ]; then
-      exec 8>&-
+    [ "$rc" -eq 66 ] || break
+    ( remove_unprotected )
+    rc=$?
+    [ "$rc" -eq 67 ] || break
+    # The two custodies handed the candidate back and forth, which means
+    # something is creating and destroying the object under this removal. Give
+    # up rather than spin: reporting failed keeps the workspace and can never be
+    # read as idleness.
+    attempt=$((attempt + 1))
+    if [ "$attempt" -gt 3 ]; then
       printf 'failed\0%s\0' "$base"
-      continue
+      rc=0
+      break
     fi
-    idle=$(stat -c %Y -- "$stamp" 2>/dev/null) || idle=
-  elif scan=$(find "$target" -printf '%Ts\n' 2>/dev/null); then
-    idle=$(printf '%s\n' "$scan" | awk 'BEGIN {m = 0} {if ($1 + 0 > m) m = $1 + 0} END {print m}')
-  fi
-  case "$idle" in
-    ''|*[!0-9]*)
-      [ "$leased" -eq 0 ] || exec 8>&-
-      printf 'failed\0%s\0' "$base"
-      continue
-      ;;
-  esac
-  if [ "$idle" -ge "$cutoff" ]; then
-    [ "$leased" -eq 0 ] || exec 8>&-
-    printf 'skipped-newer\0%s\0' "$base"
-    continue
-  fi
-  grave="$root/.reclaim-$base.$$"
-  if mv -- "$target" "$grave"; then
-    [ "$leased" -eq 0 ] || exec 8>&-
-    rm -rf -- "$grave" || :
-    if [ ! -e "$grave" ]; then
-      printf 'removed\0%s\0' "$base"
-    else
-      printf 'failed\0%s\0' "$base"
-    fi
-  else
-    [ "$leased" -eq 0 ] || exec 8>&-
+  done
+  if [ "$rc" -ne 0 ]; then
     printf 'failed\0%s\0' "$base"
   fi
 done`
@@ -828,6 +1032,29 @@ func (r reclaimResult) explain() string {
 	default:
 		return fmt.Sprintf("%s: unrecognized worker outcome %q", r.name, r.outcome)
 	}
+}
+
+// preProtocolNote annotates a per-workspace outcome line with the rule that
+// decided it, for a workspace the worker listed as carrying no exclusion object
+// (REQ-015: "`reclaim` shall say so on that workspace's report line").
+//
+// It is appended to the outcome lines rather than to the candidate table's rows
+// because a table row's last whitespace-separated field is its workspace name,
+// which the report's own readers use to tell one workspace's row from a line
+// that merely mentions it (see `reclaimReportRow` in
+// cmd/rexec/reclaim_reference_test.go). Extending a row would silently break
+// that contract.
+//
+// The flag comes from the listing pass and is therefore advisory: the removal
+// script re-classifies the object under its own custody, so a workspace that
+// acquired an object in between is removed under that object's exclusive hold
+// whatever this line says. What the operator needs from it is which regime the
+// workspace was in, not a claim about an instant.
+func preProtocolNote(unprotected bool) string {
+	if !unprotected {
+		return ""
+	}
+	return "  (no exclusion object: the pre-v0.6.0 stamp and age rules alone decide it)"
 }
 
 // reclaimCutoff is the epoch a workspace must be older than to stay removable.
@@ -970,12 +1197,18 @@ func cmdReclaimTarget(ctx context.Context, inv targetInvocation) (int, error) {
 			return rc.fail(rec, reasonWorkerUnavailable, err)
 		}
 
+		unprotected := make(map[string]bool, len(removable))
+		for _, c := range removable {
+			unprotected[c.name] = c.unprotected
+		}
 		removed := 0
 		var failures []string
 		for _, r := range results {
+			note := preProtocolNote(unprotected[r.name])
 			if r.outcome == outcomeRemoved {
 				removed++
-				fmt.Printf("removed %s:%s\n", rc.root.Remote.Host, path.Join(view.compat.Layout.Workspaces, r.name))
+				fmt.Printf("removed %s:%s%s\n", rc.root.Remote.Host,
+					path.Join(view.compat.Layout.Workspaces, r.name), note)
 				continue
 			}
 			if r.removed() {
@@ -983,7 +1216,7 @@ func cmdReclaimTarget(ctx context.Context, inv targetInvocation) (int, error) {
 			} else if !r.protectedSkip() {
 				failures = append(failures, r.name)
 			}
-			fmt.Println(r.explain())
+			fmt.Println(r.explain() + note)
 		}
 		fmt.Printf("reclaimed %d of %d workspace(s)\n", removed, len(removable))
 

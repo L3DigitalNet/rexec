@@ -928,3 +928,487 @@ func TestReclaimTargetIgnoresAWorkspaceNamedLikeTheClock(t *testing.T) {
 	}
 	mustExist(t, filepath.Join(w.layout.Workspaces, workspaceClockName), "the clock-named directory")
 }
+
+// FR-031 exclusion custody (T6). Every case below drives the compiled removal
+// script against a real directory tree with `sh`, because custody is a property
+// of descriptors and lock state that no fake transport can exhibit: what is
+// under test is which lock is held at which instant, not which string the
+// client printed.
+
+// validExclusionToken is a well-formed generation token: 32 lowercase hex
+// characters, the grammar internal/remote and the worker snippet both enforce.
+// Its value is arbitrary; only its shape is load-bearing.
+const validExclusionToken = "0123456789abcdef0123456789abcdef"
+
+// stageExclusionWorkspace creates a workspace under root that is stale enough
+// to be a candidate against the cutoff runReclaimScript uses, with the given
+// exclusion-object bytes. A nil body leaves the workspace objectless, which is
+// the pre-protocol case FR-031 routes to the arbitration lock.
+func stageExclusionWorkspace(t *testing.T, root, name string, object []byte) string {
+	t.Helper()
+	dir := filepath.Join(root, name)
+	if err := os.MkdirAll(filepath.Join(dir, "mirror"), 0o750); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	stamp := filepath.Join(dir, remote.WorkspaceStampName)
+	if err := os.WriteFile(stamp, nil, 0o600); err != nil {
+		t.Fatalf("write stamp: %v", err)
+	}
+	if object != nil {
+		if err := os.WriteFile(remote.ExclusionObjectPath(dir), object, 0o600); err != nil {
+			t.Fatalf("write exclusion object: %v", err)
+		}
+	}
+	old := time.Now().Add(-24 * time.Hour)
+	for _, p := range []string{filepath.Join(dir, "mirror"), stamp, dir} {
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatalf("Chtimes %s: %v", p, err)
+		}
+	}
+	return dir
+}
+
+// runReclaimScript executes the compiled removal script against root with a
+// one-hour cutoff and returns the outcome the script reported for each name.
+// stubDir, when non-empty, is prepended to PATH so a test can shadow one of the
+// tools the script calls.
+func runReclaimScript(t *testing.T, root, stubDir string, names ...string) map[string]string {
+	t.Helper()
+	requireShellTooling(t)
+	cutoff := time.Now().Add(-time.Hour).Unix()
+	args := append([]string{"-c", reclaimWorkspacesScript, "reclaim-test", root, strconv.FormatInt(cutoff, 10)}, names...)
+	cmd := exec.Command("sh", args...) // #nosec G204 -- fixed script under test, fixture-controlled args.
+	cmd.Env = os.Environ()
+	if stubDir != "" {
+		cmd.Env = append(cmd.Env, "PATH="+stubDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			t.Fatalf("script exited %v, stderr: %s", err, exitErr.Stderr)
+		}
+		t.Fatalf("run removal script: %v", err)
+	}
+	outcomes := make(map[string]string)
+	for _, r := range matchReclaimOutcomes(names, string(out)) {
+		outcomes[r.name] = r.outcome
+	}
+	return outcomes
+}
+
+// writeStub installs an executable shim under a fresh directory returned for
+// use as runReclaimScript's stubDir.
+func writeStub(t *testing.T, name, body string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o700); err != nil { // #nosec G306 -- the stub must be executable by the test's own user.
+		t.Fatalf("write %s stub: %v", name, err)
+	}
+	return dir
+}
+
+// holdFlock takes a lock on path for the rest of the test and returns nothing:
+// what matters is that the descriptor stays open, which the cleanup guarantees.
+func holdFlock(t *testing.T, path string, how int) {
+	t.Helper()
+	f, err := os.Open(path) // #nosec G304 -- a fixture path built by the test itself.
+	if err != nil {
+		t.Fatalf("open %s: %v", path, err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	if err := syscall.Flock(int(f.Fd()), how|syscall.LOCK_NB); err != nil {
+		t.Fatalf("flock %s: %v", path, err)
+	}
+}
+
+// A shared hold on the exclusion object is what a live sync or run leaves on
+// the worker, and it is the whole point of FR-031: the removal must report the
+// workspace in use, keep it, and still exit 0 (contention is the mechanism
+// working, not a fault). The stamp is deliberately left unlocked, so nothing
+// but the exclusion object can be producing this answer — under the released
+// v0.5.0 behaviour this workspace would have been deleted under a running sync.
+func TestReclaimExclusionKeepsAWorkspaceHeldShared(t *testing.T) {
+	t.Parallel()
+	requireShellTooling(t)
+
+	root := t.TempDir()
+	dir := stageExclusionWorkspace(t, root, "ws-shared", []byte(validExclusionToken+"\n"))
+	holdFlock(t, remote.ExclusionObjectPath(dir), syscall.LOCK_SH)
+
+	if got := runReclaimScript(t, root, "", "ws-shared")["ws-shared"]; got != outcomeActive {
+		t.Errorf("outcome = %q, want %q for a workspace whose exclusion object is held shared", got, outcomeActive)
+	}
+	mustExist(t, dir, "a workspace held shared through its exclusion object")
+	for _, g := range mustGlob(t, filepath.Join(root, ".reclaim-*")) {
+		t.Errorf("the workspace was renamed aside despite the shared hold: %s", g)
+	}
+}
+
+// PV-T6-001: the exclusive descriptor must be held from BEFORE the rename until
+// the deletion has finished, not released at the rename. The two stubs probe
+// the object with an independent non-blocking exclusive flock at exactly those
+// two instants; an implementation that unlocks at the rename lets the probe
+// inside `rm` succeed, which is the regression this pins.
+func TestReclaimExclusionCustodySpansTheRenameAndTheDeletion(t *testing.T) {
+	t.Parallel()
+	requireShellTooling(t)
+	if _, err := exec.LookPath("flock"); err != nil {
+		t.Skipf("flock not on PATH: %v", err)
+	}
+
+	root := t.TempDir()
+	stageExclusionWorkspace(t, root, "ws-custody", []byte(validExclusionToken+"\n"))
+	probe := filepath.Join(t.TempDir(), "probes")
+
+	realMV, realRM := mustLookPath(t, "mv"), mustLookPath(t, "rm")
+	stubDir := t.TempDir()
+	// mv's last two operands are the source workspace and the grave; rm's last
+	// operand is the grave. Both probe the exclusion object of the tree they are
+	// about to act on and record the flock status, then do the real work.
+	writeStubAt(t, stubDir, "mv", "#!/bin/sh\nprev=''\nlast=''\nfor a; do prev=$last; last=$a; done\n"+
+		"flock -n -x \"$prev/"+remote.ExclusionObjectName+"\" true; echo \"mv=$?\" >> "+shellQuote(probe)+"\n"+
+		"exec "+shellQuote(realMV)+" \"$@\"\n")
+	writeStubAt(t, stubDir, "rm", "#!/bin/sh\nlast=''\nfor a; do last=$a; done\n"+
+		"flock -n -x \"$last/"+remote.ExclusionObjectName+"\" true; echo \"rm=$?\" >> "+shellQuote(probe)+"\n"+
+		"exec "+shellQuote(realRM)+" \"$@\"\n")
+
+	if got := runReclaimScript(t, root, stubDir, "ws-custody")["ws-custody"]; got != outcomeRemoved {
+		t.Fatalf("outcome = %q, want %q", got, outcomeRemoved)
+	}
+	recorded, err := os.ReadFile(probe) // #nosec G304 -- a fixture path built by the test itself.
+	if err != nil {
+		t.Fatalf("read probe log: %v", err)
+	}
+	for _, want := range []string{"mv=", "rm="} {
+		if !strings.Contains(string(recorded), want) {
+			t.Fatalf("no %s probe ran; the fixture never reached that step:\n%s", want, recorded)
+		}
+	}
+	if strings.Contains(string(recorded), "mv=0") {
+		t.Error("an independent exclusive lock succeeded just before the rename: the removal does not hold the object")
+	}
+	if strings.Contains(string(recorded), "rm=0") {
+		t.Error("an independent exclusive lock succeeded during the deletion: the hold was released at the rename")
+	}
+}
+
+// M1's rule, now applied to the exclusion object as well: only a lock conflict
+// may report `active`. A flock that fails for any other reason is breakage, and
+// classifying it as contention would keep the workspace and exit 0 forever.
+func TestReclaimExclusionFailsWhenTheObjectLockBreaks(t *testing.T) {
+	t.Parallel()
+	requireShellTooling(t)
+
+	root := t.TempDir()
+	dir := stageExclusionWorkspace(t, root, "ws-broken", []byte(validExclusionToken+"\n"))
+	real := mustLookPath(t, "flock")
+	stubDir := writeStub(t, "flock", "#!/bin/sh\ncase \"$*\" in *'-x 7') exit 9 ;; esac\nexec "+shellQuote(real)+" \"$@\"\n")
+
+	if got := runReclaimScript(t, root, stubDir, "ws-broken")["ws-broken"]; got != outcomeFailed {
+		t.Errorf("outcome = %q, want %q for a non-contention acquisition failure", got, outcomeFailed)
+	}
+	mustExist(t, dir, "a workspace whose exclusion lock could not be taken")
+}
+
+// FR-031 **Eligibility re-check**: a candidate whose stamp was refreshed after
+// the listing must be released and reported kept at exit 0 without being
+// renamed. This is what closes the publication unlock interval, so it must run
+// under the held exclusive lock and before any rename.
+func TestReclaimExclusionAbandonsARefreshedCandidate(t *testing.T) {
+	t.Parallel()
+	requireShellTooling(t)
+
+	root := t.TempDir()
+	dir := stageExclusionWorkspace(t, root, "ws-fresh", []byte(validExclusionToken+"\n"))
+	now := time.Now()
+	if err := os.Chtimes(filepath.Join(dir, remote.WorkspaceStampName), now, now); err != nil {
+		t.Fatalf("refresh stamp: %v", err)
+	}
+
+	if got := runReclaimScript(t, root, "", "ws-fresh")["ws-fresh"]; got != outcomeSkippedNewer {
+		t.Errorf("outcome = %q, want %q", got, outcomeSkippedNewer)
+	}
+	mustExist(t, dir, "a workspace used again since the listing")
+	// The object must be released, not leaked: a removal that abandoned its
+	// candidate while still holding the object would exclude the very client
+	// whose freshness saved it.
+	holdFlock(t, remote.ExclusionObjectPath(dir), syscall.LOCK_EX)
+}
+
+// D-010: an object whose bytes are not a well-formed token is still an object,
+// so the workspace is object-bearing and is removed under that object's own
+// exclusive custody — never under the arbitration-lock fallback. Asserting the
+// rejection alone would pass an implementation that pins the workspace on the
+// volume forever, so the pair is asserted here: held shared it is `active`
+// (proving the custody is that object's), and unheld it is removed.
+func TestReclaimExclusionRemovesAMalformedTokenUnderTheObjectCustody(t *testing.T) {
+	t.Parallel()
+	requireShellTooling(t)
+
+	root := t.TempDir()
+	held := stageExclusionWorkspace(t, root, "ws-malformed-held", []byte("not-a-token\n"))
+	stageExclusionWorkspace(t, root, "ws-malformed-free", []byte(""))
+	holdFlock(t, remote.ExclusionObjectPath(held), syscall.LOCK_SH)
+
+	got := runReclaimScript(t, root, "", "ws-malformed-held", "ws-malformed-free")
+	if got["ws-malformed-held"] != outcomeActive {
+		t.Errorf("held outcome = %q, want %q: a malformed token must not route the removal off the object", got["ws-malformed-held"], outcomeActive)
+	}
+	if got["ws-malformed-free"] != outcomeRemoved {
+		t.Errorf("free outcome = %q, want %q: a destroyed token must leave the workspace removable", got["ws-malformed-free"], outcomeRemoved)
+	}
+	mustBeGone(t, filepath.Join(root, "ws-malformed-free"), "a workspace with a truncated token")
+}
+
+// PV-T6-003: the objectless custody. The root arbitration lock must be held
+// from the final absence re-check through the rename and released there, so an
+// independent root probe contends at the rename and succeeds during the
+// deletion — holding the root across a deletion would queue every unrelated
+// bootstrap on the worker behind it.
+func TestReclaimAbsentObjectHoldsTheRootThroughTheRename(t *testing.T) {
+	t.Parallel()
+	requireShellTooling(t)
+	if _, err := exec.LookPath("flock"); err != nil {
+		t.Skipf("flock not on PATH: %v", err)
+	}
+
+	root := t.TempDir()
+	stageExclusionWorkspace(t, root, "ws-objectless", nil)
+	probe := filepath.Join(t.TempDir(), "probes")
+	realMV, realRM := mustLookPath(t, "mv"), mustLookPath(t, "rm")
+	stubDir := t.TempDir()
+	writeStubAt(t, stubDir, "mv", "#!/bin/sh\nflock -n -x "+shellQuote(root)+" true; echo \"mv=$?\" >> "+shellQuote(probe)+"\n"+
+		"exec "+shellQuote(realMV)+" \"$@\"\n")
+	writeStubAt(t, stubDir, "rm", "#!/bin/sh\nflock -n -x "+shellQuote(root)+" true; echo \"rm=$?\" >> "+shellQuote(probe)+"\n"+
+		"exec "+shellQuote(realRM)+" \"$@\"\n")
+
+	if got := runReclaimScript(t, root, stubDir, "ws-objectless")["ws-objectless"]; got != outcomeRemoved {
+		t.Fatalf("outcome = %q, want %q", got, outcomeRemoved)
+	}
+	recorded, err := os.ReadFile(probe) // #nosec G304 -- a fixture path built by the test itself.
+	if err != nil {
+		t.Fatalf("read probe log: %v", err)
+	}
+	if strings.Contains(string(recorded), "mv=0") {
+		t.Error("the workspaces root was not held at the rename: the absence re-check does not span it")
+	}
+	if !strings.Contains(string(recorded), "rm=0") {
+		t.Errorf("the workspaces root was still held during the deletion, which the objectless custody must release at the rename:\n%s", recorded)
+	}
+	// Nothing may be created at the object's path by a removing party — that is
+	// the two-inode state the protocol exists to prevent.
+	for _, g := range mustGlob(t, filepath.Join(root, "*", remote.ExclusionObjectName)) {
+		t.Errorf("the removal created an exclusion object: %s", g)
+	}
+}
+
+// D-011: a symlink planted at the object's name is one of the four containment
+// rejections, so the workspace carries no usable object and takes the objectless
+// custody. The planted target is held exclusively by this test for the whole
+// run: a remover that followed the link would find that lock and report the
+// workspace in use, so a completed removal is the proof that it never locked it.
+// Its bytes and modification time are asserted unchanged afterwards.
+func TestReclaimAbsentObjectRemovesThroughAPlantedSymlink(t *testing.T) {
+	t.Parallel()
+	requireShellTooling(t)
+
+	root := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "victim")
+	const victimBody = "bytes that must survive\n"
+	if err := os.WriteFile(outside, []byte(victimBody), 0o600); err != nil {
+		t.Fatalf("write the planted target: %v", err)
+	}
+	before, err := os.Stat(outside)
+	if err != nil {
+		t.Fatalf("stat the planted target: %v", err)
+	}
+	holdFlock(t, outside, syscall.LOCK_EX)
+
+	dir := stageExclusionWorkspace(t, root, "ws-symlinked", nil)
+	if err := os.Symlink(outside, remote.ExclusionObjectPath(dir)); err != nil {
+		t.Fatalf("plant the symlink: %v", err)
+	}
+
+	if got := runReclaimScript(t, root, "", "ws-symlinked")["ws-symlinked"]; got != outcomeRemoved {
+		t.Fatalf("outcome = %q, want %q: a planted symlink must not make the workspace unremovable", got, outcomeRemoved)
+	}
+	mustBeGone(t, dir, "a workspace whose object path held a symlink")
+	body, err := os.ReadFile(outside) // #nosec G304 -- a fixture path built by the test itself.
+	if err != nil {
+		t.Fatalf("the planted target was removed with the workspace: %v", err)
+	}
+	if string(body) != victimBody {
+		t.Errorf("the planted target was rewritten: %q", body)
+	}
+	after, err := os.Stat(outside)
+	if err != nil {
+		t.Fatalf("stat the planted target: %v", err)
+	}
+	if !after.ModTime().Equal(before.ModTime()) {
+		t.Errorf("the planted target was modified: mtime %v, want %v", after.ModTime(), before.ModTime())
+	}
+}
+
+// The listing pass must stay read-only under FR-031 as well: a removing party
+// that creates a lock object is the two-inode state the protocol prevents. It
+// must also report which workspaces carry no object, because that is where the
+// operator's report line names the pre-protocol guard (REQ-015).
+func TestReclaimListingReportsTheObjectWithoutCreatingIt(t *testing.T) {
+	t.Parallel()
+	requireShellTooling(t)
+
+	root := t.TempDir()
+	stageExclusionWorkspace(t, root, "ws-with", []byte(validExclusionToken+"\n"))
+	stageExclusionWorkspace(t, root, "ws-without", nil)
+
+	cmd := exec.Command("sh", "-c", workspaceListScript, "list-test", root) // #nosec G204 -- fixed script under test, fixture-controlled args.
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("run listing script: %v", err)
+	}
+	listing, err := parseWorkspaceListing(string(out))
+	if err != nil {
+		t.Fatalf("parseWorkspaceListing: %v", err)
+	}
+	seen := map[string]workspaceRow{}
+	for _, row := range listing.rows {
+		seen[row.name] = row
+	}
+	if row, ok := seen["ws-with"]; !ok || row.unprotected {
+		t.Errorf("ws-with row = %+v, want a protected row", row)
+	}
+	if row, ok := seen["ws-without"]; !ok || !row.unprotected {
+		t.Errorf("ws-without row = %+v, want it marked as carrying no exclusion object", row)
+	}
+	// The SIGNAL column keeps its released vocabulary: the marker is stripped
+	// back off, so a released v0.5.0 worker and this one read identically.
+	for _, row := range listing.rows {
+		if row.signal != signalStamp && row.signal != signalSubtree {
+			t.Errorf("%s signal = %q, want a released dating signal", row.name, row.signal)
+		}
+	}
+	if _, err := os.Lstat(remote.ExclusionObjectPath(filepath.Join(root, "ws-without"))); err == nil {
+		t.Error("the listing pass created an exclusion object")
+	}
+}
+
+// REQ-015: the report line for a workspace carrying no exclusion object must
+// name the rule that decided it, or the conditional FR-031 guarantee is
+// invisible exactly where it does not apply. The note rides the per-workspace
+// outcome lines rather than the candidate table, whose rows must keep ending in
+// their workspace name.
+func TestReclaimTargetNamesThePreProtocolGuardOnItsReportLine(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	baselineDebianWorker(t)
+
+	const bare = "bare-workspace-0123456789ab"
+	const held = "held-workspace-0123456789ab"
+	stageStaleWorkspace(t, w, bare)
+	stageStaleWorkspace(t, w, held)
+	if err := os.WriteFile(remote.ExclusionObjectPath(filepath.Join(w.layout.Workspaces, held)),
+		[]byte(validExclusionToken+"\n"), 0o600); err != nil {
+		t.Fatalf("write exclusion object: %v", err)
+	}
+
+	if code := run([]string{"reclaim", "--older-than", "1h", "--yes"}); code != 0 {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	stdout, _ := p.output()
+	for line := range strings.SplitSeq(stdout, "\n") {
+		if !strings.HasPrefix(line, "removed ") {
+			continue
+		}
+		named := strings.Contains(line, "no exclusion object")
+		if strings.Contains(line, bare) != named {
+			t.Errorf("the objectless workspace's report line does not name the guard: %q", line)
+		}
+		if strings.Contains(line, held) && named {
+			t.Errorf("a workspace carrying an exclusion object was reported as pre-protocol: %q", line)
+		}
+	}
+	if !strings.Contains(stdout, "reclaimed 2 of 2") {
+		t.Errorf("both workspaces should have been reclaimed:\n%s", stdout)
+	}
+}
+
+// The custody rules are compiled text, so they are pinned the way the released
+// guards are: a reordering that takes a lock before the containment check, or
+// releases the object at the rename, is a silent regression the behavioural
+// tests above could only catch by timing.
+func TestReclaimScriptPinsItsExclusionCustody(t *testing.T) {
+	t.Parallel()
+
+	if !strings.Contains(reclaimWorkspacesScript, remote.ExclusionShellFunctions) {
+		t.Error("the removal script no longer embeds internal/remote's acquisition rules verbatim")
+	}
+	if !strings.Contains(reclaimWorkspacesScript, "flock -E 75 -n -x 7") {
+		t.Error("the exclusion acquisition is no longer exclusive, non-blocking, and distinguishable from breakage")
+	}
+	if strings.Contains(reclaimWorkspacesScript, "flock -s 7") {
+		t.Error("the remover takes a shared hold on the object it is removing")
+	}
+	// The object is opened and verified before any lock, and the deletion runs
+	// with fd 7 still open; the root, by contrast, is closed at the rename.
+	open := strings.Index(reclaimWorkspacesScript, "rexec_exclusion_open")
+	lock := strings.Index(reclaimWorkspacesScript, "flock -E 75 -n -x 7")
+	if open < 0 || lock < 0 || open > lock {
+		t.Error("the exclusion lock is taken before the containment open and verification")
+	}
+	// The pins below look only at this script's OWN text: the embedded
+	// acquisition rules legitimately close fd 7 on their rejection paths and
+	// define the token grammar the shared acquirers use.
+	own := reclaimWorkspacesScript[strings.Index(reclaimWorkspacesScript, remote.ExclusionShellFunctions)+len(remote.ExclusionShellFunctions):]
+	if strings.Contains(own, "exec 7<&-") {
+		t.Error("the removal releases the exclusion object explicitly; the custody must span the deletion")
+	}
+	if !strings.Contains(reclaimWorkspacesScript, `exec 6<"$root"`) || !strings.Contains(reclaimWorkspacesScript, "exec 6<&-") {
+		t.Error("the objectless custody no longer takes the workspaces-root arbitration lock and releases it at the rename")
+	}
+	for _, forbidden := range []string{
+		remote.ExclusionObjectName + `" ` + `>`,
+		`>"$object"`,
+		`touch -- "$object"`,
+		`rm -f -- "$object"`,
+	} {
+		if strings.Contains(reclaimWorkspacesScript, forbidden) {
+			t.Errorf("the removal script creates or destroys the exclusion object directly: %q", forbidden)
+		}
+	}
+	if strings.Contains(own, "rexec_exclusion_token_ok") {
+		t.Error("the remover requires a token; an exclusive remover has no successor to convince (D-009)")
+	}
+}
+
+// mustLookPath resolves a tool a stub must delegate to, failing rather than
+// skipping: requireShellTooling has already established the tool is present.
+func mustLookPath(t *testing.T, name string) string {
+	t.Helper()
+	p, err := exec.LookPath(name)
+	if err != nil {
+		t.Fatalf("LookPath(%s): %v", name, err)
+	}
+	return p
+}
+
+// writeStubAt installs an executable shim in an existing stub directory, so
+// several stubs can share one PATH entry.
+func writeStubAt(t *testing.T, dir, name, body string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o700); err != nil { // #nosec G306 -- the stub must be executable by the test's own user.
+		t.Fatalf("write %s stub: %v", name, err)
+	}
+}
+
+func mustGlob(t *testing.T, pattern string) []string {
+	t.Helper()
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		t.Fatalf("glob %s: %v", pattern, err)
+	}
+	return matches
+}
