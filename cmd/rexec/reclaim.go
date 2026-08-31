@@ -859,7 +859,16 @@ remove_locked() {
 # Exit 67 means the re-check found a usable object after all, so the caller
 # discards its earlier observation and returns to the object-bearing path.
 remove_unprotected() {
-  if [ ! -d "$root" ] || ! : <"$root" 2>/dev/null; then
+  # The readability probe is a subshell for the same reason the object's is
+  # (see rexec_exclusion_open in internal/remote/exclusion.go): before this fix
+  # the probe was : <"$root" 2>/dev/null, and ":" is a POSIX special builtin,
+  # so a redirection error on it is fatal to the shell it runs in -- an EACCES
+  # root killed this function's caller subshell with a bare status 1 instead of
+  # the printed "failed" outcome, and its diagnostic naming "$root" escaped
+  # because the redirection is applied before that trailing 2>/dev/null takes
+  # effect. ( exec 3<"$root" ) demotes that fatal exit to the subshell's
+  # ordinary command failure, which the trailing 2>/dev/null then suppresses.
+  if [ ! -d "$root" ] || ! ( exec 3<"$root" ) 2>/dev/null; then
     printf 'failed\0%s\0' "$base"
     exit 0
   fi

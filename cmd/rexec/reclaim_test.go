@@ -1203,6 +1203,78 @@ func TestReclaimAbsentObjectHoldsTheRootThroughTheRename(t *testing.T) {
 	}
 }
 
+// requireUnprivileged refuses the case that chmods the workspaces root to
+// mode 000: a privileged reader traverses it regardless, so the EACCES
+// rejection asserted below would be vacuous rather than merely unexercised.
+func requireUnprivileged(t *testing.T) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: mode 000 does not deny a privileged reader")
+	}
+}
+
+// PV-T9-006, #17: remove_unprotected's readability probe on the workspaces
+// root used to be `: <"$root" 2>/dev/null`. `:` is a POSIX special builtin, so
+// a redirection error on it is fatal to the shell it runs in, and the
+// diagnostic escapes because the redirection is applied before the probe's
+// own 2>/dev/null takes effect: an EACCES root (mode 000, the deterministic
+// reproducer -- readable directory metadata but no traversal) killed
+// remove_unprotected's subshell with a bare status 1 and a leaked "Permission
+// denied" line instead of the printed "failed" outcome. This test pins the
+// corrected behavior — the subshell probe `( exec 3<"$root" ) 2>/dev/null`
+// demotes that fatal exit to an ordinary command failure — and the doc
+// comment above remove_unprotected's probe in reclaim.go quotes the pre-fix
+// line this regression test is against.
+func TestReclaimAbsentObjectUnreadableRootReportsFailedWithoutKillingTheShell(t *testing.T) {
+	t.Parallel()
+	requireShellTooling(t)
+	requireUnprivileged(t)
+
+	root := t.TempDir()
+	stageExclusionWorkspace(t, root, "ws-objectless-root", nil)
+	// Mode 100 (execute, no read) is deliberate, not mode 0: it still lets the
+	// script traverse into root by the known workspace name -- so the listing
+	// and candidate-selection steps ahead of remove_unprotected succeed -- while
+	// denying exactly the open remove_unprotected's probe performs
+	// (`exec 3<"$root"` needs the directory's own read bit). Mode 0 blocks
+	// traversal too, so the workspace itself is never found and the script
+	// short-circuits before reaching the probe under test.
+	if err := os.Chmod(root, 0o100); err != nil { // #nosec G302 -- deliberately unreadable-but-traversable to reproduce the EACCES the probe must survive.
+		t.Fatalf("Chmod(root, 0o100): %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(root, 0o750) }) // #nosec G302 -- restoring the read/traverse bits for t.TempDir() cleanup.
+
+	cutoff := time.Now().Add(-time.Hour).Unix()
+	args := append([]string{"-c", reclaimWorkspacesScript, "reclaim-test", root, strconv.FormatInt(cutoff, 10)}, "ws-objectless-root")
+	cmd := exec.Command("sh", args...) // #nosec G204 -- fixed script under test, fixture-controlled args.
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	var exitErr *exec.ExitError
+	status := 0
+	switch {
+	case err == nil:
+	case errors.As(err, &exitErr):
+		status = exitErr.ExitCode()
+	default:
+		t.Fatalf("run removal script: %v", err)
+	}
+	if status != 0 {
+		t.Fatalf("script exited %d (want 0, a killed shell dies with 1): stdout %q, stderr %q", status, stdout.String(), stderr.String())
+	}
+	if stderr.String() != "" {
+		t.Fatalf("the removal leaked to stderr (status %d): %q", status, stderr.String())
+	}
+	outcomes := make(map[string]string)
+	for _, r := range matchReclaimOutcomes([]string{"ws-objectless-root"}, stdout.String()) {
+		outcomes[r.name] = r.outcome
+	}
+	if got := outcomes["ws-objectless-root"]; got != outcomeFailed {
+		t.Fatalf("outcome = %q, want %q for an unreadable workspaces root", got, outcomeFailed)
+	}
+}
+
 // D-011: a symlink planted at the object's name is one of the four containment
 // rejections, so the workspace carries no usable object and takes the objectless
 // custody. The planted target is held exclusively by this test for the whole
