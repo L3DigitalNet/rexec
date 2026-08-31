@@ -34,9 +34,9 @@ Recommendations 1-5, 7, 8 (version-alias and history reader), 9-12, plus follow-
 
 ### From the #16 git-context deduplication work (2026-08-31)
 
-- Implement FR-029 for v0.6.0: hardlink a per-common-directory context reference; see MS-8 and the v0.6.0 Definition of Done in the spec.
-- FR-029 acceptance owes an adversarial fixture where one repository's canonical root equals another's canonical Git common directory.
-- Every Git-context surface must carry FR-029's narrowed-boundary wording before v0.6.0 ships; the spec's DoD enumerates the five surfaces.
+FR-029 is implemented and proven for v0.6.0 (dedup live ratios, per-workspace repair, released-client interop reproven under the corrected EC-027 clause; EV-001, EV-002). Remaining:
+
+- v0.6.0 release is pending the FR-031 plan's close-out (T15 live acceptance in progress, T18 deployment close-out ahead) and the release action, owner-run.
 - GitHub #17: specify the worker-visible exclusion protocol for `reclaim` versus in-progress synchronization; six constraints are recorded on the issue.
 - Worker hygiene: golangci-lint's shared cache can replay another workspace's findings into a rexec Go gate; `cache clean` on the worker clears it.
 
