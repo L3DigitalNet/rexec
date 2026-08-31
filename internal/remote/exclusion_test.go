@@ -1,0 +1,498 @@
+package remote
+
+import (
+	"bytes"
+	"context"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// The script-contract cases below read the emitted worker script as text. They
+// exist because the properties FR-031 makes normative are properties of the
+// *order* of the worker's steps, and the order is only observable on a real
+// worker as a race no unit test can stage. Asserting the emitted text pins the
+// order that the real-filesystem cases further down then exercise end to end.
+
+// indexOf fails the case when needle is missing, so an ordering assertion can
+// never silently pass on two absent steps.
+func indexOf(t *testing.T, script, needle string) int {
+	t.Helper()
+	i := strings.Index(script, needle)
+	if i < 0 {
+		t.Fatalf("the emitted script contains no %q", needle)
+	}
+	return i
+}
+
+// captureDebugLog redirects the default logger for one case and returns what
+// was written so far. Debug level is deliberate: cmd/rexec attaches a
+// debug-level file handler on every run, so anything this package logs at that
+// level is persisted to .rexec/diagnostics.log.
+func captureDebugLog(t *testing.T) func() string {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	return buf.String
+}
+
+// formatSeconds renders a duration for `sleep`, whose GNU implementation the
+// worker baseline provides and which accepts a fractional argument.
+func formatSeconds(d time.Duration) string {
+	return strconv.FormatFloat(d.Seconds(), 'f', 3, 64)
+}
+
+func requireWorkerTools(t *testing.T) {
+	t.Helper()
+	requireShell(t)
+	for _, tool := range []string{"flock", "timeout", "stat", "readlink", "od"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("worker baseline tool %s is not available here", tool)
+		}
+	}
+	if _, err := os.Stat("/proc/self/fd"); err != nil {
+		t.Skip("/proc/self/fd is not available here")
+	}
+}
+
+// PV-T2-001: classification is lstat-first, the open is read-only, exactly the
+// open and the descriptor verification are bounded by the open-and-verify
+// deadline, and the flock is taken outside that bound.
+func TestExclusionContainmentIsLstatFirstAndLocksOutsideTheDeadline(t *testing.T) {
+	script := ExclusionShellFunctions
+
+	lstat := indexOf(t, script, `[ -L "$rexec_object" ] || [ ! -f "$rexec_object" ]`)
+	deadline := indexOf(t, script, `timeout "$rexec_deadline"`)
+	open := indexOf(t, script, `exec 7<"$rexec_object"`)
+	fdcheck := indexOf(t, script, `readlink /proc/self/fd/7`)
+	fstat := indexOf(t, script, `[ ! -f /proc/self/fd/7 ]`)
+	notLink := indexOf(t, script, `|| [ -L "$rexec_object" ]`)
+	// The deadline ends at the LAST guard release: the earlier ones are the
+	// rejection paths, which must also leave no watchdog behind.
+	indexOf(t, script, `kill "$rexec_guard"`)
+	release := strings.LastIndex(script, `kill "$rexec_guard"`)
+
+	if lstat > deadline || deadline > open || open > fdcheck || fdcheck > fstat || fstat > notLink || notLink > release {
+		t.Fatalf("containment steps are out of order: lstat=%d deadline=%d open=%d fd=%d fstat=%d notlink=%d release=%d",
+			lstat, deadline, open, fdcheck, fstat, notLink, release)
+	}
+
+	if strings.Contains(script, `exec 7>"$rexec_object"`) || strings.Contains(script, `exec 7<>"$rexec_object"`) {
+		t.Fatal("the acquisition opens the object for writing; it must open read-only")
+	}
+	// No lock may be taken anywhere in the containment sequence: the flock
+	// belongs to the caller, outside the deadline.
+	if strings.Contains(script[deadline:release], "flock") {
+		t.Fatal("a flock is taken inside the bounded open-and-verify sequence")
+	}
+
+	holder := ExclusionHolderScript()
+	lock := indexOf(t, holder, "flock -s 7")
+	verify := indexOf(t, holder, "rexec_exclusion_open")
+	if verify > lock {
+		t.Fatalf("the holder locks (at %d) before it verifies the descriptor (at %d)", lock, verify)
+	}
+}
+
+// PV-T2-001: the object's path is an operand rather than a basename the worker
+// re-derives, so the worker and internal/remote cannot disagree about it
+// (D-006).
+func TestExclusionObjectPathIsAPassedOperand(t *testing.T) {
+	if got := ExclusionObjectPath("/w/abc"); got != "/w/abc/"+ExclusionObjectName {
+		t.Fatalf("ExclusionObjectPath = %q", got)
+	}
+	if strings.Contains(ExclusionHolderScript(), ExclusionObjectName) {
+		t.Fatalf("the holder script embeds the literal %q instead of taking the path as an operand", ExclusionObjectName)
+	}
+	if !strings.Contains(ExclusionHolderScript(), "object=$5") {
+		t.Fatal("the holder script does not take the object path as an operand")
+	}
+}
+
+// PV-T2-002: the publication sequence is exactly D-004's order, the stamp
+// refresh falls under the exclusive hold, and the downgrade is a
+// release-then-acquire pair rather than a lock conversion.
+func TestExclusionPublicationOrderIsExactlyTheSpecifiedSequence(t *testing.T) {
+	script := ExclusionHolderScript()
+
+	steps := []string{
+		`flock -x 6`,                 // 1. arbitration lock, exclusively
+		`exec 7>"$object"`,           // 2. O_EXCL create of the object
+		`flock -x 7`,                 // 3. exclusive lock on the new descriptor
+		`printf '%s\n' "$token"`,     // 4. write and flush the token
+		`touch -- "$stamp"`,          // 5. refresh the last-used stamp
+		`flock -u 7`,                 // 6a. release the exclusive lock
+		`flock -s 7`,                 // 6b. take a shared lock on that descriptor
+		`rexec_exclusion_revalidate`, // 7. revalidate the path
+		`exec 6<&-`,                  // 8. release the arbitration lock
+	}
+	// The create is guarded by noclobber, which is what makes it O_EXCL.
+	if i, j := indexOf(t, script, "set -C"), indexOf(t, script, `exec 7>"$object"`); i > j {
+		t.Fatal("the object is created without noclobber, so the create is not exclusive")
+	}
+
+	prev := -1
+	for _, step := range steps {
+		at := strings.Index(script[prev+1:], step)
+		if at < 0 {
+			t.Fatalf("publication step %q does not appear after the step before it", step)
+		}
+		prev += 1 + at
+	}
+}
+
+// PV-T2-003: the arbitration lock is a read-only descriptor on the workspaces
+// root directory, creates nothing, and is taken only on the absent-object path.
+func TestExclusionArbitrationTakesTheRootDirectoryOnlyWhenTheObjectIsAbsent(t *testing.T) {
+	script := ExclusionHolderScript()
+
+	if !strings.Contains(script, `exec 6<"$root"`) {
+		t.Fatal("the arbitration lock is not taken on a read-only descriptor of the workspaces root")
+	}
+	if strings.Contains(script, `exec 6>"$root"`) || strings.Contains(script, `"$root"/`) {
+		t.Fatal("the arbitration path creates or writes state below the workspaces root")
+	}
+	// The root open lives in the bootstrap function alone, and that function is
+	// reached only when the object is absent or a revalidation failed.
+	bootstrap := indexOf(t, script, "bootstrap_hold() {")
+	root := indexOf(t, script, `exec 6<"$root"`)
+	present := indexOf(t, script, "present_hold() {")
+	if root < bootstrap || root > indexOf(t, script, "# end bootstrap_hold") {
+		t.Fatal("the arbitration lock is taken outside the absent-object bootstrap path")
+	}
+	if present > bootstrap {
+		t.Fatal("present_hold is expected before bootstrap_hold in the script")
+	}
+}
+
+// PV-T2-004: the token grammar is exactly 32 lowercase hex characters, and
+// nothing else is a token.
+func TestExclusionTokenGrammarRejectsAnythingButThirtyTwoLowercaseHex(t *testing.T) {
+	valid := strings.Repeat("0a1f", 8)
+	if !ValidGenerationToken(valid) {
+		t.Fatalf("ValidGenerationToken(%q) = false", valid)
+	}
+	for name, bad := range map[string]string{
+		"empty":     "",
+		"truncated": valid[:31],
+		"long":      valid + "0",
+		"uppercase": strings.ToUpper(valid),
+		"non-hex":   strings.Repeat("z", 32),
+		"spaced":    valid[:31] + " ",
+	} {
+		if ValidGenerationToken(bad) {
+			t.Errorf("ValidGenerationToken accepted the %s token %q", name, bad)
+		}
+	}
+	// The worker enforces the same grammar under the held lock, so the two
+	// definitions cannot drift apart silently.
+	if !strings.Contains(ExclusionShellFunctions, `[ "${#1}" -eq 32 ]`) {
+		t.Error("the worker script does not enforce the fixed token length")
+	}
+	if !strings.Contains(ExclusionShellFunctions, `*[!0-9a-f]*`) {
+		t.Error("the worker script does not enforce the lowercase-hex token alphabet")
+	}
+	if !strings.Contains(ExclusionHolderScript(), "/dev/urandom") {
+		t.Error("the token is not drawn from the worker's cryptographic random source")
+	}
+}
+
+// PV-T2-004: identity is the whole triple, because device and inode alone are
+// reusable by a replacement object at the same path (EC-033).
+func TestExclusionIdentityTripleEqualityRequiresAllThreeComponents(t *testing.T) {
+	base := IdentityTriple{Device: 66, Inode: 1234, Token: strings.Repeat("ab", 16)}
+	if !base.Equal(base) {
+		t.Fatal("a triple is not equal to itself")
+	}
+	for name, other := range map[string]IdentityTriple{
+		"device": {Device: 67, Inode: base.Inode, Token: base.Token},
+		"inode":  {Device: base.Device, Inode: 9, Token: base.Token},
+		"token":  {Device: base.Device, Inode: base.Inode, Token: strings.Repeat("cd", 16)},
+	} {
+		if base.Equal(other) {
+			t.Errorf("triples differing in the %s compared equal", name)
+		}
+	}
+}
+
+// holderTree lays out a workspaces root with one workspace and returns the
+// paths the holder takes as operands.
+func holderTree(t *testing.T) (root, workspace, worktree string) {
+	t.Helper()
+	root = t.TempDir()
+	workspace = filepath.Join(root, "repo-abc123")
+	if err := os.MkdirAll(workspace, 0o750); err != nil {
+		t.Fatalf("MkdirAll() = %v", err)
+	}
+	return root, workspace, filepath.Join(workspace, "tree")
+}
+
+// startHolder runs the real holder script through the local shell against a
+// real filesystem: the script's behavior is the contract, and a canned runner
+// could only replay an assumption about it.
+func startHolder(t *testing.T, ctx context.Context, root, workspace, worktree string) (*Session, IdentityTriple, error) {
+	t.Helper()
+	return testClient(shRunner{}).StartExclusionHolder(ctx, ExclusionSpec{
+		Root:      root,
+		Workspace: workspace,
+		Worktree:  worktree,
+	})
+}
+
+// PV-T2-001, PV-T2-004: bootstrap creates the object once, at the workspace
+// root beside the mirror, carrying exactly one well-formed token; a second
+// invocation creates nothing and reuses the same inode and the same token.
+func TestExclusionBootstrapCreatesTheObjectExactlyOnce(t *testing.T) {
+	requireWorkerTools(t)
+
+	ctx := t.Context()
+	root, workspace, worktree := holderTree(t)
+
+	s, triple, err := startHolder(t, ctx, root, workspace, worktree)
+	if err != nil {
+		t.Fatalf("StartExclusionHolder() = %v", err)
+	}
+
+	object := ExclusionObjectPath(workspace)
+	body, err := os.ReadFile(object) // #nosec G304 -- the path is inside the test sandbox.
+	if err != nil {
+		t.Fatalf("the bootstrap created no exclusion object: %v", err)
+	}
+	if got := strings.TrimSuffix(string(body), "\n"); got != triple.Token || !ValidGenerationToken(got) {
+		t.Fatalf("object content = %q, want the reported %d-character token", got, ExclusionTokenLength)
+	}
+	if !ValidGenerationToken(triple.Token) || triple.Inode == 0 {
+		t.Fatalf("reported triple is not complete: inode=%d", triple.Inode)
+	}
+	if _, err := os.Stat(worktree); err != nil {
+		t.Fatalf("the bootstrap did not create the mirror directory: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workspace, WorkspaceStampName)); err != nil {
+		t.Fatalf("the bootstrap did not refresh the last-used stamp: %v", err)
+	}
+	first, err := os.Stat(object)
+	if err != nil {
+		t.Fatalf("Stat() = %v", err)
+	}
+	if res := s.Close(); res.Err != nil || res.Code != 0 {
+		t.Fatalf("Close() = %+v, want a clean release", res)
+	}
+
+	s2, triple2, err := startHolder(t, ctx, root, workspace, worktree)
+	if err != nil {
+		t.Fatalf("second StartExclusionHolder() = %v", err)
+	}
+	defer s2.Close()
+	if !triple2.Equal(triple) {
+		t.Fatal("the second acquisition reports a different identity for the same object")
+	}
+	second, err := os.Stat(object)
+	if err != nil {
+		t.Fatalf("Stat() = %v", err)
+	}
+	if !os.SameFile(first, second) {
+		t.Fatal("the second bootstrap replaced the exclusion object instead of reusing it")
+	}
+}
+
+// PV-T2-004: two workspaces bootstrapped on one worker carry distinct tokens,
+// which a token derived from the path, the identity or the pid could not.
+func TestExclusionTokensAreDistinctAcrossTwoWorkspaces(t *testing.T) {
+	requireWorkerTools(t)
+
+	ctx := t.Context()
+	root := t.TempDir()
+
+	tokens := make([]string, 0, 2)
+	for _, name := range []string{"repo-aaa", "repo-bbb"} {
+		ws := filepath.Join(root, name)
+		if err := os.MkdirAll(ws, 0o750); err != nil {
+			t.Fatalf("MkdirAll() = %v", err)
+		}
+		s, triple, err := startHolder(t, ctx, root, ws, filepath.Join(ws, "tree"))
+		if err != nil {
+			t.Fatalf("StartExclusionHolder(%s) = %v", name, err)
+		}
+		defer s.Close()
+		tokens = append(tokens, triple.Token)
+	}
+	if tokens[0] == tokens[1] {
+		t.Fatalf("both workspaces carry the token %q", tokens[0])
+	}
+}
+
+// PV-T2-002: a shared acquirer that meets a transient exclusive hold waits for
+// it rather than failing, and the wait is outside the open-and-verify deadline
+// — it outlasts that deadline without expiring.
+func TestExclusionPublicationSharedAcquirerWaitsOnAnExclusiveHold(t *testing.T) {
+	requireWorkerTools(t)
+
+	ctx := t.Context()
+	root, workspace, worktree := holderTree(t)
+
+	// Bootstrap the object first, so the contended acquisition takes the
+	// ordinary object-present path.
+	s, _, err := startHolder(t, ctx, root, workspace, worktree)
+	if err != nil {
+		t.Fatalf("StartExclusionHolder() = %v", err)
+	}
+	if res := s.Close(); res.Err != nil {
+		t.Fatalf("Close() = %+v", res)
+	}
+	object := ExclusionObjectPath(workspace)
+
+	// A fixture holds the object exclusively for longer than the deadline; the
+	// acquirer's own open and verification complete before it starts waiting,
+	// so the wait must not be cut short by that deadline.
+	hold := ExclusionOpenVerifyDeadline + 2*time.Second
+	fixture := exec.CommandContext(ctx, "flock", "-x", object, "sleep", formatSeconds(hold)) // #nosec G204 -- every operand is a test-sandbox path or a constant.
+	if err := fixture.Start(); err != nil {
+		t.Fatalf("fixture flock: %v", err)
+	}
+	defer func() {
+		_ = fixture.Process.Kill()
+		_ = fixture.Wait()
+	}()
+
+	start := time.Now()
+	held, triple, err := startHolder(t, ctx, root, workspace, worktree)
+	if err != nil {
+		t.Fatalf("the shared acquirer failed against a transient exclusive hold: %v", err)
+	}
+	defer held.Close()
+	if waited := time.Since(start); waited < ExclusionOpenVerifyDeadline {
+		t.Fatalf("the acquirer reported after %v, so it did not wait out the exclusive hold", waited)
+	}
+	if !ValidGenerationToken(triple.Token) {
+		t.Fatalf("the acquirer reported the malformed token %q", triple.Token)
+	}
+}
+
+// PV-T2-005: a shared acquirer fails closed on an unusable object and repairs
+// nothing — the malformed bytes and a planted symlink's target are both left
+// exactly as they were, and the target is never locked.
+func TestExclusionTokenFailsClosedOnAnUnusableObject(t *testing.T) {
+	requireWorkerTools(t)
+
+	cases := map[string]func(t *testing.T, object string) (check func(t *testing.T)){
+		"malformed": func(t *testing.T, object string) func(*testing.T) {
+			if err := os.WriteFile(object, []byte("not-a-token\n"), 0o600); err != nil {
+				t.Fatalf("WriteFile() = %v", err)
+			}
+			return func(t *testing.T) {
+				body, err := os.ReadFile(object) // #nosec G304 -- the path is inside the test sandbox.
+				if err != nil || string(body) != "not-a-token\n" {
+					t.Fatalf("the acquirer repaired or replaced the malformed object: %q, %v", body, err)
+				}
+			}
+		},
+		"truncated": func(t *testing.T, object string) func(*testing.T) {
+			half := strings.Repeat("ab", 8)
+			if err := os.WriteFile(object, []byte(half), 0o600); err != nil {
+				t.Fatalf("WriteFile() = %v", err)
+			}
+			return func(t *testing.T) {
+				body, err := os.ReadFile(object) // #nosec G304 -- the path is inside the test sandbox.
+				if err != nil || string(body) != half {
+					t.Fatalf("the acquirer completed the truncated token: %q, %v", body, err)
+				}
+			}
+		},
+		"symlink": func(t *testing.T, object string) func(*testing.T) {
+			target := filepath.Join(t.TempDir(), "outside")
+			if err := os.WriteFile(target, []byte(strings.Repeat("cd", 16)+"\n"), 0o600); err != nil {
+				t.Fatalf("WriteFile() = %v", err)
+			}
+			before, err := os.Stat(target)
+			if err != nil {
+				t.Fatalf("Stat() = %v", err)
+			}
+			if err := os.Symlink(target, object); err != nil {
+				t.Fatalf("Symlink() = %v", err)
+			}
+			return func(t *testing.T) {
+				after, err := os.Stat(target)
+				if err != nil {
+					t.Fatalf("the symlink target was removed: %v", err)
+				}
+				if before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+					t.Fatal("the symlink target was written or modified")
+				}
+				// Never locked: an exclusive probe of the target succeeds at
+				// once while the acquirer has already failed.
+				probe := exec.Command("flock", "-n", "-x", target, "true") // #nosec G204 -- every operand is a test-sandbox path or a constant.
+				if err := probe.Run(); err != nil {
+					t.Fatalf("the symlink target is locked: %v", err)
+				}
+			}
+		},
+		// A FIFO is the case lstat-first exists for: opening it first would
+		// block forever with no writer, so the rejection must happen without any
+		// open at all — which is what completing this case at once proves.
+		"fifo": func(t *testing.T, object string) func(*testing.T) {
+			mk := exec.Command("mkfifo", "--", object) // #nosec G204 -- the operand is a test-sandbox path.
+			if err := mk.Run(); err != nil {
+				t.Skipf("mkfifo is unavailable: %v", err)
+			}
+			return func(t *testing.T) {
+				fi, err := os.Lstat(object)
+				if err != nil || fi.Mode()&os.ModeNamedPipe == 0 {
+					t.Fatalf("the acquirer replaced the FIFO at the object path: %v", err)
+				}
+			}
+		},
+		"directory": func(t *testing.T, object string) func(*testing.T) {
+			if err := os.Mkdir(object, 0o750); err != nil {
+				t.Fatalf("Mkdir() = %v", err)
+			}
+			return func(t *testing.T) {
+				if fi, err := os.Lstat(object); err != nil || !fi.IsDir() {
+					t.Fatalf("the acquirer replaced the directory at the object path: %v", err)
+				}
+			}
+		},
+	}
+
+	for name, plant := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			root, workspace, worktree := holderTree(t)
+			check := plant(t, ExclusionObjectPath(workspace))
+
+			s, _, err := startHolder(t, ctx, root, workspace, worktree)
+			if err == nil {
+				s.Close()
+				t.Fatal("the shared acquirer accepted an unusable exclusion object")
+			}
+			check(t)
+		})
+	}
+}
+
+// PV-T2-004: the token reaches no log record. The holder's start is the one
+// place a token could leak into the debug argv record ops.go persists under
+// .rexec/, so the whole log is captured across a real bootstrap.
+func TestExclusionTokenNeverReachesALogRecord(t *testing.T) {
+	requireWorkerTools(t)
+
+	ctx := t.Context()
+	root, workspace, worktree := holderTree(t)
+
+	logged := captureDebugLog(t)
+	s, triple, err := startHolder(t, ctx, root, workspace, worktree)
+	if err != nil {
+		t.Fatalf("StartExclusionHolder() = %v", err)
+	}
+	defer s.Close()
+
+	if got := logged(); strings.Contains(got, triple.Token) {
+		t.Fatalf("the generation token appears in a log record:\n%s", got)
+	}
+}

@@ -45,6 +45,19 @@ const WorkspaceStampName = "last-used"
 // shared lock on this same file for the run's lifetime, so a stamp that cannot
 // be written is a workspace that cannot be protected. Failing the invocation
 // here is loud and recoverable; a silently unrefreshed stamp is neither.
+//
+// This is NOT a workspace's bootstrap path any more, and its signature and
+// behavior are retained for one caller: the FR-029 Git-context reference, which
+// is not a workspace and carries no exclusion object. A workspace's bootstrap is
+// [Client.StartExclusionHolder], which performs this same mkdir and touch under
+// the arbitration lock and publishes the workspace's exclusion object
+// ([ExclusionObjectName]) inside that same held window. The split is forced
+// rather than stylistic (plan D-001): FR-031 requires the arbitration lock to be
+// held across workspace creation, object creation, the shared acquisition and
+// the revalidation, and a control op's hold dies with its round trip, so a
+// separate call here could not still be holding the root when the holder
+// acquires. Creating a workspace's mirror through this function instead of
+// through a holder creates it outside that arbitration.
 func (c *Client) EnsureWorkspace(ctx context.Context, workspace, worktree string) error {
 	if strings.TrimSpace(workspace) == "" || strings.TrimSpace(worktree) == "" {
 		return &Error{
