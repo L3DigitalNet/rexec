@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/L3DigitalNet/remote-execution/internal/exec"
+	"github.com/L3DigitalNet/remote-execution/internal/workspace"
 )
 
 // The opt-in sanitized, disposable Git context (issue #6).
@@ -142,6 +143,15 @@ var ErrGitAlternates = errors.New("sync: the object store borrows objects throug
 // It resolves through `git rev-parse` rather than assuming `<repoRoot>/.git`,
 // because that assumption is exactly what breaks a `git worktree` checkout,
 // where `.git` is a pointer file and the real directories live elsewhere.
+//
+// Both returned directories are canonical: absolute with every symlink
+// resolved, through the same [workspace.Canonicalize] the repository root
+// passes through. CommonDir is the key of the shared Git-context reference
+// (FR-029, D-004), so a repository reached through a symlinked path and
+// through its real path must produce one string here — otherwise the two
+// spellings derive two references and share nothing. Canonicalization failure
+// is a discovery error and never falls back to the merely cleaned path: a
+// silent fallback would restore exactly that split.
 func DiscoverGitContext(ctx context.Context, repoRoot string) (GitContext, error) {
 	gitDir, err := gitPath(ctx, repoRoot, "--absolute-git-dir")
 	if err != nil {
@@ -204,7 +214,11 @@ func gitPath(ctx context.Context, repoRoot, flag string) (string, error) {
 	if !filepath.IsAbs(out) {
 		out = filepath.Join(repoRoot, out)
 	}
-	return filepath.Clean(out), nil
+	canonical, err := workspace.Canonicalize(out)
+	if err != nil {
+		return "", fmt.Errorf("sync: canonicalize the path reported by git rev-parse %s in %s: %w", flag, repoRoot, err)
+	}
+	return canonical, nil
 }
 
 func gitOutput(ctx context.Context, dir string, args ...string) (string, int, error) {

@@ -14,6 +14,7 @@ import (
 
 	"github.com/L3DigitalNet/remote-execution/internal/config"
 	"github.com/L3DigitalNet/remote-execution/internal/exec"
+	"github.com/L3DigitalNet/remote-execution/internal/workspace"
 )
 
 // These tests drive the real system rsync and the real system git between
@@ -583,5 +584,41 @@ func TestPushGitContextErrorQuotesTheVanishedLineBeforeArgv(t *testing.T) {
 	}
 	if strings.Index(msg, vanished) > strings.Index(msg, "--include=") {
 		t.Errorf("error %q places the diagnostic after the argv", msg)
+	}
+}
+
+// PV-T2-001: one repository reached through a symlinked path and through its
+// real path must discover one common directory, and therefore one Git-context
+// reference. filepath.Clean alone leaves the symlinked spelling intact, which
+// gives the same repository two references on the worker and shares nothing
+// (FR-029, D-004).
+func TestGitContextCanonicalizesSymlinkedRepositoryPaths(t *testing.T) {
+	local, _ := gitFixture(t)
+
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(local, link); err != nil {
+		t.Fatalf("symlink %s -> %s: %v", link, local, err)
+	}
+
+	real, err := DiscoverGitContext(t.Context(), local)
+	if err != nil {
+		t.Fatalf("DiscoverGitContext(real): %v", err)
+	}
+	linked, err := DiscoverGitContext(t.Context(), link)
+	if err != nil {
+		t.Fatalf("DiscoverGitContext(symlinked): %v", err)
+	}
+
+	if real.CommonDir != linked.CommonDir {
+		t.Errorf("CommonDir differs by spelling: real %q, symlinked %q", real.CommonDir, linked.CommonDir)
+	}
+	if real.GitDir != linked.GitDir {
+		t.Errorf("GitDir differs by spelling: real %q, symlinked %q", real.GitDir, linked.GitDir)
+	}
+	if a, b := workspace.ReferenceID("client-a", real.CommonDir), workspace.ReferenceID("client-a", linked.CommonDir); a != b {
+		t.Errorf("reference identity differs by spelling: %q vs %q", a, b)
+	}
+	if resolved, err := filepath.EvalSymlinks(real.CommonDir); err != nil || resolved != real.CommonDir {
+		t.Errorf("CommonDir %q is not symlink-free (EvalSymlinks = %q, err %v)", real.CommonDir, resolved, err)
 	}
 }
