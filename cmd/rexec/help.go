@@ -1012,6 +1012,24 @@ WHAT IT COSTS, AND WHAT IT CANNOT DO
   git status works but is slow the first time: the index carries your machine's stat data,
   which never matches the worker's, so Git re-reads file contents to decide what changed.
 
+WHAT FAILS RATHER THAN GUESSES
+
+  Transfer churn is tolerated only where it is safe to be. A ref, packed-refs, shallow,
+  HEAD or the index vanishing mid-transfer is an ordinary local Git operation and cannot
+  make the context wrong about any revision you can name, so that churn is retried once
+  and then accepted. An object-store pass whose retry still churns fails instead, because
+  a concurrent git gc can prune a reachable object out from under the transfer without
+  the consistency proof noticing: status 22 before the command starts when it is the
+  workspace's own pass, a degrade to a private, unshared object store for that workspace
+  when it is the context reference's pass.
+
+  A symlink standing in for a Git-context directory is refused, never followed. If the
+  worker-side .git, .git/objects, or the context reference's own directory or objects
+  child has been replaced with a symlink, the pass fails rather than adopting the link's
+  target as the containment root and materializing or deleting objects there. As above, a
+  reference-side refusal degrades that workspace to a private object store; a
+  workspace-side refusal fails the invocation before the command starts.
+
 WHAT SHARING BETWEEN WORKSPACES CHANGES
 
   The discard guarantee above covers a replacement write, which is what Git performs: a
