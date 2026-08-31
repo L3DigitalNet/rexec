@@ -339,3 +339,20 @@ func TestNestedWorktreesSkipsAPrunableEntry(t *testing.T) {
 		t.Errorf("NestedWorktrees = %q, want none for a deleted worktree directory", got)
 	}
 }
+
+// TestID_ReleasedGoldenSet pins released workspace identities against digests
+// computed outside Go, so FR-029's second identity cannot be added by widening
+// this one: every existing worker path and local lock name is derived from
+// these bytes, and a role token introduced here would rename all of them.
+func TestID_ReleasedGoldenSet(t *testing.T) {
+	golden := []struct{ host, root, want string }{
+		{"client-a", "/home/dev/projects/sample-config", "sample-config-f22f9ebb0bc4"},
+		{"client-a", "/home/dev/projects/remote-execution", "remote-execution-44b577964e74"},
+		{"build_agent", "/srv/work/repo.git", "repo.git-82d204cd24e0"},
+	}
+	for _, tc := range golden {
+		if got := ID(tc.host, tc.root); got != tc.want {
+			t.Fatalf("ID(%q, %q) = %q, want %q", tc.host, tc.root, got, tc.want)
+		}
+	}
+}

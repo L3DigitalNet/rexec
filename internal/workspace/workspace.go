@@ -92,6 +92,16 @@ func canonicalize(p string) (string, error) {
 	return resolved, nil
 }
 
+// Canonicalize resolves p to an absolute, symlink-free path.
+//
+// It is the exported form of the canonicalization every identity input passes
+// through, and it exists so that internal/sync canonicalizes the Git common
+// directory by *calling* the repository root's canonicalizer rather than by
+// reimplementing it (FR-029, D-004). Two parallel implementations would drift,
+// and a drifted one silently keys a symlinked and a real path to two different
+// context references, which costs exactly the sharing the reference exists for.
+func Canonicalize(p string) (string, error) { return canonicalize(p) }
+
 // SanitizeHostname returns a path-safe token derived from h (spec §7.2):
 // lowercased, keeping only [a-z0-9.-] and replacing every other rune with
 // "-". This keeps the sanitized hostname usable as a single path segment on
