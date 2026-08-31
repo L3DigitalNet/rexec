@@ -1541,3 +1541,98 @@ func mustGlob(t *testing.T, pattern string) []string {
 	}
 	return matches
 }
+
+// deadlineExpiryStubs shadows two tools so that the acquisition of the one
+// candidate whose name contains slowName overruns the open-and-verify deadline:
+// timeout clamps every bound the embedded rules ask for to a second, and
+// readlink makes exactly that candidate's descriptor comparison inside the
+// bound take three. Every other readlink -- rexec_exclusion_canonical's own
+// readlink -f, and every other candidate's verification -- runs at full speed,
+// so the case pins that the expiry is confined to one candidate rather than
+// merely that the script finished.
+//
+// Shimming is what makes the expiry deterministic. The real blocking case is a
+// pathname swapped to a writer-less FIFO between the lstat and the open, and an
+// inode is one type at a time, so no fixture makes one path both lstat as a
+// regular file and block on open.
+func deadlineExpiryStubs(t *testing.T, slowName string) string {
+	t.Helper()
+	realTimeout, err := exec.LookPath("timeout")
+	if err != nil {
+		t.Skipf("timeout not on PATH: %v", err)
+	}
+	realReadlink, err := exec.LookPath("readlink")
+	if err != nil {
+		t.Skipf("readlink not on PATH: %v", err)
+	}
+	dir := t.TempDir()
+	stubs := map[string]string{
+		"timeout": "#!/bin/sh\nshift\nexec " + realTimeout + " 1 \"$@\"\n",
+		"readlink": "#!/bin/sh\ncase \"$1\" in /proc/self/fd/*)\n" +
+			"  case \"$(" + realReadlink + " \"$1\")\" in *" + slowName + "*) sleep 3 ;; esac\n" +
+			"  ;;\nesac\nexec " + realReadlink + " \"$@\"\n",
+	}
+	for name, body := range stubs {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o700); err != nil { // #nosec G306 -- the stubs must be executable by the test's own user.
+			t.Fatalf("write %s stub: %v", name, err)
+		}
+	}
+	return dir
+}
+
+// #17: an open-and-verify deadline that expires inside `( remove_locked )` must
+// unwind that subshell alone, leaving the removal loop to classify the
+// candidate and continue.
+//
+// The rules arm an ALRM watchdog that signals by pid, and $$ names the invoking
+// shell rather than the subshell running them: the expiry therefore reached
+// this script's own loop, which has no ALRM trap, so the whole removal died of
+// the default action (128+SIGALRM = 142) with no outcome printed for any name
+// — every later candidate silently abandoned. The second workspace here is the
+// evidence: it has nothing wrong with it and can only be reported if the loop
+// survived the first one's expiry.
+func TestReclaimDeadlineExpiryUnwindsOnlyTheCandidateSubshell(t *testing.T) {
+	t.Parallel()
+	requireShellTooling(t)
+
+	root := t.TempDir()
+	stageExclusionWorkspace(t, root, "ws-expiring", []byte(validExclusionToken+"\n"))
+	stageExclusionWorkspace(t, root, "ws-after", []byte(validExclusionToken+"\n"))
+
+	cutoff := time.Now().Add(-time.Hour).Unix()
+	args := append([]string{"-c", reclaimWorkspacesScript, "reclaim-test", root, strconv.FormatInt(cutoff, 10)}, "ws-expiring", "ws-after")
+	cmd := exec.Command("sh", args...) // #nosec G204 -- fixed script under test, fixture-controlled args.
+	cmd.Env = append(os.Environ(), "PATH="+deadlineExpiryStubs(t, "ws-expiring")+string(os.PathListSeparator)+os.Getenv("PATH"))
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+
+	status := 0
+	var exitErr *exec.ExitError
+	switch {
+	case err == nil:
+	case errors.As(err, &exitErr):
+		status = exitErr.ExitCode()
+		if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			status = 128 + int(ws.Signal())
+		}
+	default:
+		t.Fatalf("run removal script: %v", err)
+	}
+	if status != 0 {
+		t.Fatalf("the removal exited %d (142 is the loop dying of SIGALRM): stdout %q, stderr %q", status, stdout.String(), stderr.String())
+	}
+	if stderr.String() != "" {
+		t.Fatalf("the removal leaked to stderr: %q", stderr.String())
+	}
+	outcomes := make(map[string]string)
+	for _, r := range matchReclaimOutcomes([]string{"ws-expiring", "ws-after"}, stdout.String()) {
+		outcomes[r.name] = r.outcome
+	}
+	for _, name := range []string{"ws-expiring", "ws-after"} {
+		if outcomes[name] == "" {
+			t.Errorf("no outcome reported for %s: the loop did not survive the expiry (stdout %q)", name, stdout.String())
+		}
+	}
+}

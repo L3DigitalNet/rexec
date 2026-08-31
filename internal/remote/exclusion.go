@@ -21,10 +21,11 @@
 // and `od` for the token's bytes. /proc/self/fd itself is a worker fact: the
 // worker is a Linux container under SPEC-8T82.
 //
-// One requirement is new in form only: rexec_exclusion_open bounds its probe by
-// running `sh` as a command, so `sh` must be resolvable on PATH and not merely
-// be the interpreter hosting this text — it is the same executable the client
-// already invokes to run the snippet at all.
+// One requirement is new in form only: rexec_exclusion_open runs `sh` as a
+// command twice — to bound its probe, and to learn its own pid for the watchdog
+// — so `sh` must be resolvable on PATH and not merely be the interpreter
+// hosting this text. It is the same executable the client already invokes to
+// run the snippet at all.
 
 package remote
 
@@ -198,11 +199,13 @@ func ExclusionObjectPath(workspace string) string {
 //	    verified descriptor with NO lock taken. Returns 0 on success and 1 for a
 //	    containment rejection the caller must classify, an expired probe
 //	    included. An expiry of the deadline on the ACQUIRING open or the
-//	    verification instead *exits* the shell with REJECT_STATUS: that expiry
-//	    arrives as a signal while the shell is blocked in the open, and a trap
-//	    that merely returned would resume the blocked open, so exiting is the
-//	    only unwind. A caller that must survive a rejection (a removal
-//	    iterating over candidates) therefore calls this in a subshell.
+//	    verification instead *exits* the calling process with REJECT_STATUS:
+//	    that expiry arrives as a signal while the process is blocked in the
+//	    open, and a trap that merely returned would resume the blocked open, so
+//	    exiting is the only unwind. A caller that must survive a rejection (a
+//	    removal iterating over candidates) therefore calls this in a subshell,
+//	    and gets that status as the subshell's own: the watchdog signals the
+//	    process that armed the trap, never the shell that invoked it.
 //	rexec_exclusion_token_ok TOKEN
 //	    The token grammar, enforced on the worker under the held lock.
 //	rexec_exclusion_identity
@@ -275,12 +278,24 @@ rexec_exclusion_open() {
   # acquiring open, since a descriptor opened inside a timeout child dies with
   # that child and the lock below must be taken on the descriptor that was
   # verified; that open and the verification are therefore bounded by the
-  # watchdog armed here, which signals this shell if either step has not
-  # completed in time and is killed the moment they have. The probe below keeps
+  # watchdog armed here, which signals the process running these rules if either
+  # step has not completed in time and is killed the moment they have. The probe below keeps
   # no descriptor, so it takes the direct bound instead -- and must, since a
   # signal cannot interrupt it (see there). Either way the flock that follows in
   # the caller lies outside the deadline.
-  rexec_self=$$
+  #
+  # The watchdog must signal THIS process, and $$ does not name it: POSIX fixes
+  # $$ to the pid of the invoking shell and keeps it unchanged inside a
+  # subshell, while the ALRM trap armed below belongs to whichever process runs
+  # this function. Every removal calls these rules in a subshell -- that is how
+  # a rejection abandons one candidate instead of the whole argument list -- so
+  # with $$ an expiry reaches the outer loop, which has no ALRM trap and dies of
+  # the default action (status 142) with every remaining candidate unprocessed,
+  # while the reject status the contract promises reaches nobody. Command
+  # substitution runs in a subshell of this process, so the sh it execs reports
+  # this process as its PPID; at the top level that is $$ again. Verified on
+  # dash and bash.
+  rexec_self=$(exec sh -c 'echo $PPID')
   trap 'exit '"$rexec_reject" ALRM
   ( timeout "$rexec_deadline" sleep 86400 >/dev/null 2>&1
     kill -ALRM "$rexec_self" 2>/dev/null ) >/dev/null 2>&1 &

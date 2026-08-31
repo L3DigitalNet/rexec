@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -531,9 +532,25 @@ func unreadableObject(t *testing.T, workspace string) string {
 // diagnostic escaping to it is one of the failures under test.
 func runAcquisitionSnippet(t *testing.T, body string, args ...string) (stdout, stderr string, status int) {
 	t.Helper()
+	return runAcquisitionSnippetWithPath(t, "", body, args...)
+}
+
+// runAcquisitionSnippetWithPath is runAcquisitionSnippet with stubDir prepended
+// to PATH, so a case can shadow one of the tools the rules call and control how
+// long a step inside the deadline takes.
+//
+// A death by signal is reported as 128+N, the status a shell -- and therefore
+// the client reading the worker's exit -- would report for it. Go's own
+// ExitCode() collapses every signal to -1, which would hide exactly the
+// distinction the deadline cases assert.
+func runAcquisitionSnippetWithPath(t *testing.T, stubDir, body string, args ...string) (stdout, stderr string, status int) {
+	t.Helper()
 	script := ExclusionShellFunctions + "\n" + body
-	cmd := exec.Command("sh", "-c", script, "rexec-acquisition-case") // #nosec G204 -- the script is this package's own text and every operand is a test-sandbox path.
+	cmd := exec.Command("sh", "-c", script, "rexec-acquisition-case") // #nosec G304,G204 -- the script is this package's own text and every operand is a test-sandbox path.
 	cmd.Args = append(cmd.Args, args...)
+	if stubDir != "" {
+		cmd.Env = append(os.Environ(), "PATH="+stubDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	}
 	var out, errb bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errb
@@ -543,6 +560,9 @@ func runAcquisitionSnippet(t *testing.T, body string, args ...string) (stdout, s
 	case err == nil:
 	case errors.As(err, &exitErr):
 		status = exitErr.ExitCode()
+		if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			status = 128 + int(ws.Signal())
+		}
 	default:
 		t.Fatalf("running the acquisition snippet: %v", err)
 	}
@@ -730,5 +750,112 @@ func TestExclusionAcquiringOpenGuardIsBoundedWithoutTheWatchdog(t *testing.T) {
 	// deadline rather than on the wall above.
 	if elapsed > deadline+5*time.Second {
 		t.Fatalf("the guard returned after %v, want its own %v deadline", elapsed, deadline)
+	}
+}
+
+// slowDescriptorReadlinkStub shadows readlink so that exactly the descriptor
+// comparison inside the open-and-verify deadline takes longer than the deadline
+// the case passes. The /proc/self/fd guard keeps rexec_exclusion_canonical's
+// readlink -f -- which runs before the watchdog is armed -- at full speed, so
+// the delay lands where the expiry must be observed and nowhere else.
+//
+// A shim is the only way to stage an expiry deterministically: the real
+// blocking case is a pathname swapped to a writer-less FIFO between the lstat
+// and the open, and an inode is one type at a time, so no fixture makes one
+// path both lstat as a regular file and block on open.
+func slowDescriptorReadlinkStub(t *testing.T, delay time.Duration) string {
+	t.Helper()
+	real, err := exec.LookPath("readlink")
+	if err != nil {
+		t.Skipf("readlink is not available here: %v", err)
+	}
+	dir := t.TempDir()
+	body := "#!/bin/sh\ncase \"$1\" in /proc/self/fd/*) sleep " + formatSeconds(delay) + " ;; esac\nexec " + real + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "readlink"), []byte(body), 0o700); err != nil { // #nosec G306 -- the stub must be executable by the test's own user.
+		t.Fatalf("write readlink stub: %v", err)
+	}
+	return dir
+}
+
+// PV-T2-001, #17: an expiry of the open-and-verify deadline unwinds the process
+// that armed the trap, with the reject status its caller passed, and touches no
+// other process.
+//
+// The watchdog signals by pid, and $$ is the wrong pid: POSIX fixes it to the
+// invoking shell and keeps it unchanged in a subshell. Every removal calls the
+// rules in a subshell, so an expiry used to signal the outer loop instead --
+// which has no ALRM trap, died of the default action (128+SIGALRM = 142), and
+// took every remaining candidate with it, while no party ever saw the rejection
+// convention the contract promises.
+func TestExclusionDeadlineExpiryUnwindsTheProcessThatArmedTheTrap(t *testing.T) {
+	requireWorkerTools(t)
+
+	// The delay must outlast the deadline: the expiry's ALRM arrives while the
+	// shell waits on the shimmed readlink, and a POSIX shell defers a caught
+	// signal's trap until that foreground command completes.
+	deadline := "1"
+	stub := slowDescriptorReadlinkStub(t, 3*time.Second)
+
+	// The wrapper's own no-proven-hold status is cmd/rexec's (see run.go); what
+	// this package owns is that whatever a caller passes as REJECT_STATUS is
+	// what the expiry produces, so the wrapper shape carries a status distinct
+	// from the holder's on purpose.
+	const wrapperReject = 75
+
+	cases := map[string]struct {
+		body   string
+		want   int
+		stdout string
+	}{
+		"holder": {
+			body: `rexec_exclusion_open "$1" "$2" "$3" ` + strconv.Itoa(ExclusionExitUnusable) +
+				` || exit ` + strconv.Itoa(ExclusionExitUnusable) + `
+printf 'accepted\n'`,
+			want: ExclusionExitUnusable,
+		},
+		"wrapper": {
+			body: `rexec_exclusion_open "$1" "$2" "$3" ` + strconv.Itoa(wrapperReject) +
+				` || exit ` + strconv.Itoa(wrapperReject) + `
+printf 'accepted\n'`,
+			want: wrapperReject,
+		},
+		"remover": {
+			body: `( rexec_exclusion_open "$1" "$2" "$3" 66 || exit 66 )
+printf 'rc=%s survived\n' "$?"
+exit 0`,
+			want:   0,
+			stdout: "rc=66 survived\n",
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, workspace, _ := holderTree(t)
+			object := ExclusionObjectPath(workspace)
+			if err := os.WriteFile(object, []byte(strings.Repeat("ab", 16)+"\n"), 0o600); err != nil {
+				t.Fatalf("WriteFile() = %v", err)
+			}
+			canonical, err := filepath.EvalSymlinks(workspace)
+			if err != nil {
+				t.Fatalf("EvalSymlinks() = %v", err)
+			}
+
+			stdout, stderr, status := runAcquisitionSnippetWithPath(t, stub, tc.body,
+				object, filepath.Join(canonical, ExclusionObjectName), deadline)
+			if status != tc.want {
+				t.Fatalf("the %s shape exited %d, want %d (128+N is a death by signal N; stdout %q, stderr %q)",
+					name, status, tc.want, stdout, stderr)
+			}
+			if tc.stdout != "" && stdout != tc.stdout {
+				t.Fatalf("the %s shape printed %q, want %q", name, stdout, tc.stdout)
+			}
+			if strings.Contains(stdout, "accepted") {
+				t.Fatalf("the %s shape reported a hold it never verified in time", name)
+			}
+			if stderr != "" {
+				t.Fatalf("the %s shape leaked to stderr: %q", name, stderr)
+			}
+		})
 	}
 }
