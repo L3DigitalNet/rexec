@@ -63,6 +63,31 @@ func (f *fakeRunner) Output(_ context.Context, c exec.Cmd) (string, int, error) 
 	return r.stdout, r.code, r.err
 }
 
+// Start replays a scripted response as an already-finished process: the fake
+// has no lifetime of its own, so the scripted stdout is written before the exit
+// is delivered, matching the contract that nothing written is lost to the reap.
+// Sessions with a real lifetime are exercised in session_test.go.
+func (f *fakeRunner) Start(_ context.Context, c exec.Cmd) (exec.Process, error) {
+	r := f.next(c)
+	if exec.IsStartFailure(r.err) {
+		return nil, r.err
+	}
+	if c.Stdout != nil && r.stdout != "" {
+		_, _ = io.WriteString(c.Stdout, r.stdout)
+	}
+	if c.Stderr != nil && r.stderr != "" {
+		_, _ = io.WriteString(c.Stderr, r.stderr)
+	}
+	exit := make(chan exec.Result, 1)
+	exit <- exec.Result{Code: r.code, Err: r.err}
+	close(exit)
+	return finishedProcess{exit: exit}, nil
+}
+
+type finishedProcess struct{ exit chan exec.Result }
+
+func (p finishedProcess) Exit() <-chan exec.Result { return p.exit }
+
 // lastRemoteCommand returns the remote command string of the most recent call.
 func (f *fakeRunner) lastRemoteCommand(t *testing.T) string {
 	t.Helper()
@@ -240,6 +265,15 @@ func (d *deadlineRunner) Output(ctx context.Context, _ exec.Cmd) (string, int, e
 	_, ok := ctx.Deadline()
 	*d.seen = ok
 	return "", 0, nil
+}
+
+func (d *deadlineRunner) Start(ctx context.Context, _ exec.Cmd) (exec.Process, error) {
+	_, ok := ctx.Deadline()
+	*d.seen = ok
+	exit := make(chan exec.Result, 1)
+	exit <- exec.Result{}
+	close(exit)
+	return finishedProcess{exit: exit}, nil
 }
 
 func TestPreflightTimeoutBounds(t *testing.T) {

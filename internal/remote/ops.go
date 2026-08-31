@@ -394,9 +394,22 @@ func (c *Client) Run(ctx context.Context, r Command) (int, error) {
 	// arguments from its own errors. A custom Runner may still return an error
 	// containing the assembled environment-bearing command string.
 	err = redactEnvValues(err, r, remoteCmd)
+	return c.classifyUserProcess("run", code, err)
+}
+
+// classifyUserProcess maps one local ssh process outcome onto the released
+// user-command classification of spec §18.6 and §27.12.
+//
+// It is shared by Run and by the long-lived session (session.go) so that a
+// cancellation, a local signal death and an ssh exit 255 mean exactly the same
+// thing on both paths. Splitting them would give FR-031's span holder a second,
+// untested classification path for precisely the failures that decide whether a
+// remote command's completion is unknown. Control commands deliberately do NOT
+// use this: see runControlCommand.
+func (c *Client) classifyUserProcess(op string, code int, err error) (int, error) {
 	switch {
 	case exec.IsStartFailure(err):
-		return ExitClientFailure, &Error{Kind: ClientFailure, Op: "run", Host: c.Host, Err: err}
+		return ExitClientFailure, &Error{Kind: ClientFailure, Op: op, Host: c.Host, Err: err}
 	case exec.IsSignaled(err):
 		// The local ssh process was killed. Its 128+N status describes the local
 		// client's death, not the remote program's: a remote signal death would
@@ -404,16 +417,16 @@ func (c *Client) Run(ctx context.Context, r Command) (int, error) {
 		// shell. Returning that status would be indistinguishable from a remote
 		// result while the remote process is very likely still running
 		// (spec §18.6, AC-13).
-		return ExitTransportAfterStart, &Error{Kind: TransportAfterStart, Op: "run", Host: c.Host, Err: err}
+		return ExitTransportAfterStart, &Error{Kind: TransportAfterStart, Op: op, Host: c.Host, Err: err}
 	case err != nil:
 		// Cancellation and undeterminable wait status both leave the remote
 		// side unknown: ssh was already connected, so the remote command may be
 		// running or finished.
-		return ExitTransportAfterStart, &Error{Kind: TransportAfterStart, Op: "run", Host: c.Host, Err: err}
+		return ExitTransportAfterStart, &Error{Kind: TransportAfterStart, Op: op, Host: c.Host, Err: err}
 	case code == sshTransportExit:
 		return ExitTransportAfterStart, &Error{
 			Kind: TransportAfterStart,
-			Op:   "run",
+			Op:   op,
 			Host: c.Host,
 			Err:  fmt.Errorf("ssh exited %d", sshTransportExit),
 		}

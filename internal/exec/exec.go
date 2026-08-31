@@ -211,6 +211,66 @@ func interpretResult(c Cmd, waitErr error, cancellationSent bool, ctxErr error) 
 	return ExitUnknown, fmt.Errorf("exec: %s: %w", operationName(c.Argv), waitErr)
 }
 
+// Result is the outcome of a child observed asynchronously: exactly the
+// (code, error) pair Run would have returned for the same process, so both
+// paths are classified by one set of rules.
+type Result struct {
+	Code int
+	Err  error
+}
+
+// Process is a child started by Start and still running (or already finished)
+// while its caller does other work.
+//
+// Exit returns the channel carrying the child's single Result. The channel is
+// buffered and closed after the Result is delivered, so a caller may receive
+// from it without blocking to test whether the child has finished, and a
+// caller that never receives leaks nothing.
+type Process interface {
+	Exit() <-chan Result
+}
+
+// Start launches the command and returns without waiting for it, so the caller
+// can stream its output, write to its stdin, and observe its exit on its own
+// schedule. It is the asynchronous counterpart of Run and classifies the child
+// identically: the Result carries (code, nil) for a child that exited on its
+// own, and a non-nil error for a cancellation, a signal death, or an
+// indeterminable status. A child that never started is reported by Start's own
+// error return — never as a Result — so a start failure can never be mistaken
+// for an exit status.
+//
+// Unlike Run, ctx bounds the child's whole lifetime rather than one call:
+// cancelling it terminates the child (and its process group where the platform
+// allows), and the outcome then arrives on Exit as a *CancelError. A caller
+// that cancels ctx as soon as Start returns kills the process it just started.
+//
+// The caller owns c.Stdin, c.Stdout and c.Stderr for the child's lifetime.
+// Passing *os.File values keeps os/exec from interposing copy goroutines, which
+// is what lets the child's streams outlive the Start call without a copier that
+// Wait would have to join.
+func Start(ctx context.Context, c Cmd) (Process, error) {
+	cmd, cancellationSent, err := c.command(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, &StartError{Argv: c.operationArgv(), Err: err}
+	}
+
+	exit := make(chan Result, 1)
+	go func() {
+		waitErr := cmd.Wait()
+		code, err := interpretResult(c, waitErr, cancellationSent.Load(), ctx.Err())
+		exit <- Result{Code: code, Err: err}
+		close(exit)
+	}()
+	return &process{exit: exit}, nil
+}
+
+type process struct{ exit chan Result }
+
+func (p *process) Exit() <-chan Result { return p.exit }
+
 // Output runs the command with its standard output captured and returned as a
 // string. It is intended only for small, bounded probes such as `nproc`;
 // anything whose output the user should see must go through Run, which streams.

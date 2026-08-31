@@ -141,6 +141,11 @@ func (s shRunner) Output(ctx context.Context, c iexec.Cmd) (string, int, error) 
 	return iexec.Output(ctx, c)
 }
 
+func (s shRunner) Start(ctx context.Context, c iexec.Cmd) (iexec.Process, error) {
+	c.Argv = s.argv(c)
+	return iexec.Start(ctx, c)
+}
+
 func TestRunThroughRealShell(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no POSIX shell available")
@@ -330,6 +335,11 @@ func (killedRunner) Run(ctx context.Context, c iexec.Cmd) (int, error) {
 func (killedRunner) Output(ctx context.Context, c iexec.Cmd) (string, int, error) {
 	c.Argv = []string{"sh", "-c", "kill -KILL $$"}
 	return iexec.Output(ctx, c)
+}
+
+func (killedRunner) Start(ctx context.Context, c iexec.Cmd) (iexec.Process, error) {
+	c.Argv = []string{"sh", "-c", "kill -KILL $$"}
+	return iexec.Start(ctx, c)
 }
 
 // Killing the local ssh process must not be reported as the remote program

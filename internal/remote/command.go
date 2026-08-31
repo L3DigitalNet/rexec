@@ -15,6 +15,12 @@ import (
 var ErrInvalidCommand = errors.New("remote: invalid remote command")
 
 // Command describes one command to execute on the remote host.
+//
+// Client.StartSession (session.go) reuses this shape for a long-lived worker
+// process but owns the two streams the protocol runs over: it supplies its own
+// stdin and stdout and ignores the fields below, so a caller drives a session
+// through Session.WriteLine and Session.Lines rather than by setting them.
+// Stderr is still the caller's and is passed through unchanged.
 type Command struct {
 	// Dir is the absolute remote working directory. Empty means the login
 	// directory chosen by the remote shell.

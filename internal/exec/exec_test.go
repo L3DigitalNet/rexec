@@ -537,3 +537,81 @@ func TestRunInvalidDirIsStartFailure(t *testing.T) {
 		t.Fatalf("Run() code = %d, want %d", code, exec.ExitStartFailure)
 	}
 }
+
+// Start's asymmetry with Run: a child that never started is reported by Start's
+// own error, so a caller can never read it as an exit status on the Exit
+// channel (spec FR-031's holder must not mistake one for the other).
+func TestStartReportsAStartFailureWithoutAProcess(t *testing.T) {
+	t.Parallel()
+
+	proc, err := exec.Start(context.Background(), exec.Cmd{
+		Argv: []string{"sh", "-c", "true"},
+		Dir:  "/rexec-no-such-directory-9f3a",
+	})
+	if !exec.IsStartFailure(err) {
+		t.Fatalf("Start() error = %v, want a start failure", err)
+	}
+	if proc != nil {
+		t.Fatal("Start() returned a process alongside a start failure")
+	}
+}
+
+func TestStartDeliversTheChildStatusOnce(t *testing.T) {
+	t.Parallel()
+
+	proc, err := exec.Start(context.Background(), exec.Cmd{
+		Argv:   []string{"sh", "-c", "exit 7"},
+		Stdout: &strings.Builder{},
+		Stderr: &strings.Builder{},
+	})
+	if err != nil {
+		t.Fatalf("Start() = %v", err)
+	}
+	select {
+	case res := <-proc.Exit():
+		if res.Code != 7 || res.Err != nil {
+			t.Fatalf("Exit() = %+v, want code 7 and no error", res)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("Start()'s child never reported its exit")
+	}
+	// The channel is closed after the single result, so a second receive is a
+	// zero value rather than a block: an abandoned caller leaks nothing.
+	if _, ok := <-proc.Exit(); ok {
+		t.Error("Exit() delivered a second result")
+	}
+}
+
+// ctx bounds the whole child lifetime, not just the Start call, so cancelling
+// it after Start returns still kills the child and classifies it as cancelled.
+func TestStartCancellationKillsTheChild(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	proc, err := exec.Start(ctx, exec.Cmd{
+		Argv:   []string{"sh", "-c", "sleep 60"},
+		Stdout: &strings.Builder{},
+		Stderr: &strings.Builder{},
+	})
+	if err != nil {
+		t.Fatalf("Start() = %v", err)
+	}
+	select {
+	case res := <-proc.Exit():
+		t.Fatalf("child exited on its own before cancellation: %+v", res)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	cancel()
+	select {
+	case res := <-proc.Exit():
+		if !exec.IsCancel(res.Err) {
+			t.Fatalf("Exit() error = %v, want a cancellation", res.Err)
+		}
+		if res.Code != exec.ExitUnknown {
+			t.Errorf("Exit() code = %d, want %d", res.Code, exec.ExitUnknown)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("cancelled child was never reaped")
+	}
+}

@@ -45,9 +45,26 @@ const sshTransportExit = 255
 // completion yields (code, nil) even for a non-zero code, and a non-nil error
 // means the process never started or was cancelled. Classification in this
 // package depends on it.
+//
+// Start is the asynchronous member and carries the same obligations plus three
+// of its own, because its process outlives the call (spec FR-031, Protected
+// span; plan D-012). A child that never started is reported by Start's error
+// return and never as a Result, so a start failure can never surface as an exit
+// status. The Result delivered on Process.Exit uses Run's classification
+// unchanged, so a cancellation and an ssh exit 255 mean for a session exactly
+// what they mean for a run. And ctx bounds the child's whole lifetime rather
+// than one call: an implementation must terminate the child when ctx is
+// cancelled and must deliver the outcome exactly once, so a caller can reap it.
+//
+// The asynchronous primitive lives on this interface rather than beside its one
+// caller precisely so it stays substitutable: a holder started outside the seam
+// could not be killed deterministically by a test, and its start failures,
+// cancellations and exit-255 transport errors would be classified by a second
+// code path no test covers.
 type Runner interface {
 	Run(ctx context.Context, c exec.Cmd) (int, error)
 	Output(ctx context.Context, c exec.Cmd) (string, int, error)
+	Start(ctx context.Context, c exec.Cmd) (exec.Process, error)
 }
 
 // execRunner is the default Runner, backed by internal/exec.
@@ -59,6 +76,10 @@ func (execRunner) Run(ctx context.Context, c exec.Cmd) (int, error) {
 
 func (execRunner) Output(ctx context.Context, c exec.Cmd) (string, int, error) {
 	return exec.Output(ctx, c)
+}
+
+func (execRunner) Start(ctx context.Context, c exec.Cmd) (exec.Process, error) {
+	return exec.Start(ctx, c)
 }
 
 // Client runs commands on the configured remote host over the system ssh
