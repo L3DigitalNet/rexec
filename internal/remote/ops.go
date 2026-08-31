@@ -203,6 +203,81 @@ for arg in "$@"; do
   fi
 done`
 
+// VerifyContainedPath re-proves that every component from root down to target
+// is still a real directory the worker owns, without creating, resolving or
+// removing anything.
+//
+// It is [Client.EnsureContainedDirs] with the creation removed, and it exists
+// because the creation is what made that method unusable as a *repeated* proof:
+// materialization is many round trips long and the workspace is shared by
+// design, so a concurrent shared holder's command can replace `.git`, `objects`
+// or an ancestor with a symlink after the pre-transfer proof and before one of
+// the rsync passes that follow it. Cross-file contract: internal/sync calls
+// this adjacent to each pass through the Syncer.VerifyRemotePath hook, which
+// cmd/rexec/gitcontext.go wires to this method; the local-mode half of the same
+// proof is the lstat walk in Syncer.verifyPassDest.
+//
+// A MISSING component — including a missing target — is success, and that is
+// the requirement rather than a leniency: the D-005 pre-removal deletes the
+// object store immediately before the pass that re-creates it, so absence is
+// the ordinary state at the moment of the check. Rejected alternative:
+// [Client.ResolveUnderRoot], whose `realpath -e` cannot tell that legitimate
+// absence from a symlinked destination and fails the whole materialization on
+// it.
+//
+// Containment is checked lexically against root and root is never resolved,
+// for the reason given on EnsureContainedDirs: the question is whether the path
+// is still the directory we created, not where it points.
+func (c *Client) VerifyContainedPath(ctx context.Context, root, target string) error {
+	fail := func(err error) error {
+		return &Error{Kind: ClientFailure, Op: "verify", Host: c.Host, Err: err}
+	}
+	if strings.TrimSpace(root) == "" || strings.ContainsAny(root, "\r\n") {
+		return fail(fmt.Errorf("%w: unusable containment root %q", ErrInvalidCommand, root))
+	}
+	validated, err := safety.ValidateUnderRoot(root, target)
+	if err != nil {
+		return fail(err)
+	}
+	if strings.ContainsAny(validated, "\r\n") {
+		return fail(errors.New("remote directory paths must not contain newlines"))
+	}
+	var chain []string
+	prefix := root
+	for component := range strings.SplitSeq(strings.TrimPrefix(validated, root+"/"), "/") {
+		prefix = path.Join(prefix, component)
+		chain = append(chain, prefix)
+	}
+
+	argv := append([]string{"sh", "-c", verifyContainedPathScript, "rexec-verify", root}, chain...)
+	return c.runControl(ctx, "verify", shell.QuoteCommand(argv))
+}
+
+// verifyContainedPathScript runs on the remote host: root in $1, then every
+// component to prove, parents before children.
+//
+// The `-L` test precedes the existence test on purpose, and both precede any
+// use of the path: `[ -e ]` follows the link, so a symlink to a directory would
+// pass a `-d` test alone. A component that does not exist ends nothing — the
+// loop simply accepts it, because its children cannot exist either and the pass
+// that follows creates only the final component itself.
+const verifyContainedPathScript = `if [ -L "$1" ] || [ ! -d "$1" ]; then
+  printf 'rexec: containment root is not a directory: %s\n' "$1" >&2; exit 1
+fi
+root=$1
+shift
+for arg in "$@"; do
+  case "$arg" in
+    "$root"/*) ;;
+    *) printf 'rexec: refusing path outside %s: %s\n' "$root" "$arg" >&2; exit 1 ;;
+  esac
+  if [ -L "$arg" ]; then
+    printf 'rexec: refusing symlinked path %s\n' "$arg" >&2; exit 1
+  elif [ -e "$arg" ] && [ ! -d "$arg" ]; then
+    printf 'rexec: refusing non-directory path %s\n' "$arg" >&2; exit 1
+  fi
+done`
+
 // RemoveUnderRoot deletes target, which must resolve strictly below root.
 //
 // Validation happens before any command string is built, so an empty, relative,

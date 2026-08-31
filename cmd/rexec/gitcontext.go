@@ -120,6 +120,20 @@ func (rc *runContext) materializeGitContext(ctx context.Context, syncer *sync.Sy
 	syncer.RemoveRemote = rc.client.RemoveManyUnderContainedRoot
 	defer func() { syncer.RemoveRemote = released }()
 
+	// The same point-in-time problem applies to the passes themselves, which
+	// only *write*: rsync addresses its destination by pathname, so a `.git`,
+	// `objects` or ancestor swapped for a symlink after the proof above is
+	// followed by every pass that comes later, and the --delete-excluded
+	// metadata pass deletes through it. This hook is what lets internal/sync
+	// re-prove the chain adjacent to each hosted pass, exactly as its own lstat
+	// walk does in local mode (2026-08-31 Codex re-review, finding 1). It is
+	// deliberately not the removal hook above: verification must not remove
+	// anything, and a reference-side answer must be able to degrade sharing
+	// without failing the invocation.
+	releasedVerify := syncer.VerifyRemotePath
+	syncer.VerifyRemotePath = rc.client.VerifyContainedPath
+	defer func() { syncer.VerifyRemotePath = releasedVerify }()
+
 	if err := syncer.PushGitContext(ctx, gc, rc.gitContextReference(ctx, gc, worktree)); err != nil {
 		return err
 	}

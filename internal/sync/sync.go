@@ -215,6 +215,25 @@ type Syncer struct {
 	// would turn a mirror that merely might diverge into a run that cannot
 	// start.
 	RemoveRemote func(ctx context.Context, root string, rels []string) error
+
+	// VerifyRemotePath re-proves, in one round trip, that no component from
+	// root down to target has become a symlink or a non-directory since the
+	// caller's pre-transfer proof. It must ACCEPT a missing component: the
+	// D-005 pre-removal deletes the object store immediately before the pass
+	// that re-creates it. cmd/rexec wires it to
+	// remote.Client.VerifyContainedPath; it is a separate hook from
+	// RemoveRemote because a probe implemented by removal would make a broken
+	// removal hook fail a materialization that must degrade instead, and
+	// separate from ResolveRemotePath because `realpath -e` cannot tell that
+	// legitimate absence from an escape.
+	//
+	// Nil leaves a hosted Syncer with the released behavior — the caller's
+	// single pre-transfer proof and nothing per pass — rather than failing
+	// closed, the same asymmetry RemoveRemote applies: a hosted caller that has
+	// not wired the hook must still be able to synchronize. Local mode never
+	// consults it and walks the components itself. See
+	// [Syncer.verifyPassDest].
+	VerifyRemotePath func(ctx context.Context, root, target string) error
 }
 
 // New builds a Syncer from merged configuration and resolved workspace paths.

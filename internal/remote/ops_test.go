@@ -326,3 +326,65 @@ func TestRemoveManyUnderContainedRootRechecksBeforeEachRemoval(t *testing.T) {
 		t.Errorf("the component walk is not between the resolution and the removal:\n%s", removeManyUnderContainedRootScript)
 	}
 }
+
+// PV-T3-013 (2026-08-31 Codex re-review, finding 5, hosted half): the hosted
+// per-pass proof accepts an absent destination and refuses a swapped one.
+//
+// The absent case is the one that makes this a separate method rather than a
+// call to ResolveUnderRoot: the D-005 pre-removal deletes `objects` immediately
+// before the pass that re-creates it, so a proof that required existence would
+// fail every shared materialization.
+func TestVerifyContainedPathRefusesASwapButAcceptsAnAbsentDestination(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no POSIX shell available")
+	}
+
+	root, external := t.TempDir(), t.TempDir()
+	c := testClient(shRunner{})
+	ctx := context.Background()
+
+	if err := c.VerifyContainedPath(ctx, root, root+"/.git/objects"); err != nil {
+		t.Fatalf("absent destination = %v, want acceptance", err)
+	}
+	if err := os.MkdirAll(root+"/.git/objects", 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.VerifyContainedPath(ctx, root, root+"/.git/objects"); err != nil {
+		t.Fatalf("honest destination = %v, want acceptance", err)
+	}
+
+	// An intermediate component swapped for a link out of the workspace: the
+	// destination itself still resolves to a directory, so only an lstat of the
+	// component chain can see it.
+	if err := os.RemoveAll(root + "/.git"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(external+"/objects", 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(external, root+"/.git"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.VerifyContainedPath(ctx, root, root+"/.git/objects"); KindOf(err) != RemoteExit {
+		t.Fatalf("swapped component err = %v (kind %v), want a remote refusal", err, KindOf(err))
+	}
+
+	// A symlinked containment root is refused before any component is read, and
+	// a lexically escaping target never reaches the worker at all.
+	if err := c.VerifyContainedPath(ctx, root+"/.git", root+"/.git/objects"); KindOf(err) != RemoteExit {
+		t.Fatalf("symlinked root err = %v (kind %v), want a remote refusal", err, KindOf(err))
+	}
+	if err := c.VerifyContainedPath(ctx, root, external+"/objects"); KindOf(err) != ClientFailure {
+		t.Fatalf("escaping target err = %v (kind %v), want a client refusal", err, KindOf(err))
+	}
+
+	// A non-directory where a directory must be is a refusal too: rsync would
+	// otherwise be pointed at a file the worker planted.
+	plain := t.TempDir()
+	if err := os.WriteFile(plain+"/.git", []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.VerifyContainedPath(ctx, plain, plain+"/.git/objects"); KindOf(err) != RemoteExit {
+		t.Fatalf("non-directory component err = %v (kind %v), want a remote refusal", err, KindOf(err))
+	}
+}

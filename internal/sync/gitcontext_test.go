@@ -1278,3 +1278,87 @@ func TestGitContextRefusesADestinationSwappedBetweenPasses(t *testing.T) {
 		t.Fatalf("the external target was reached: content %q, err %v", got, err)
 	}
 }
+
+// PV-T3-013 (2026-08-31 Codex re-review, finding 1, hosted half): a hosted
+// materialization consults [Syncer.VerifyRemotePath] adjacent to every pass, so
+// a destination swapped after the caller's pre-transfer proof is refused
+// instead of transferred into.
+//
+// The swap is staged from the Run hook for the reason given at
+// [TestGitContextRefusesADestinationSwappedBetweenPasses]: that is the one
+// point inside materialization a test can reach between two passes. Here the
+// "filesystem" is the hook's own answer, because a hosted Syncer never touches
+// a real path -- what is under test is that the hook is asked again, and that
+// its refusal stops the pass rather than being logged and stepped over.
+func TestHostedGitContextRefusesADestinationSwappedBetweenPasses(t *testing.T) {
+	t.Parallel()
+
+	r := newGitContextRecorder()
+	s := r.syncer()
+	swapped := false
+	var verified []string
+	s.VerifyRemotePath = func(_ context.Context, root, target string) error {
+		verified = append(verified, target)
+		if swapped && strings.HasPrefix(target, "/wt/") {
+			return errors.New("rexec: refusing symlinked path /wt/.git")
+		}
+		return nil
+	}
+	released := s.Run
+	s.Run = func(ctx context.Context, c exec.Cmd) (string, int, error) {
+		swapped = true
+		return released(ctx, c)
+	}
+
+	err := s.PushGitContext(t.Context(), GitContext{CommonDir: testCommonDir, GitDir: testCommonDir}, "")
+	if err == nil {
+		t.Fatal("PushGitContext kept transferring into a destination the worker reported as swapped")
+	}
+	if !strings.Contains(err.Error(), "/wt/.git") {
+		t.Errorf("error %v does not name the refused destination", err)
+	}
+	// The first pass ran against the proven destination and the second was
+	// never spawned: without a per-pass proof all five passes would have run.
+	if len(r.calls) != 1 {
+		t.Errorf("rsync invocations = %d, want 1 (the detection pass, then the refusal)", len(r.calls))
+	}
+	if len(verified) < 2 {
+		t.Errorf("verification calls = %v, want the destination re-proved after the first pass", verified)
+	}
+}
+
+// FR-029/D-006 under the hosted proof: a refusal on the REFERENCE costs sharing
+// and nothing else, while the same refusal on the workspace fails the
+// invocation (asserted above). Sharing is an optimization, so a reference whose
+// containment cannot be re-proved must degrade to a private object store
+// silently -- not abort a synchronization that is otherwise correct.
+func TestHostedGitContextDegradesWhenTheReferenceCannotBeReproved(t *testing.T) {
+	t.Parallel()
+
+	r := newGitContextRecorder()
+	s := r.syncer()
+	s.VerifyRemotePath = func(_ context.Context, root, _ string) error {
+		if root == testReference {
+			return errors.New("rexec: refusing symlinked path " + testReference)
+		}
+		return nil
+	}
+	if err := s.PushGitContext(t.Context(),
+		GitContext{CommonDir: testCommonDir, GitDir: testCommonDir}, testReference); err != nil {
+		t.Fatalf("PushGitContext: %v", err)
+	}
+	for _, argv := range r.calls {
+		if argvHas(argv, "--link-dest="+testReference+"/objects") {
+			t.Errorf("pass %v linked against a reference whose containment was refused", argv)
+		}
+	}
+	want := []string{
+		"rsync worker:/wt/.git/objects/",
+		"rsync worker:/wt/.git/objects/",
+		"rsync worker:/wt/.git/",
+		"rsync worker:/wt/.git/",
+	}
+	if !slices.Equal(r.events, want) {
+		t.Fatalf("pass sequence =\n%s\nwant\n%s", strings.Join(r.events, "\n"), strings.Join(want, "\n"))
+	}
+}

@@ -590,20 +590,23 @@ func (s *Syncer) PushGitContext(ctx context.Context, gc GitContext, reference st
 // final component itself. What must not be missed is a symlink at any component
 // on the way to it, which is what both branches below actually test.
 //
-// KNOWN GAP, hosted mode: this walk runs for a host-less Syncer only. A hosted
-// Syncer has no control hook that can lstat a component chain without removing
-// or resolving something -- ResolveRemotePath resolves with realpath -e and
-// cannot tell a legitimately absent destination (the D-005 pre-removal has just
-// deleted it) from a symlinked one, and reusing RemoveRemote as a probe would
-// make a broken removal hook fail a materialization that must degrade instead
-// (TestGitContextDegradesSilentlyWithoutTheReference). Closing it needs a
-// dedicated verification hook on Syncer, wired by cmd/rexec -- both outside the
-// files this change owns. Hosted materialization therefore keeps the released
-// exposure between remote.Client.EnsureContainedDirs and each pass; the removal
-// half is narrowed for hosted and local alike in
-// remote.RemoveManyUnderContainedRoot. Disclosed in
-// docs/evidence/rexec-v0.6.0/fr031-proof-summary.md.
-func (s *Syncer) verifyPassDest(_ context.Context, root, dest string) error {
+// Hosted mode runs the same proof over the control channel through the
+// [Syncer.VerifyRemotePath] hook, which cmd/rexec wires to
+// remote.Client.VerifyContainedPath: one round trip that lstats the same
+// component chain and accepts the same missing destination. Two shapes were
+// tried and rejected before that hook existed, and neither may be reintroduced
+// here -- ResolveRemotePath resolves with `realpath -e` and cannot tell the
+// legitimately absent destination above from a symlinked one, and reusing
+// RemoveRemote as a probe makes a broken removal hook fail a materialization
+// that must degrade instead
+// (TestGitContextDegradesSilentlyWithoutTheReference). A nil hook is the
+// released behavior, not a refusal; see the field's own documentation.
+//
+// Failure policy is the caller's, unchanged by the hosted half: this returns an
+// error and the pass's own root decides. A reference-side refusal reaches
+// [Syncer.materializeReferenceObjects], which degrades that workspace to a
+// private object store; a workspace-side refusal fails the synchronization.
+func (s *Syncer) verifyPassDest(ctx context.Context, root, dest string) error {
 	if root == "" || dest == root {
 		return nil
 	}
@@ -612,22 +615,26 @@ func (s *Syncer) verifyPassDest(_ context.Context, root, dest string) error {
 		return fmt.Errorf("sync: refusing to transfer into %q, which is not below %q", dest, root)
 	}
 	if s.Host != "" {
+		if s.VerifyRemotePath == nil {
+			return nil
+		}
+		if err := s.VerifyRemotePath(ctx, root, dest); err != nil {
+			return fmt.Errorf("sync: refusing to transfer into %s: %w", dest, err)
+		}
 		return nil
 	}
-	{
-		prefix := root
-		for component := range strings.SplitSeq(rel, "/") {
-			prefix = path.Join(prefix, component)
-			info, err := os.Lstat(prefix)
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil
-			}
-			if err != nil {
-				return fmt.Errorf("sync: inspect the Git context destination %q: %w", prefix, err)
-			}
-			if info.Mode()&fs.ModeSymlink != 0 {
-				return fmt.Errorf("sync: refusing to transfer into %q, reached through the symlink %q, which points outside the paths this invocation owns", dest, prefix)
-			}
+	prefix := root
+	for component := range strings.SplitSeq(rel, "/") {
+		prefix = path.Join(prefix, component)
+		info, err := os.Lstat(prefix)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("sync: inspect the Git context destination %q: %w", prefix, err)
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("sync: refusing to transfer into %q, reached through the symlink %q, which points outside the paths this invocation owns", dest, prefix)
 		}
 	}
 	return nil
