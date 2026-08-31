@@ -972,6 +972,16 @@ held_identity=$(rexec_exclusion_identity || :)
 # reusable by that very replacement (EC-033).
 [ "$held_identity" = "$rexec_dev $rexec_ino" ] || exit ` + wrapperExitNoProvenHoldText + `
 [ "$held_token" = "$rexec_token" ] || exit ` + wrapperExitNoProvenHoldText + `
+# Post-lock revalidation, and the triple above cannot stand in for it: an object
+# UNLINKED between this wrapper's open and its lock still matches its own triple
+# forever, because device, inode and token are properties of the descriptor and
+# survive the last link's removal. Without this check a wrapper could report a
+# proven hold -- and run -- inside a workspace an exclusive remover had already
+# renamed away and deleted, holding a lock no other party can see. Revalidation
+# is what ties the locked descriptor back to the workspace-root path; it is
+# bounded by its own contract (a fixed retry count), so it cannot delay the
+# handshake indefinitely, and any failure means no proven hold at all.
+rexec_exclusion_revalidate "$object" || exit ` + wrapperExitNoProvenHoldText + `
 printf '%s\n' "$holdline"
 # Nothing starts until the client answers. An ended stream, or any line that is
 # not the go-ahead, means the go-ahead was withheld: the wrapper exits having

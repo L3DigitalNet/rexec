@@ -3203,3 +3203,76 @@ func TestWrapperRefusesATokenWithTrailingBytes(t *testing.T) {
 		})
 	}
 }
+
+// runWrapperWithPath is [runWrapper] with stubDir prepended to PATH, so a case
+// can shadow one tool the wrapper calls and stage a race against the wrapper's
+// own sequence rather than against a sleep.
+func runWrapperWithPath(t *testing.T, stubDir string, triple remote.IdentityTriple, workspace, object string, argv ...string) wrapperResult {
+	t.Helper()
+	scratch := filepath.Join(workspace, scratchDirName, "run-1")
+	args := append([]string{
+		"-c", runGroupLeaderScript, "rexec-group", runGroupSentinel, scratch,
+		filepath.Join(workspace, remote.WorkspaceStampName), workspace, object,
+		runHoldSentinel, runGoAheadLine,
+		strconv.Itoa(int(remote.ExclusionOpenVerifyDeadline.Seconds())),
+	}, argv...)
+	cmd := exec.Command("sh", args...) // #nosec G204 -- the script is this package's own constant and every operand is this test's fixture.
+	cmd.Env = append(os.Environ(), "PATH="+stubDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cmd.Stdin = strings.NewReader(fmt.Sprintf("%d %d %s\n", triple.Device, triple.Inode, triple.Token) + runGoAheadLine + "\n")
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil && cmd.ProcessState == nil {
+		t.Fatalf("run the wrapper: %v", err)
+	}
+	return wrapperResult{code: cmd.ProcessState.ExitCode(), out: stdout.String(), err: stderr.String()}
+}
+
+// PV-T4-009, #17: the workspace can disappear between the wrapper's open of the
+// exclusion object and its shared lock on it, and the identity triple alone
+// cannot see that. Device, inode and token are properties of the DESCRIPTOR and
+// keep matching after the last link is gone, so a wrapper that compared only
+// the triple reported a proven hold on an unlinked object -- a lock no other
+// party can observe -- and ran the requested command inside a workspace an
+// exclusive remover had already renamed away.
+//
+// The race is staged, never timed: a `flock` shim fires on exactly the wrapper's
+// own `-s 7`, which happens after its descriptor exists and before its report,
+// removes the workspace's object there, and then execs the real flock. Two
+// successors are staged because they defeat different checks -- an object that
+// is simply gone, and a replacement bootstrapped at the same path, which a
+// path-existence check would accept.
+//
+// Cross-file contract with internal/remote's ExclusionShellFunctions and with
+// [runGroupLeaderScript]: the exclusion hold is taken with exactly `flock -s 7`.
+// A change to that call site silently disarms this staging.
+func TestWrapperRefusesAProvenHoldOnAnUnlinkedObject(t *testing.T) {
+	flockBin := exclusionFlock(t)
+	requireCustodyTooling(t)
+	for name, successor := range map[string]string{
+		"object unlinked":           "",
+		"replaced at the same path": "printf '%s\\n' cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd > \"$REXEC_TEST_OBJECT\"\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			workspace := t.TempDir()
+			f := stageWrapperFixture(t, workspace)
+			marker := filepath.Join(t.TempDir(), "started")
+			stubDir := t.TempDir()
+			shim := "#!/bin/sh\ncase \"$*\" in\n\"-s 7\")\nrm -f -- \"$REXEC_TEST_OBJECT\"\n" + successor +
+				";;\nesac\nexec " + shellQuote(flockBin) + " \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(stubDir, "flock"), []byte(shim), 0o700); err != nil { // #nosec G306 -- the shim must be executable by the test's own user.
+				t.Fatalf("write the flock shim: %v", err)
+			}
+			t.Setenv("REXEC_TEST_OBJECT", f.object)
+
+			res := runWrapperWithPath(t, stubDir, f.triple, workspace, f.object,
+				"sh", "-c", "printf 'started\\n' >> "+shellQuote(marker))
+
+			if res.provenHold() || res.code != wrapperExitNoProvenHold {
+				t.Errorf("wrapper status = %d, stdout %q, want a refusal at %d", res.code, res.out, wrapperExitNoProvenHold)
+			}
+			if _, err := os.Stat(marker); err == nil {
+				t.Error("the wrapper ran the requested command holding an unlinked exclusion object")
+			}
+		})
+	}
+}
