@@ -906,21 +906,31 @@ remove_workspace() {
   idle=
   leased=0
   if [ -f "$stamp" ]; then
-    # The lease probe runs in a SUBSHELL for the reason the object probe in
-    # remote.ExclusionShellFunctions does: POSIX makes a redirection failure on
-    # a SPECIAL builtin -- the colon and exec alike -- fatal to the shell
-    # running it, and an unwritable or full workspace is the ordinary way this
-    # append open fails. Here that shell drives the whole candidate list, so one
-    # unwritable stamp would abandon every remaining candidate with no outcome
-    # token printed for any of them, and the escaping diagnostic would corrupt
-    # the NUL-framed stream this function writes. Inside ( ... ) the failure is
-    # an ordinary nonzero command and this candidate classifies failed, which is
-    # what "unusable, never unremovable" requires (D-009).
-    if ! ( exec 3>>"$stamp" ) 2>/dev/null; then
+    # The lease descriptor is opened once, guarded, and kept: POSIX makes a
+    # redirection failure on a SPECIAL builtin -- the colon and exec alike --
+    # fatal to the shell running it, and an unwritable or full workspace is the
+    # ordinary way this append open fails. Here that shell drives the whole
+    # candidate list, so one unwritable stamp would abandon every remaining
+    # candidate with no outcome token printed for any of them, and the escaping
+    # diagnostic would corrupt the NUL-framed stream this function writes.
+    #
+    # command is what makes the failure ordinary: XCU 2.14 exempts a special
+    # builtin "preceded by command" from the fatal-redirection rule, while the
+    # descriptor is still bound in THIS shell, so the candidate classifies
+    # failed -- "unusable, never unremovable" (D-009). Verified live on the
+    # worker's /bin/sh (dash 0.5.12) and on bash 5.2.
+    #
+    # The released form probed in a subshell and then opened fd 8 bare, which
+    # left the retained open unguarded: a stamp replaced between the two opens
+    # still killed this shell mid-list (2026-08-31 Codex re-review, F6). The
+    # 2>/dev/null is on the brace group, not on the redirection, because
+    # redirections apply left to right and the open's own diagnostic would
+    # otherwise escape into the NUL-framed stream; a brace group is not a
+    # subshell, so the descriptor survives it.
+    if ! { command exec 8>>"$stamp"; } 2>/dev/null; then
       printf 'failed\0%s\0' "$base"
       return 0
     fi
-    exec 8>>"$stamp"
     leased=1
     flock -E 75 -n -x 8
     rc=$?

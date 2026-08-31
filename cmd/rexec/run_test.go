@@ -3276,3 +3276,39 @@ func TestWrapperRefusesAProvenHoldOnAnUnlinkedObject(t *testing.T) {
 		})
 	}
 }
+
+// PV-T4-011, #17: the descriptor the wrapper RETAINS is opened under `command`,
+// and no bare special-builtin open of the stamp survives.
+//
+// The released wrapper probed the stamp in a subshell and then opened the
+// descriptor it keeps with a bare `exec 9>>"$stamp"`. Two different opens, so an
+// entry replaced between them -- a concurrent shared holder's command swapping
+// `last-used` for a directory -- passed the probe and then failed the open that
+// mattered, which POSIX makes fatal to the non-interactive shell running a
+// special builtin (2026-08-31 Codex re-review, F6). The wrapper had by then
+// reported its hold and read the go-ahead, so the client recorded the dead
+// shell's status as the command's own.
+//
+// This case is structural on purpose. The behavior is already pinned by
+// TestRunWrapperLeaseProbeFailureIsCatchableAndStartsNothing, which now
+// exercises the RETAINED open directly because the probe is gone; what no test
+// process can stage is the swap window itself -- two adjacent shell builtins,
+// with no external command in between to synchronize against, and no fd-limit
+// substitute either, since every limit low enough to refuse fd 9 also refuses
+// the descriptors the hold needs under dash. The property that removes the
+// window is therefore asserted where it lives: one guarded open, no second one.
+func TestRunWrapperRetainsItsLeaseThroughAGuardedOpen(t *testing.T) {
+	t.Parallel()
+
+	argv := groupedArgv([]string{"true"}, "/ws/scratch/inv", "/ws/last-used",
+		wrapperHold{workspace: "/ws", object: "/ws/" + remote.ExclusionObjectName})
+	script := strings.Join(argv, "\n")
+	if !strings.Contains(script, `command exec 9>>"$stamp"`) {
+		t.Errorf("the wrapper's retained lease open is not guarded by command:\n%s", script)
+	}
+	for _, bare := range []string{"\nexec 9>>\"$stamp\"", `( exec 3>>"$stamp" )`} {
+		if strings.Contains(script, bare) {
+			t.Errorf("the wrapper still carries the unguarded open %q:\n%s", bare, script)
+		}
+	}
+}

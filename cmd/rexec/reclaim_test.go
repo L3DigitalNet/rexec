@@ -1688,3 +1688,43 @@ func TestReclaimUnwritableStampFailsOneCandidateWithoutLeakingADiagnostic(t *tes
 	}
 	mustExist(t, blocked, "a workspace whose lease could not be probed")
 }
+
+// M12, #17: the removal script probed the stamp in a subshell and then opened
+// the lease it retains with a bare `exec 8>>"$stamp"`. That second open is a
+// special-builtin redirection, so a stamp that became unopenable between the
+// two opens killed the shell driving the WHOLE candidate list: every remaining
+// candidate went unclassified and the shell's diagnostic corrupted the
+// NUL-framed stream (2026-08-31 Codex re-review, F6).
+//
+// RLIMIT_NOFILE is lowered below the retained descriptor's number to stage that
+// divergence deterministically -- fd 8 is refused while every earlier
+// descriptor the script opens is admitted. The true swap window between two
+// adjacent shell builtins cannot be staged from outside the process; the
+// classification it must produce is what this case pins.
+func TestReclaimRetainedLeaseOpenFailureClassifiesTheCandidate(t *testing.T) {
+	requireShellTooling(t)
+	root := t.TempDir()
+	const base = "ws-lease-open-fails"
+	dir := stageExclusionWorkspace(t, root, base, []byte(validExclusionToken+"\n"))
+
+	cmd := exec.Command("sh", "-c", // #nosec G204 -- the script is a package constant and every operand is this test's own fixture path.
+		`ulimit -n 8 || exit 99; exec sh -c "$1" reclaim-test "$2" "$3" "$4"`,
+		"rexec-fd-limit", reclaimWorkspacesScript, root, reclaimCutoff1h(), base)
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("the removal script did not survive an unopenable lease: %v (stderr %q)", err, stderr.String())
+	}
+	if got := reclaimOutcome(t, stdout.String(), base); got != outcomeFailed {
+		t.Errorf("outcome = %q, want %q", got, outcomeFailed)
+	}
+	mustExist(t, dir, "a workspace whose lease descriptor could not be retained")
+	// The escaping diagnostic is half the defect: on a shell that survives the
+	// failed redirection instead of dying on it, the open's own message is
+	// still written to the stream the client parses.
+	for _, raw := range []string{"Bad file descriptor", "Too many open files", "Is a directory"} {
+		if strings.Contains(stderr.String(), raw) || strings.Contains(stdout.String(), raw) {
+			t.Errorf("the shell's own redirection diagnostic escaped: stdout %q stderr %q", stdout.String(), stderr.String())
+		}
+	}
+}

@@ -379,6 +379,13 @@ rexec_exclusion_open() {
     trap - ALRM
     return 1
   fi
+  # This one open is deliberately NOT wrapped in command, unlike the retained
+  # opens in bootstrap_hold and in the two removal wrappers: it is the open the
+  # armed ALRM watchdog must be able to interrupt, and its failure classification
+  # is owned by that trap's unwind (exit "$rexec_reject"). Making the failure
+  # ordinary would put the trap and a || branch in a race to classify the same
+  # interrupted open, which is exactly the deadline behavior
+  # TestExclusionContainmentIsLstatFirstAndLocksOutsideTheDeadline pins.
   exec 7<"$rexec_object"
   # Descriptor verification, proved on the descriptor rather than on the name: a
   # symlink planted or exchanged around the open leaves the descriptor resolving
@@ -501,10 +508,20 @@ bootstrap_hold() {
   # proven a DIRECTORY, and a directory open does not block. The exec 6<"$root"
   # that follows carries the same exposure and is equally unbounded, so bounding
   # only the probe would buy nothing.
+  #
+  # The retained open is command exec because the probe and it are two
+  # different opens: a root whose accessibility changes in between passed the
+  # probe and then killed this holder with a bare status on the open that
+  # mattered. XCU 2.14 exempts a special builtin "preceded by command" from the
+  # fatal-redirection rule while still binding fd 6 in this shell, so that race
+  # now classifies as the ordinary bootstrap rejection every caller of this
+  # script already handles (2026-08-31 Codex re-review, F6).
   if [ ! -d "$root" ] || ! ( exec 3<"$root" ) 2>/dev/null; then
     exit ` + strconv.Itoa(ExclusionExitBootstrap) + `
   fi
-  exec 6<"$root"
+  if ! { command exec 6<"$root"; } 2>/dev/null; then
+    exit ` + strconv.Itoa(ExclusionExitBootstrap) + `
+  fi
   flock -x 6 || exit ` + strconv.Itoa(ExclusionExitBootstrap) + `
   mkdir -p -- "$worktree" || exit ` + strconv.Itoa(ExclusionExitBootstrap) + `
   touch -- "$stamp" || exit ` + strconv.Itoa(ExclusionExitBootstrap) + `
@@ -524,6 +541,9 @@ bootstrap_hold() {
   # without it an unwritable workspace would kill this shell with a bare status.
   trap 'exit ` + strconv.Itoa(ExclusionExitBootstrap) + `' EXIT
   set -C
+  # Left as a bare special builtin on purpose: the armed EXIT trap already turns
+  # a failed exclusive create into the bootstrap status, so command would add
+  # a second classification path over a proven unwind rather than close a gap.
   exec 7>"$object"
   set +C
   trap - EXIT

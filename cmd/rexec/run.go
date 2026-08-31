@@ -995,24 +995,34 @@ read -r rexec_go || exit ` + wrapperExitNoProvenHoldText + `
 # fd 9 below is: a command that closes it forfeits its own invocation's custody
 # and nothing else, whereas dropping the hold before exec would reopen the
 # removal race the hold exists to close (FR-031 Execution hold).
-# Probe the stamp before the exec below redirects onto it, so an unusable lease
-# path is reported rather than killing this shell with a bare status.
+# The lease descriptor this wrapper keeps for its whole life is opened HERE,
+# and the open is guarded rather than probed. POSIX makes a redirection failure
+# on a SPECIAL builtin fatal to the shell running it, and exec is one: this
+# shell has by now REPORTED ITS HOLD AND READ THE GO-AHEAD, so a stamp that
+# cannot be opened for append (ENOSPC, EACCES, an entry that is not an
+# appendable regular file) would kill it before "$@" ever ran, and the client --
+# already committed to starting the command -- would record the dead shell's own
+# status as the requested command's command_exit with execution marked started.
 #
-# The probe runs in a SUBSHELL, and that is the load-bearing part, exactly as it
-# is for the object probe in remote.ExclusionShellFunctions: POSIX makes a
-# redirection failure on a SPECIAL builtin fatal to the shell running it, and
-# every in-shell probe form -- a bare colon, or exec here -- is one. This shell
-# has by now REPORTED ITS HOLD AND READ THE GO-AHEAD, so a stamp that cannot be
-# opened for append (ENOSPC, EACCES, an entry that is not an appendable regular
-# file) killed it before "$@" ever ran, and the client recorded the dead shell's
-# own status as the requested command's command_exit with execution marked
-# started. Inside ( ... ) that fatal exit is the subshell's, so the failure
-# arrives as an ordinary failed command and reaches the exit 70 below.
+# command is what removes that fatality: XCU 2.14 makes a redirection error on
+# a special builtin fatal "unless the special built-in utility is preceded by
+# command", and command exec still binds the descriptor in THIS shell because
+# command runs a builtin in the current execution environment. Verified live on
+# the worker's own /bin/sh (dash 0.5.12) and on bash 5.2.
 #
-# The 2>/dev/null is attached to the subshell rather than to the redirection
-# because redirections are applied left to right: on the probe itself the open
-# fails before stderr is redirected, and the shell's diagnostic -- which names
-# the stamp path -- escapes to the client.
+# A subshell probe followed by a bare retained open -- the released form -- is
+# deliberately NOT used, and adding one back would reopen the defect this
+# closes: the descriptor probed and the
+# descriptor retained were two different opens, so an entry replaced between
+# them (a last-used swapped for a directory by a concurrent shared holder's
+# command) passed the probe and then killed the shell on the open that mattered
+# (2026-08-31 Codex re-review, F6). One guarded open has no such window.
+#
+# The 2>/dev/null is on the BRACE GROUP rather than on the redirection because
+# redirections are applied left to right: written as command exec 9>>"$stamp"
+# 2>/dev/null the open fails before stderr is redirected, and the shell's
+# diagnostic -- which names the stamp path -- escapes to the client. A brace
+# group is not a subshell, so the descriptor survives the group.
 #
 # Residual bound, deliberate: 70 is this wrapper's own setup-failure status and
 # is reported as the command's status once the go-ahead has been read, so a
@@ -1020,11 +1030,10 @@ read -r rexec_go || exit ` + wrapperExitNoProvenHoldText + `
 # failure here. The diagnostic on stderr is what separates them; a distinct
 # out-of-band channel would need a third protocol line, which the handshake
 # deliberately does not have.
-if ! ( exec 3>>"$stamp" ) 2>/dev/null; then
+if ! { command exec 9>>"$stamp"; } 2>/dev/null; then
   printf 'rexec: cannot open the workspace lease %s\n' "$stamp" >&2
   exit 70
 fi
-exec 9>>"$stamp"
 if ! flock -s 9; then
   printf 'rexec: cannot lease the workspace through %s\n' "$stamp" >&2
   exit 70
