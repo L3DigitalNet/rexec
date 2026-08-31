@@ -19,6 +19,7 @@ import (
 	"github.com/L3DigitalNet/remote-execution/internal/provision"
 	"github.com/L3DigitalNet/remote-execution/internal/remote"
 	"github.com/L3DigitalNet/remote-execution/internal/runlog"
+	"github.com/L3DigitalNet/remote-execution/internal/safety"
 	"github.com/L3DigitalNet/remote-execution/internal/worker"
 )
 
@@ -535,6 +536,16 @@ func cmdCleanTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		}
 		reportCleanConsequences(os.Stdout, rc.root.Project, view.requirementRoots(), targets)
 
+		// `--all` removes the workspace itself, which makes it an exclusive
+		// remover rather than a user of the workspace: it takes its own custody
+		// on the worker instead of naming the workspace to the generic removal
+		// path, so no participant can find the workspace half-emptied and no
+		// live span can be deleted out from under a run (FR-031 **Exclusive
+		// holders**).
+		if inv.opts.cleanAll {
+			return rc.removeOwnWorkspace(ctx, rec, view)
+		}
+
 		for _, target := range targets {
 			fmt.Printf("removing %s:%s\n", rc.root.Remote.Host, target)
 			// The containment root is the worker's own workspaces root, so a
@@ -546,6 +557,259 @@ func cmdCleanTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		}
 		return 0, nil
 	})
+}
+
+// cleanWorkspaceScript removes this repository's own workspace as an exclusive
+// holder, under FR-031's two custodies and by the same rename-then-delete
+// `reclaim` uses.
+//
+// Why `clean --all` is not a span participant. Every other clean variant uses
+// the workspace and holds the exclusion object shared for its whole span; this
+// one destroys the workspace, so a shared hold would have to be upgraded to an
+// exclusive one, and POSIX offers no atomic upgrade — the window between the
+// release and the re-acquisition is exactly where a run could start. It
+// therefore acquires exclusively from the start and never takes a shared hold
+// on the same object.
+//
+// The two custodies, and why their durations differ (they are the same two
+// [reclaimWorkspacesScript] implements, and reading one duration onto the other
+// reopens what FR-031 closes):
+//
+//	object-bearing — the exclusive descriptor on fd 7 is taken before anything
+//	    is touched and retained from before the rename until the deletion has
+//	    completed or failed. Releasing it at the rename would let another
+//	    remover find the object unlocked while this removal is still in flight;
+//	    the descriptor stays valid on the unlinked inode after the deletion.
+//	objectless — no usable object at the path, which under FR-031 **Containment**
+//	    includes an entry rejected by any of the four rejection outcomes and
+//	    never opened or locked: the arbitration lock on the workspaces root
+//	    DIRECTORY (fd 6, read-only, nothing created for it) is held from the
+//	    final absence re-check through the rename and released there, the
+//	    deletion following outside any hold. Holding the root across a deletion
+//	    would queue every unrelated bootstrap on this worker behind it and buys
+//	    nothing, a renamed tree being unfindable.
+//
+// There is deliberately NO age or stamp re-check here, and its absence is not
+// an omission of one of FR-030's guards: FR-031's **Eligibility re-check** is
+// satisfied for this remover by caller intent. `clean --all` removes only the
+// invoking repository's own workspace (FR-016) and the invoking client holds
+// that repository's client-side local lock for the whole invocation (NFR-003,
+// DR-005), so it cannot be racing a bootstrap of the same workspace by another
+// invocation of the same checkout, and a workspace its own owner asked to
+// remove is eligible however recently it was used. A concurrent user that is
+// NOT this checkout is excluded by the object itself, which is what `active`
+// reports. This is the one respect in which this script legitimately differs
+// from `reclaim`'s, whose eligibility is the age test.
+//
+// `flock -E 75` separates contention from breakage exactly as it does in
+// `reclaim`: only 75 means someone holds the object, which keeps the workspace
+// and still exits 0. Every other nonzero status is `failed`, so a broken worker
+// can never be read as a busy one.
+//
+// The grave name is `.reclaim-<base>.<pid>`, the same name `reclaim` uses, for
+// two reasons: it is dot-prefixed and so fails the workspace identity grammar
+// ([workspaceNamePattern]), meaning no listing or removal can ever select it;
+// and `reclaim`'s released unconditional `.reclaim-*` sweep is then also the
+// recovery for a `clean --all` that died between the rename and the delete.
+// Renaming it to anything else would leave that debris with no sweeper.
+// Success is decided by `[ ! -e "$grave" ]` rather than by `rm`'s status, so a
+// concurrent `reclaim` sweep that wins the race is not reported as a failure.
+//
+// Cross-file contract with the client half below: this script prints exactly
+// one of the outcome tokens `reclaimResult` recognizes, on one line, and
+// nothing else. Line framing is safe here where `reclaim` needs NUL framing,
+// because no worker-supplied name is ever echoed into this stream — the only
+// bytes it carries come from this fixed vocabulary.
+//
+// Requirements: a POSIX shell, GNU coreutils `mv` (the rename must be atomic,
+// which it is because the grave is a sibling in the same directory) and util-
+// linux `flock` new enough for `-E`. The embedded
+// [remote.ExclusionShellFunctions] add `timeout`, `stat`, `readlink` and
+// /proc/self/fd and state their own reasons; nothing here is new to the
+// worker baseline SPEC-8T82 fixes.
+//
+// Descriptor contract: fd 7 is the exclusion object and fd 6 the workspaces-
+// root arbitration lock, both owned by the embedded rules; run.go's wrapper
+// holds the stamp on fd 9 and `reclaim` probes it on fd 8. This script takes
+// no stamp lease at all.
+//
+// Each custody attempt runs in a SUBSHELL, which is a correctness requirement
+// and not decomposition: an expiry of the open-and-verify deadline exits the
+// acquiring shell by [remote.ExclusionShellFunctions]' documented contract, so
+// a rejection must not be allowed to abandon the outcome report. Subshell exit
+// is also what releases fds 6 and 7 on every path short of the deletion.
+//
+// TODO(T14, FR-031 plan): T14 consolidates this text and
+// [reclaimWorkspacesScript] into one shared custody snippet. They are separate
+// texts today because their eligibility rules differ and T8 must not modify
+// reclaim.go; any change to a custody rule must be made in both until then.
+var cleanWorkspaceScript = `set -u
+root="$1"
+base="$2"
+deadline='` + strconv.Itoa(int(remote.ExclusionOpenVerifyDeadline.Seconds())) + `'
+object_name='` + remote.ExclusionObjectName + `'
+
+` + remote.ExclusionShellFunctions + `
+
+# Exit 66 means "no usable object at the workspace path", the caller's signal to
+# take the objectless custody instead. Every classified outcome is printed here
+# and exits 0.
+remove_locked() {
+  canonical=$(rexec_exclusion_canonical "$target" "$object") || exit 66
+  rexec_exclusion_open "$object" "$canonical" "$deadline" 66 || exit 66
+  flock -E 75 -n -x 7
+  rc=$?
+  if [ "$rc" -eq 75 ]; then
+    printf 'active\n'
+    exit 0
+  fi
+  if [ "$rc" -ne 0 ]; then
+    printf 'failed\n'
+    exit 0
+  fi
+  # No token is read and none is required: this party holds the object
+  # exclusively and has no successor to convince, and requiring one would leave
+  # a workspace whose token a requested command destroyed unremovable.
+  if ! rexec_exclusion_revalidate "$object"; then
+    printf 'failed\n'
+    exit 0
+  fi
+  remove_workspace object
+  exit 0
+}
+
+# Exit 67 means the absence re-check found a usable object after all, so the
+# caller discards its earlier observation and returns to the object-bearing
+# path. Nothing is ever created at the object's path here.
+remove_unprotected() {
+  if [ ! -d "$root" ] || ! : <"$root" 2>/dev/null; then
+    printf 'failed\n'
+    exit 0
+  fi
+  exec 6<"$root"
+  if ! flock -x 6; then
+    printf 'failed\n'
+    exit 0
+  fi
+  # The re-check asks the classification's question, not merely whether an entry
+  # exists: an entry that fails containment is not an object this remover could
+  # ever hold, so bouncing back on its mere presence would leave the workspace
+  # unremovable. It runs in a subshell so a rejection -- or a deadline expiry,
+  # which exits the acquiring shell -- leaves this removal's root hold intact.
+  if ( rexec_exclusion_open "$object" "$(rexec_exclusion_canonical "$target" "$object")" "$deadline" 1 ) >/dev/null 2>&1; then
+    exit 67
+  fi
+  remove_workspace root
+  exit 0
+}
+
+# $1 is the custody the caller holds and decides one thing only: when the root
+# arbitration lock is released. "root" releases it at the rename, because a
+# renamed tree can no longer be found, opened or bootstrapped by anyone;
+# "object" releases nothing here, the object hold being one indivisible custody
+# that must span the deletion too.
+remove_workspace() {
+  grave="$root/.reclaim-$base.$$"
+  if mv -- "$target" "$grave"; then
+    [ "$1" != root ] || exec 6<&-
+    rm -rf -- "$grave" || :
+    if [ ! -e "$grave" ]; then
+      printf 'removed\n'
+    else
+      printf 'failed\n'
+    fi
+  else
+    [ "$1" != root ] || exec 6<&-
+    printf 'failed\n'
+  fi
+}
+
+# Structural containment, as in reclaim: the root never comes from the client,
+# and a base name that is not a single contained component is refused here even
+# though the client validated it, so a tampered response cannot make the removal
+# leave the workspaces root.
+case "$base" in
+  ''|.|..|*/*)
+    printf 'failed\n'
+    exit 0
+    ;;
+esac
+target="$root/$base"
+if [ ! -d "$target" ]; then
+  printf 'absent\n'
+  exit 0
+fi
+object="$target/$object_name"
+attempt=1
+while :; do
+  ( remove_locked )
+  rc=$?
+  [ "$rc" -eq 66 ] || break
+  ( remove_unprotected )
+  rc=$?
+  [ "$rc" -eq 67 ] || break
+  # The custodies handed the workspace back and forth, so something is creating
+  # and destroying the object under this removal. Give up rather than spin:
+  # failed keeps the workspace and can never be read as success.
+  attempt=$((attempt + 1))
+  if [ "$attempt" -gt 3 ]; then
+    printf 'failed\n'
+    rc=0
+    break
+  fi
+done
+if [ "$rc" -ne 0 ]; then
+  printf 'failed\n'
+fi`
+
+// removeOwnWorkspace runs the exclusive removal of this repository's workspace
+// and turns the worker's outcome into the command's exit status.
+//
+// The outcome policy is the split FR-031 requires and is not a severity
+// judgement: contention means the protocol worked, so the workspace is kept,
+// the operator is told which workspace and why, and the command still succeeds
+// — reporting it as a failure would train callers to retry against a workspace
+// that is legitimately in use. Every other non-removal is a failure, because a
+// workspace that was neither removed nor deliberately kept must never be read
+// as reclaimed space.
+//
+// The base name is validated against the workspace identity grammar and the
+// containment helper before any command exists, redundantly with the script's
+// own guard: this is the one clean variant whose target is the workspace
+// directory itself, one level from the workspaces root.
+func (rc *runContext) removeOwnWorkspace(ctx context.Context, rec *runRecorder, view workerView) (int, error) {
+	root := view.compat.Layout.Workspaces
+	base := path.Base(view.workspace)
+	if !validWorkspaceName(base) {
+		return rc.fail(rec, reasonClientConfig,
+			fmt.Errorf("refusing to remove workspace %q: not a workspace identity", base))
+	}
+	if _, err := safety.ValidateUnderRoot(root, base); err != nil {
+		return rc.fail(rec, reasonClientConfig, fmt.Errorf("refusing to remove workspace %q: %w", base, err))
+	}
+
+	fmt.Printf("removing %s:%s\n", rc.root.Remote.Host, view.workspace)
+	out, err := rc.control(ctx, "clean-workspace",
+		[]string{"sh", "-c", cleanWorkspaceScript, "rexec-clean-workspace", root, base})
+	if err != nil {
+		return rc.fail(rec, reasonWorkerUnavailable, err)
+	}
+	switch outcome := strings.TrimSpace(out); outcome {
+	case outcomeRemoved, outcomeAbsent:
+		return 0, nil
+	case outcomeActive:
+		fmt.Printf("%s:%s is in use on the worker and was kept; retry when that run has finished\n",
+			rc.root.Remote.Host, view.workspace)
+		return 0, nil
+	case outcomeFailed:
+		return rc.fail(rec, reasonWorkerUnavailable,
+			fmt.Errorf("the worker could not remove %s", view.workspace))
+	default:
+		// An unrecognized token is never treated as success: a worker running a
+		// drifted script would otherwise silence a removal that never happened.
+		return rc.fail(rec, reasonWorkerUnavailable,
+			fmt.Errorf("unrecognized worker outcome %q removing %s", outcome, view.workspace))
+	}
 }
 
 // cleanTargets resolves which workspace paths a clean variant removes.

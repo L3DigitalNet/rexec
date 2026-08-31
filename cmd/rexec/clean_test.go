@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/L3DigitalNet/remote-execution/internal/remote"
@@ -343,4 +345,279 @@ func TestCleanCacheWithholdsTheExclusionObject(t *testing.T) {
 			t.Errorf("clean --cache aimed a removal at the exclusion object: %s", line)
 		}
 	}
+}
+
+// ---- FR-031 T8: `clean --all` as an exclusive remover ----
+
+// holdShared takes a shared flock on the exclusion object and returns the
+// release, standing in for a run or a sync whose protected span covers this
+// workspace right now.
+//
+// A shared hold rather than an exclusive one is the case that matters: it is
+// what every ordinary participant takes, and an exclusive remover must lose to
+// it. The descriptor lives in this test binary, so every assertion about the
+// lock is made from a separate process (see [probeExclusive]).
+func holdShared(t *testing.T, object string) func() {
+	t.Helper()
+	f, err := os.Open(object) // #nosec G304 -- the path is the test's own staged object.
+	if err != nil {
+		t.Fatalf("open exclusion object: %v", err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		t.Fatalf("take the fixture's shared hold: %v", err)
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+			_ = f.Close()
+		})
+	}
+	t.Cleanup(release)
+	return release
+}
+
+// custodyProbingMoveScript shadows `mv` and probes, from an independent
+// process, whether the workspaces-root arbitration lock is held at the instant
+// the workspace is renamed.
+//
+// The rename is the one instant the two custodies differ observably: the
+// objectless custody must hold the root across it, and an object-bearing
+// removal must never take the root at all. Probing from a shim rather than
+// polling from the test is what pins the probe to that instant.
+const custodyProbingMoveScript = `#!/bin/sh
+set -u
+if "$REXEC_TEST_FLOCK" -n -x "$REXEC_TEST_WORKSPACES_ROOT" -c true >/dev/null 2>&1; then
+	printf 'root-free mv\n' >> "$REXEC_TEST_PROBE_LOG"
+else
+	printf 'root-held mv\n' >> "$REXEC_TEST_PROBE_LOG"
+fi
+for rexec_arg in "$@"; do rexec_last=$rexec_arg; done
+printf 'mv-target %s\n' "$rexec_last" >> "$REXEC_TEST_PROBE_LOG"
+if [ -e "$REXEC_TEST_WORKSPACE" ]; then
+	printf 'workspace-present mv\n' >> "$REXEC_TEST_PROBE_LOG"
+fi
+exec "$REXEC_TEST_REAL_MV" "$@"
+`
+
+// custodyProbingRemoveScript shadows `rm` and records what the workspace looks
+// like to a third party at the instant the condemned tree is deleted.
+//
+// Three facts are captured, each of which a plain in-place `rm -rf` would
+// contradict: whether the exclusion object inside the condemned tree is still
+// held exclusively by the remover, whether the arbitration lock has been
+// released, and whether anything is still visible at the workspace's own path.
+const custodyProbingRemoveScript = `#!/bin/sh
+set -u
+for rexec_arg in "$@"; do rexec_last=$rexec_arg; done
+printf 'rm-target %s\n' "$rexec_last" >> "$REXEC_TEST_PROBE_LOG"
+if "$REXEC_TEST_FLOCK" -n -x "$rexec_last/$REXEC_TEST_OBJECT_NAME" -c true >/dev/null 2>&1; then
+	printf 'object-free rm\n' >> "$REXEC_TEST_PROBE_LOG"
+else
+	printf 'object-held rm\n' >> "$REXEC_TEST_PROBE_LOG"
+fi
+if "$REXEC_TEST_FLOCK" -n -x "$REXEC_TEST_WORKSPACES_ROOT" -c true >/dev/null 2>&1; then
+	printf 'root-free rm\n' >> "$REXEC_TEST_PROBE_LOG"
+else
+	printf 'root-held rm\n' >> "$REXEC_TEST_PROBE_LOG"
+fi
+if [ -e "$REXEC_TEST_WORKSPACE" ]; then
+	printf 'workspace-present rm %s\n' "$(ls -A "$REXEC_TEST_WORKSPACE" | tr '\n' ' ')" >> "$REXEC_TEST_PROBE_LOG"
+else
+	printf 'workspace-absent rm\n' >> "$REXEC_TEST_PROBE_LOG"
+fi
+exec "$REXEC_TEST_REAL_RM" "$@"
+`
+
+// stageCleanAllProbes installs both shims and the environment they read, and
+// returns the probe log's path.
+//
+// The real binaries are resolved before the shims are installed, or each shim
+// would re-exec itself through the harness's own bin directory.
+func stageCleanAllProbes(t *testing.T, p *inproc, w *fakeWorker, workspace, flockBin string) string {
+	t.Helper()
+	realRM, err := exec.LookPath("rm")
+	if err != nil {
+		t.Skipf("a real rm is required to shadow the removal: %v", err)
+	}
+	realMV, err := exec.LookPath("mv")
+	if err != nil {
+		t.Skipf("a real mv is required to shadow the rename: %v", err)
+	}
+	probeLog := filepath.Join(t.TempDir(), "probe.log")
+	t.Setenv("REXEC_TEST_FLOCK", flockBin)
+	t.Setenv("REXEC_TEST_PROBE_LOG", probeLog)
+	t.Setenv("REXEC_TEST_REAL_RM", realRM)
+	t.Setenv("REXEC_TEST_REAL_MV", realMV)
+	t.Setenv("REXEC_TEST_WORKSPACE", workspace)
+	t.Setenv("REXEC_TEST_WORKSPACES_ROOT", w.layout.Workspaces)
+	t.Setenv("REXEC_TEST_OBJECT_NAME", remote.ExclusionObjectName)
+	p.script(t, "rm", custodyProbingRemoveScript)
+	p.script(t, "mv", custodyProbingMoveScript)
+	return probeLog
+}
+
+// graveName extracts the condemned tree's base name from a probe log line.
+func graveName(t *testing.T, probes, prefix string) string {
+	t.Helper()
+	for line := range strings.SplitSeq(probes, "\n") {
+		if after, ok := strings.CutPrefix(line, prefix); ok {
+			return filepath.Base(strings.TrimSpace(after))
+		}
+	}
+	t.Fatalf("probe log recorded no %q line: %q", prefix, probes)
+	return ""
+}
+
+// PV-T8-001, the contention half: `clean --all` is an exclusive holder, so a
+// workspace whose exclusion object is held shared by any other participant is
+// kept and reported rather than removed (REQ-018, FR-031 **Exclusive
+// holders**).
+//
+// Exit 0 is part of the assertion: contention is the protocol working, not a
+// failure, and reporting it as one would train operators to rerun the command
+// against a workspace that is legitimately busy.
+func TestCleanAllExclusionKeepsAWorkspaceHeldShared(t *testing.T) {
+	flockBin := exclusionFlock(t)
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	f := newCleanFixture(t, w)
+	object := stageExclusionObject(t, f.workspace)
+	release := holdShared(t, object)
+
+	code := run([]string{"clean", "--all"})
+	stdout, stderr := p.output()
+	if code != 0 {
+		t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout+stderr, "in use") {
+		t.Errorf("contention was not reported to the operator\nstdout: %s\nstderr: %s", stdout, stderr)
+	}
+	mustExist(t, f.workspace, "clean --all removed a workspace held by another participant")
+	mustExist(t, f.worktree, "clean --all emptied a workspace held by another participant")
+	mustExist(t, object, "clean --all removed the exclusion object it failed to acquire")
+
+	release()
+	if !probeExclusive(t, flockBin, object) {
+		t.Error("the exclusion object is still held after clean --all reported contention")
+	}
+}
+
+// PV-T8-001, the object-bearing custody: the removal renames the workspace out
+// of the identity grammar before deleting anything, keeps the object's
+// descriptor across the deletion, and never takes the workspaces-root
+// arbitration lock (REQ-018, `exclusive-custody-v1`).
+//
+// The descriptor assertion is what makes the custody indivisible: releasing at
+// the rename would let a remover find the object unlocked while the deletion is
+// still in flight.
+func TestCleanAllExclusionRemovesUnderTheHeldObject(t *testing.T) {
+	flockBin := exclusionFlock(t)
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	f := newCleanFixture(t, w)
+	stageExclusionObject(t, f.workspace)
+	probeLog := stageCleanAllProbes(t, p, w, f.workspace, flockBin)
+
+	if code := run([]string{"clean", "--all"}); code != 0 {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+
+	probes := readLog(t, probeLog)
+	mustBeGone(t, f.workspace, "clean --all left the workspace behind")
+	mustExist(t, f.neighbour, "clean --all reached another workspace")
+	if !strings.Contains(probes, "object-held rm") {
+		t.Errorf("the exclusion object was not held across the deletion: %q", probes)
+	}
+	if !strings.Contains(probes, "root-free mv") || !strings.Contains(probes, "root-free rm") {
+		t.Errorf("an object-bearing removal took the workspaces-root arbitration lock: %q", probes)
+	}
+	grave := graveName(t, probes, "rm-target ")
+	if validWorkspaceName(grave) {
+		t.Errorf("the condemned tree %q is still a selectable workspace identity", grave)
+	}
+	if grave == filepath.Base(f.workspace) {
+		t.Errorf("clean --all deleted the workspace in place instead of renaming it: %q", probes)
+	}
+}
+
+// PV-T8-001, the objectless custody: a workspace carrying no exclusion object
+// is removed under the workspaces-root arbitration lock, which is held from the
+// absence re-check through the rename and released there — never across the
+// deletion, which would queue every unrelated bootstrap on the worker behind
+// one `clean --all` (`exclusive-custody-v1`).
+func TestCleanAllExclusionObjectlessTakesTheRootLock(t *testing.T) {
+	flockBin := exclusionFlock(t)
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	f := newCleanFixture(t, w)
+	probeLog := stageCleanAllProbes(t, p, w, f.workspace, flockBin)
+
+	if code := run([]string{"clean", "--all"}); code != 0 {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+
+	probes := readLog(t, probeLog)
+	mustBeGone(t, f.workspace, "clean --all left an objectless workspace behind")
+	mustExist(t, f.neighbour, "clean --all reached another workspace")
+	if !strings.Contains(probes, "root-held mv") {
+		t.Errorf("the objectless custody did not hold the root across the rename: %q", probes)
+	}
+	if !strings.Contains(probes, "root-free rm") {
+		t.Errorf("the objectless custody held the root across the deletion: %q", probes)
+	}
+	mustBeGone(t, filepath.Join(f.workspace, remote.ExclusionObjectName),
+		"an exclusive remover created an exclusion object")
+	if !probeExclusive(t, flockBin, w.layout.Workspaces) {
+		t.Error("the workspaces-root arbitration lock is still held after clean --all ended")
+	}
+}
+
+// PV-T8-002: no third invocation can observe a partially emptied workspace.
+//
+// The oracle is the deletion itself: by the time anything is deleted the
+// workspace path must already be gone, so every third party sees either the
+// whole workspace or nothing at that path. A plain recursive removal in place
+// fails here, because the workspace is still present and shrinking while `rm`
+// runs.
+func TestCleanAllAtomicityHidesThePartialRemoval(t *testing.T) {
+	flockBin := exclusionFlock(t)
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	f := newCleanFixture(t, w)
+	stageExclusionObject(t, f.workspace)
+	probeLog := stageCleanAllProbes(t, p, w, f.workspace, flockBin)
+
+	if code := run([]string{"clean", "--all"}); code != 0 {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+
+	probes := readLog(t, probeLog)
+	if strings.Contains(probes, "workspace-present rm") {
+		t.Errorf("a third invocation could observe a half-emptied workspace: %q", probes)
+	}
+	if !strings.Contains(probes, "workspace-absent rm") {
+		t.Errorf("probe log %q recorded no deletion; the removal was never observed", probes)
+	}
+	// The rename is the step that hides it, so the workspace must still be
+	// whole when `mv` runs and gone by the time `rm` does.
+	if !strings.Contains(probes, "workspace-present mv") {
+		t.Errorf("the workspace was already being emptied before the rename: %q", probes)
+	}
+	if renamed, deleted := graveName(t, probes, "mv-target "), graveName(t, probes, "rm-target "); renamed != deleted {
+		t.Errorf("the deletion removed %q rather than the renamed tree %q: %q", deleted, renamed, probes)
+	}
+	mustBeGone(t, f.workspace, "clean --all left the workspace behind")
+	mustExist(t, w.layout.Workspaces, "clean --all removed the workspaces root itself")
 }
