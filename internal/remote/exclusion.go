@@ -20,6 +20,11 @@
 // descriptor's device and inode, `readlink` for the /proc/self/fd comparison,
 // and `od` for the token's bytes. /proc/self/fd itself is a worker fact: the
 // worker is a Linux container under SPEC-8T82.
+//
+// One requirement is new in form only: rexec_exclusion_open bounds its probe by
+// running `sh` as a command, so `sh` must be resolvable on PATH and not merely
+// be the interpreter hosting this text — it is the same executable the client
+// already invokes to run the snippet at all.
 
 package remote
 
@@ -191,8 +196,9 @@ func ExclusionObjectPath(workspace string) string {
 //	rexec_exclusion_open OBJECT CANONICAL DEADLINE REJECT_STATUS
 //	    Classifies and opens the object, leaving fd 7 open read-only on a
 //	    verified descriptor with NO lock taken. Returns 0 on success and 1 for a
-//	    containment rejection the caller must classify. An expiry of the
-//	    deadline instead *exits* the shell with REJECT_STATUS: the expiry
+//	    containment rejection the caller must classify, an expired probe
+//	    included. An expiry of the deadline on the ACQUIRING open or the
+//	    verification instead *exits* the shell with REJECT_STATUS: that expiry
 //	    arrives as a signal while the shell is blocked in the open, and a trap
 //	    that merely returned would resume the blocked open, so exiting is the
 //	    only unwind. A caller that must survive a rejection (a removal
@@ -214,9 +220,10 @@ func ExclusionObjectPath(workspace string) string {
 // deadline; then — outside it, in the caller — the flock under the policy the
 // lock kind fixes. All four rejection outcomes classify identically and take no
 // lock, so no path is left undefined — and so does an open that fails for any
-// other reason, whatever its errno, which is what the subshell probe in front
-// of the open is for: a permission the lstat cannot see must reach the caller
-// as that same rejection rather than as a dead shell.
+// other reason, whatever its errno, which is what the bounded probe in front of
+// the open is for: a permission the lstat cannot see must reach the caller as
+// that same rejection rather than as a dead shell, and a FIFO swapped in behind
+// the lstat must reach it as that rejection rather than as a hang.
 //
 // What this guarantees is narrower than a no-follow open, and is stated as
 // narrowed: the external target of a symlink planted at the object's name is
@@ -263,12 +270,16 @@ rexec_exclusion_open() {
     return 1
   fi
   # Containment step 2: the open and the verification, and nothing else, run
-  # under the open-and-verify deadline. coreutils timeout cannot wrap them
-  # directly, because a descriptor opened inside a timeout child dies with that
-  # child and the lock below must be taken on the descriptor that was verified.
-  # It therefore bounds a watchdog instead: the guard signals this shell if
-  # either step has not completed in time, and is killed the moment they have,
-  # so the flock that follows in the caller lies outside the deadline.
+  # under the open-and-verify deadline. It is enforced two ways, because the two
+  # opens differ in what may bound them. coreutils timeout cannot wrap the
+  # acquiring open, since a descriptor opened inside a timeout child dies with
+  # that child and the lock below must be taken on the descriptor that was
+  # verified; that open and the verification are therefore bounded by the
+  # watchdog armed here, which signals this shell if either step has not
+  # completed in time and is killed the moment they have. The probe below keeps
+  # no descriptor, so it takes the direct bound instead -- and must, since a
+  # signal cannot interrupt it (see there). Either way the flock that follows in
+  # the caller lies outside the deadline.
   rexec_self=$$
   trap 'exit '"$rexec_reject" ALRM
   ( timeout "$rexec_deadline" sleep 86400 >/dev/null 2>&1
@@ -279,22 +290,39 @@ rexec_exclusion_open() {
   # get a bare status instead of a containment rejection. The probe is itself an
   # open, which is why it is inside the deadline with the open it guards.
   #
-  # The probe runs in a SUBSHELL, and that is the load-bearing part: POSIX makes
-  # a redirection error on a SPECIAL builtin fatal to the shell it runs in, and
-  # both obvious probe forms -- a bare colon, or exec in this shell -- are
-  # exactly that. An open failure the lstat above cannot classify -- EACCES on a
-  # mode-000 object is the deterministic one -- then kills the acquiring
-  # shell with a bare status 1: neither the holder's unusable status nor the
-  # removal's "no usable object" convention, which left an exclusive remover
-  # reporting the workspace failed forever, the unremovable outcome FR-031
-  # Containment and D-009 forbid. Inside ( ... ) that fatal exit is the
-  # subshell's, so the caller sees an ordinary failed command.
+  # The probe therefore runs in a separate PROCESS under its own timeout, and
+  # both halves of that are load-bearing:
   #
-  # The 2>/dev/null is attached to the subshell rather than to the redirection
-  # because redirections are applied left to right: with it on the probe itself
-  # the open fails before stderr is redirected, so the shell's "Permission
-  # denied" diagnostic -- which names the object path -- escapes to the client.
-  if ! ( exec 3<"$rexec_object" ) 2>/dev/null; then
+  #   - Separate process, because POSIX makes a redirection error on a SPECIAL
+  #     builtin fatal to the shell it runs in, and both in-shell probe forms --
+  #     a bare colon, or exec here -- are exactly that. An open failure the
+  #     lstat above cannot classify (EACCES on a mode-000 object is the
+  #     deterministic one) would then kill the acquiring shell with a bare
+  #     status 1: neither the holder's unusable status nor the removal's "no
+  #     usable object" convention, which leaves an exclusive remover reporting
+  #     the workspace failed forever -- the unremovable outcome FR-031
+  #     Containment and D-009 forbid.
+  #   - timeout rather than the ALRM watchdog, because a POSIX shell defers a
+  #     caught signal's trap until the FOREGROUND command completes. A plain
+  #     ( exec 3<... ) subshell is a foreground command, so the watchdog's
+  #     kill -ALRM cannot interrupt it: an lstat-admitted regular file swapped
+  #     to a writer-less FIFO before the probe hangs the acquirer forever, and
+  #     FR-031's Bounded open and verification stops binding (PV-T9-007). Under
+  #     timeout the foreground command completes within the bound by
+  #     construction, because timeout kills its own child.
+  #
+  # An expiry here is an ordinary rejection (timeout exits 124, so the branch
+  # below is taken) rather than the watchdog's exit-the-shell unwind, and the
+  # two agree because every containment outcome classifies identically. The
+  # watchdog is armed before this probe, so a probe that runs its full deadline
+  # does not extend the sequence to two deadlines.
+  #
+  # The 2>/dev/null is attached to the whole command rather than to a
+  # redirection in this shell, because redirections are applied left to right:
+  # with it on an in-shell probe the open fails before stderr is redirected, so
+  # the shell's "Permission denied" diagnostic -- which names the object path --
+  # escapes to the client. The helper inherits the already-redirected stderr.
+  if ! timeout "$rexec_deadline" sh -c 'exec 3<"$1"' rexec-exclusion-probe "$rexec_object" 2>/dev/null; then
     kill "$rexec_guard" 2>/dev/null
     trap - ALRM
     return 1
@@ -409,10 +437,19 @@ bootstrap_hold() {
   # root DIRECTORY. Nothing is created for it: the arbiter exists whenever the
   # root exists, so there is no creation step to arbitrate and nothing a
   # caller-authoritative command can unlink or replace (D-008, D-017).
-  # The readability probe is a subshell for the same reason the object's is
-  # (see rexec_exclusion_open): a redirection error on a special builtin would
-  # kill this holder with a bare status instead of the bootstrap rejection, and
-  # a diagnostic naming the root would escape the outer 2>/dev/null.
+  #
+  # The readability probe runs in a subshell for the special-builtin reason
+  # rexec_exclusion_open's does: a redirection error on exec in this shell would
+  # kill the holder with a bare status instead of the bootstrap rejection, and
+  # the diagnostic naming the root would escape the outer 2>/dev/null.
+  #
+  # It is deliberately NOT bounded the way that probe is. FR-031's Bounded open
+  # and verification covers exactly the object's read-only open and descriptor
+  # verification, whose blocking case is a requested command swapping a regular
+  # file for a FIFO at a path it may write; this probe opens a path already
+  # proven a DIRECTORY, and a directory open does not block. The exec 6<"$root"
+  # that follows carries the same exposure and is equally unbounded, so bounding
+  # only the probe would buy nothing.
   if [ ! -d "$root" ] || ! ( exec 3<"$root" ) 2>/dev/null; then
     exit ` + strconv.Itoa(ExclusionExitBootstrap) + `
   fi

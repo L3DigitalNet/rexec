@@ -551,12 +551,13 @@ func runAcquisitionSnippet(t *testing.T, body string, args ...string) (stdout, s
 
 // PV-T2-005, PV-T9-006: an open failure the lstat did not classify — EACCES is
 // the reproducer — is a containment rejection like every other, for every
-// party. Before the probe was moved into a subshell it was `: <"$object"`, and
-// a redirection error on a POSIX special builtin terminates the shell it runs
-// in: the acquiring shell died with a bare status 1 (neither party's rejection
-// convention) and leaked "Permission denied: <object path>" to stderr, which
-// left an exclusive remover reporting the workspace failed forever — the
-// "unusable, never unremovable" outcome FR-031 and D-009 forbid.
+// party. The probe in front of the acquiring open must therefore fail as an
+// ordinary command: an in-shell probe runs on a POSIX special builtin, and a
+// redirection error on one terminates the shell it runs in. The acquirer then
+// exits a bare status 1 — neither party's rejection convention — leaking
+// "Permission denied: <object path>" to stderr, and an exclusive remover
+// reports the workspace failed forever, the "unusable, never unremovable"
+// outcome FR-031 and D-009 forbid.
 func TestExclusionOpenRejectsAnUnreadableObjectWithoutKillingTheShell(t *testing.T) {
 	requireWorkerTools(t)
 	requireUnprivileged(t)
@@ -637,5 +638,97 @@ func TestExclusionHolderReportsUnusableForAnUnreadableObject(t *testing.T) {
 	want := "status " + strconv.Itoa(ExclusionExitUnusable)
 	if !strings.Contains(err.Error(), want) {
 		t.Fatalf("StartExclusionHolder() = %v, want a report carrying %q", err, want)
+	}
+}
+
+// acquiringOpenGuard returns the statement that guards the acquiring open,
+// taken from the emitted text rather than restated here: located structurally
+// as the conditional immediately preceding `exec 7<"$rexec_object"`, so a
+// future editor who reshapes the guard gets this case's verdict on the new
+// shape instead of on a stale copy of the old one.
+func acquiringOpenGuard(t *testing.T) string {
+	t.Helper()
+	lines := strings.Split(ExclusionShellFunctions, "\n")
+	open := -1
+	for i, line := range lines {
+		if strings.TrimSpace(line) == `exec 7<"$rexec_object"` {
+			open = i
+			break
+		}
+	}
+	if open < 0 {
+		t.Fatal("the emitted script contains no acquiring open")
+	}
+	for i := open; i >= 0; i-- {
+		if strings.HasPrefix(strings.TrimSpace(lines[i]), "if ! ") {
+			return lines[i]
+		}
+	}
+	t.Fatal("the acquiring open is not guarded by a conditional")
+	return ""
+}
+
+// PV-T9-007: the guard in front of the acquiring open is bounded by the
+// open-and-verify deadline on its own, and does not depend on the ALRM watchdog
+// to unblock it. A POSIX shell defers a caught signal's trap until the
+// foreground command completes, so a guard that opens the object in a plain
+// subshell cannot be interrupted by the watchdog at all: an lstat-admitted
+// regular file swapped to a writer-less FIFO before the guard runs hangs the
+// acquirer indefinitely (observed at 8m33s against the 10s deadline), and
+// FR-031's Bounded open and verification stops binding even though fail-closed
+// still holds.
+//
+// The guard is exercised against a FIFO directly, because the swap it must
+// survive cannot be staged deterministically: an inode is one type at a time,
+// so no single path both lstats as a regular file and blocks on open. The
+// deadline is seconds rather than the real ten so the case is cheap; the
+// property under test is that the bound is the guard's own.
+func TestExclusionAcquiringOpenGuardIsBoundedWithoutTheWatchdog(t *testing.T) {
+	requireWorkerTools(t)
+
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "blocking-object")
+	if err := exec.Command("mkfifo", "--", fifo).Run(); err != nil { // #nosec G204 -- the operand is a test-sandbox path.
+		t.Skipf("mkfifo is unavailable: %v", err)
+	}
+
+	deadline := 2 * time.Second
+	script := "rexec_object=$1\nrexec_deadline=$2\n" +
+		acquiringOpenGuard(t) + "\n  printf 'rejected\\n'\nfi\nprintf 'survived\\n'\n"
+
+	// The wall is the failure detector, not the assertion: without a bound of
+	// its own the guard never returns, and this is what stops the case from
+	// hanging the package's test run alongside it.
+	wall := 15 * time.Second
+	ctx, cancel := context.WithTimeout(t.Context(), wall)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sh", "-c", script, "rexec-guard-case", fifo, strconv.Itoa(int(deadline.Seconds()))) // #nosec G204 -- the script is this package's own text and every operand is a test-sandbox path.
+	var out, errb bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errb
+	// WaitDelay matters here: the context kill reaches the shell, but a probe
+	// still blocked in its open holds the output pipes, and Run would wait on
+	// them forever -- the very hang under test, relocated into the harness.
+	cmd.WaitDelay = time.Second
+	start := time.Now()
+	err := cmd.Run()
+	elapsed := time.Since(start)
+
+	if ctx.Err() != nil {
+		t.Fatalf("the acquiring open guard never returned: still blocked on a writer-less FIFO after %v", elapsed)
+	}
+	if err != nil {
+		t.Fatalf("the guard case exited %v (stdout %q, stderr %q)", err, out.String(), errb.String())
+	}
+	if got := out.String(); got != "rejected\nsurvived\n" {
+		t.Fatalf("the guard printed %q, want a rejection the shell survived", got)
+	}
+	if errb.Len() != 0 {
+		t.Fatalf("the guard leaked to stderr: %q", errb.String())
+	}
+	// Slack, not precision: the assertion is that the guard returns on its own
+	// deadline rather than on the wall above.
+	if elapsed > deadline+5*time.Second {
+		t.Fatalf("the guard returned after %v, want its own %v deadline", elapsed, deadline)
 	}
 }
