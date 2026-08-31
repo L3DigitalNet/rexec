@@ -46,3 +46,4 @@ dist/
 # Local stable-path binary produced by `make build`.
 bin/
 .claude/worktrees/
+.claude/agent-memory/
