@@ -72,7 +72,7 @@ type gitContextProbe struct {
 	head   string
 }
 
-// materializeGitContext transfers the read-only Git context and proves it
+// materializeGitContext transfers the sanitized, disposable Git context and proves it
 // corresponds to the synchronized revision.
 //
 // It runs after the mirror has converged and before any requested command, and

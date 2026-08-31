@@ -152,8 +152,9 @@ func warnDirectGit(w io.Writer, inv targetInvocation, gitContext func() bool) {
 	message := "rexec: the worker mirror carries no Git metadata, so history, branch and index " +
 		"operations fail there; run Git locally instead"
 	if gitContext != nil && gitContext() {
-		message = "rexec: [sync].git_context materializes a read-only Git context on the worker, so history, " +
-			"refs and the index are readable there; anything this command writes is discarded on the next sync"
+		message = "rexec: [sync].git_context materializes a sanitized, disposable Git context on the worker, " +
+			"so history, refs and the index are readable there; a write this command makes succeeds but is " +
+			"discarded on the next sync"
 	}
 	// A failed warning must not change what the invocation does: the command is
 	// permitted either way, and a diagnostic that could not be printed is not a

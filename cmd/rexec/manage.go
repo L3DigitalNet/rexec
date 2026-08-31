@@ -1043,9 +1043,10 @@ func doctorChecks(ctx context.Context, rc *runContext, c *checklist, rec *runRec
 	// With the opt-in enabled the opposite claim is the true one, and repeating
 	// the absence line would send an operator hunting a context that is present.
 	if rc.root.Sync.GitContext {
-		c.ok("remote git metadata is present: [sync].git_context materializes a read-only Git context "+
-			"beside the mirror on %s, so history, refs and the index are readable there; the working tree "+
-			"still carries your uncommitted changes, and worker-side Git writes are discarded on the next sync",
+		c.ok("remote git metadata is present: [sync].git_context materializes a sanitized, disposable Git "+
+			"context inside the mirror on %s, so history, refs and the index are readable there; the working "+
+			"tree still carries your uncommitted changes, and a worker-side Git write succeeds but is "+
+			"discarded on the next sync",
 			rc.root.Remote.Host)
 		return
 	}

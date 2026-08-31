@@ -13,7 +13,7 @@ import (
 	"github.com/L3DigitalNet/remote-execution/internal/exec"
 )
 
-// The opt-in read-only Git context (issue #6).
+// The opt-in sanitized, disposable Git context (issue #6).
 //
 // Without it the mirror is a working tree with no Git metadata at all, which
 // makes every whole-repository verification gate that shells out to git
