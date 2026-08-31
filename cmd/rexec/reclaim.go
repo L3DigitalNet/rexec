@@ -906,7 +906,17 @@ remove_workspace() {
   idle=
   leased=0
   if [ -f "$stamp" ]; then
-    if ! : >>"$stamp" 2>/dev/null; then
+    # The lease probe runs in a SUBSHELL for the reason the object probe in
+    # remote.ExclusionShellFunctions does: POSIX makes a redirection failure on
+    # a SPECIAL builtin -- the colon and exec alike -- fatal to the shell
+    # running it, and an unwritable or full workspace is the ordinary way this
+    # append open fails. Here that shell drives the whole candidate list, so one
+    # unwritable stamp would abandon every remaining candidate with no outcome
+    # token printed for any of them, and the escaping diagnostic would corrupt
+    # the NUL-framed stream this function writes. Inside ( ... ) the failure is
+    # an ordinary nonzero command and this candidate classifies failed, which is
+    # what "unusable, never unremovable" requires (D-009).
+    if ! ( exec 3>>"$stamp" ) 2>/dev/null; then
       printf 'failed\0%s\0' "$base"
       return 0
     fi

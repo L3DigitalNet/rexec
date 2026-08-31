@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -1410,4 +1411,48 @@ func TestInspectionCommandsTakeNoExclusionSpan(t *testing.T) {
 			}
 		})
 	}
+}
+
+// #17: cleanWorkspaceScript's remove_unprotected probed the workspaces root
+// with `: <"$root"`, a POSIX special builtin carrying a fallible redirection,
+// which is fatal to the shell running it. Two existing structures bound the
+// damage and are pinned here too, so the fix removes a leak rather than a wrong
+// outcome: the attempt runs in a subshell, and a status the dispatch loop does
+// not recognize already falls through to `failed`. What escaped is the shell's
+// own diagnostic — redirections are applied before the probe's `2>/dev/null`
+// takes effect — so an unreadable root put a "Permission denied" line naming
+// the worker's workspaces root on the client's stderr.
+//
+// Mode 100 (traversable, unreadable) is the deterministic reproducer: the
+// workspace is still found by name, so every step ahead of the probe succeeds,
+// while the probe's own open of the root fails EACCES. The workspace carries no
+// exclusion object, which is what routes the removal to remove_unprotected.
+func TestCleanAllUnreadableRootReportsFailedWithoutLeakingADiagnostic(t *testing.T) {
+	requireCustodyTooling(t)
+	requireUnprivileged(t)
+
+	root := t.TempDir()
+	workspace := filepath.Join(root, "ws-objectless")
+	if err := os.MkdirAll(filepath.Join(workspace, "worktree"), 0o750); err != nil {
+		t.Fatalf("stage the workspace: %v", err)
+	}
+	if err := os.Chmod(root, 0o100); err != nil { // #nosec G302 -- unreadable-but-traversable is the EACCES the probe must survive.
+		t.Fatalf("Chmod(root, 0o100): %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(root, 0o750) }) // #nosec G302 -- restore for t.TempDir() cleanup.
+
+	cmd := exec.Command("sh", "-c", cleanWorkspaceScript, "rexec-clean-workspace", root, "ws-objectless") // #nosec G204 -- the script is the package's own constant over this test's fixture paths.
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("the removal script exited %v (stderr %q)", err, stderr.String())
+	}
+
+	if got := strings.TrimSpace(stdout.String()); got != outcomeFailed {
+		t.Errorf("clean --all outcome against an unreadable root = %q, want %q", got, outcomeFailed)
+	}
+	if stderr.String() != "" {
+		t.Errorf("the removal leaked a shell diagnostic naming the workspaces root: %q", stderr.String())
+	}
+	mustExist(t, workspace, "a workspace whose removal could not read the root")
 }

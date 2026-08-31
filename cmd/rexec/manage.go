@@ -682,7 +682,13 @@ remove_locked() {
 # caller discards its earlier observation and returns to the object-bearing
 # path. Nothing is ever created at the object's path here.
 remove_unprotected() {
-  if [ ! -d "$root" ] || ! : <"$root" 2>/dev/null; then
+  # The readability probe is a subshell for the reason bootstrap_hold's is (see
+  # remote.ExclusionShellFunctions): a redirection failure on a special builtin
+  # kills the shell it runs in, and this function already runs in a
+  # subshell whose status the caller reads as a custody signal -- a bare 1 is
+  # neither 66 nor 67, so the loop breaks having printed no outcome token at
+  # all and the client cannot classify the removal.
+  if [ ! -d "$root" ] || ! ( exec 3<"$root" ) 2>/dev/null; then
     printf 'failed\n'
     exit 0
   fi

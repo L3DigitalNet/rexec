@@ -3095,3 +3095,56 @@ exit 0
 		}
 	}
 }
+
+// PV-T4-007, #17: the wrapper's stamp-lease probe used to be
+// `: >>"$stamp" 2>/dev/null`, a POSIX special builtin carrying a fallible
+// redirection. A redirection failure on a special builtin is fatal to the
+// non-interactive shell running it, and the wrapper reaches this probe only
+// AFTER reporting its hold and reading the go-ahead: an unopenable `last-used`
+// therefore killed the wrapper before "$@" ran, while the client -- which had
+// already committed to starting the command -- recorded the dead shell's own
+// status as the requested command's `command_exit` with execution marked
+// started.
+//
+// A stamp path that is a directory is the deterministic reproducer: the append
+// open fails EISDIR for every user, root included, so no privilege guard is
+// needed. What the case pins is that the failure is CATCHABLE -- the wrapper
+// exits with its own setup status 70, explains which path was unusable, and
+// the requested command leaves no side effect.
+func TestRunWrapperLeaseProbeFailureIsCatchableAndStartsNothing(t *testing.T) {
+	requireShellTooling(t)
+	workspace := t.TempDir()
+	f := stageWrapperFixture(t, workspace)
+	marker := filepath.Join(workspace, "command-ran")
+	// The stamp operand names a DIRECTORY, so the wrapper's own append open is
+	// the step that fails; every earlier step -- the hold, the report, the
+	// go-ahead -- succeeds exactly as it does in a healthy invocation.
+	stamp := filepath.Join(workspace, remote.WorkspaceStampName)
+	if err := os.Mkdir(stamp, 0o700); err != nil {
+		t.Fatalf("stage an unopenable stamp: %v", err)
+	}
+
+	argv := groupedArgv([]string{"sh", "-c", `printf 'ran' > "$0"`, marker},
+		filepath.Join(workspace, scratchDirName, "rexec-inv-1"), stamp, f.hold)
+	cmd := exec.Command(argv[0], argv[1:]...) // #nosec G204 -- the argv is built by the code under test.
+	cmd.Stdin = f.preamble("")
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+
+	if code := wrapperStatus(t, err); code != 70 {
+		t.Errorf("wrapper status = %d, want 70 (stderr %q)", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "cannot open the workspace lease") {
+		t.Errorf("stderr = %q, want the wrapper's own lease diagnostic", stderr.String())
+	}
+	if _, statErr := os.Stat(marker); statErr == nil {
+		t.Error("the requested command ran although the wrapper could not lease the workspace")
+	}
+	// The wrapper reported its hold before the probe, so the client had already
+	// answered: without the fix this stream ends with the shell's own
+	// "Is a directory" diagnostic instead of the wrapper's explanation.
+	if strings.Contains(stderr.String(), "Is a directory") {
+		t.Errorf("the shell's own redirection diagnostic escaped to the client: %q", stderr.String())
+	}
+}

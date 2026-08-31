@@ -982,10 +982,32 @@ read -r rexec_go || exit ` + wrapperExitNoProvenHoldText + `
 # fd 9 below is: a command that closes it forfeits its own invocation's custody
 # and nothing else, whereas dropping the hold before exec would reopen the
 # removal race the hold exists to close (FR-031 Execution hold).
-# Probe the stamp before exec redirects onto it: a redirection failure on the
-# special builtin exec kills a non-interactive shell outright, so the caller
-# would get a bare status with no explanation of which path was unusable.
-if ! : >>"$stamp" 2>/dev/null; then
+# Probe the stamp before the exec below redirects onto it, so an unusable lease
+# path is reported rather than killing this shell with a bare status.
+#
+# The probe runs in a SUBSHELL, and that is the load-bearing part, exactly as it
+# is for the object probe in remote.ExclusionShellFunctions: POSIX makes a
+# redirection failure on a SPECIAL builtin fatal to the shell running it, and
+# every in-shell probe form -- a bare colon, or exec here -- is one. This shell
+# has by now REPORTED ITS HOLD AND READ THE GO-AHEAD, so a stamp that cannot be
+# opened for append (ENOSPC, EACCES, an entry that is not an appendable regular
+# file) killed it before "$@" ever ran, and the client recorded the dead shell's
+# own status as the requested command's command_exit with execution marked
+# started. Inside ( ... ) that fatal exit is the subshell's, so the failure
+# arrives as an ordinary failed command and reaches the exit 70 below.
+#
+# The 2>/dev/null is attached to the subshell rather than to the redirection
+# because redirections are applied left to right: on the probe itself the open
+# fails before stderr is redirected, and the shell's diagnostic -- which names
+# the stamp path -- escapes to the client.
+#
+# Residual bound, deliberate: 70 is this wrapper's own setup-failure status and
+# is reported as the command's status once the go-ahead has been read, so a
+# requested command that itself exits 70 is indistinguishable from a setup
+# failure here. The diagnostic on stderr is what separates them; a distinct
+# out-of-band channel would need a third protocol line, which the handshake
+# deliberately does not have.
+if ! ( exec 3>>"$stamp" ) 2>/dev/null; then
   printf 'rexec: cannot open the workspace lease %s\n' "$stamp" >&2
   exit 70
 fi

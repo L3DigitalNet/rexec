@@ -1636,3 +1636,55 @@ func TestReclaimDeadlineExpiryUnwindsOnlyTheCandidateSubshell(t *testing.T) {
 		}
 	}
 }
+
+// #17: remove_workspace's stamp-lease probe used to be `: >>"$stamp"`, a POSIX
+// special builtin carrying a fallible redirection, which is fatal to the shell
+// running it. The blast radius was bounded by two things this case also pins,
+// so the fix is the removal of a leak rather than of a wrong outcome: the
+// custody attempt already runs in a subshell, and the candidate loop already
+// classifies a nonzero subshell status as `failed`. What escaped that
+// containment is the shell's own diagnostic — redirections are applied before
+// the probe's `2>/dev/null` takes effect, so a "Permission denied" line NAMING
+// A WORKER PATH reached the client's stderr for every unwritable stamp.
+//
+// The stamp is staged mode 000, so the case skips for a privileged user, who
+// would open it regardless. The second candidate holds the containment itself:
+// the loop must still classify it after the first candidate's probe failed.
+func TestReclaimUnwritableStampFailsOneCandidateWithoutLeakingADiagnostic(t *testing.T) {
+	requireShellTooling(t)
+	requireUnprivileged(t)
+
+	root := t.TempDir()
+	blocked := stageExclusionWorkspace(t, root, "ws-unwritable-stamp", nil)
+	stageExclusionWorkspace(t, root, "ws-removable", nil)
+	stamp := filepath.Join(blocked, remote.WorkspaceStampName)
+	if err := os.Chmod(stamp, 0); err != nil {
+		t.Fatalf("Chmod(stamp, 0): %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(stamp, 0o600) })
+
+	cutoff := time.Now().Add(-time.Hour).Unix()
+	args := append([]string{"-c", reclaimWorkspacesScript, "reclaim-test", root, strconv.FormatInt(cutoff, 10)},
+		"ws-unwritable-stamp", "ws-removable")
+	cmd := exec.Command("sh", args...) // #nosec G204 -- fixed script under test, fixture-controlled args.
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("the removal script exited %v (stderr %q)", err, stderr.String())
+	}
+
+	outcomes := map[string]string{}
+	for _, r := range matchReclaimOutcomes([]string{"ws-unwritable-stamp", "ws-removable"}, stdout.String()) {
+		outcomes[r.name] = r.outcome
+	}
+	if got := outcomes["ws-unwritable-stamp"]; got != outcomeFailed {
+		t.Errorf("outcome for the unwritable stamp = %q, want %q", got, outcomeFailed)
+	}
+	if got := outcomes["ws-removable"]; got != outcomeRemoved {
+		t.Errorf("outcome for the candidate behind it = %q, want %q", got, outcomeRemoved)
+	}
+	if stderr.String() != "" {
+		t.Errorf("the removal leaked a shell diagnostic naming a worker path: %q", stderr.String())
+	}
+	mustExist(t, blocked, "a workspace whose lease could not be probed")
+}
