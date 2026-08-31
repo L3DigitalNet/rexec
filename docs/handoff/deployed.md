@@ -33,6 +33,10 @@
 - Fleet: intentionally unchanged — all 28 adopting repos carry committed schema-1 `.rexec.toml` files reproducing their effective v0.1.3 values (deltas in EV-002).
 - Fleet (cont.): schema 1 is unchanged and `[sync] git_context` is optional, so existing configs remain valid; repos opt in individually.
 - The user-level `~/.config/rexec/config.toml` remains present but inactive.
+- FR-031 exclusion object: no worker-baseline change — an ordinary workspace-root file the existing manifest already permits.
+  - Wrapper creates it once, holds it shared for the sync/execute/`--pull` span; `reclaim`/`clean --all` take it exclusively, `clean --cache` withholds it.
+  - Race closure is conditional per workspace: closed once every touching client implements FR-031, still FR-030-exposed while a pre-v0.6.0 client shares it.
+  - A restored pre-v0.6.0 client never opens it; rollback (§12.3) gains no step, and a leftover object is inert.
 - Worker: worker (unprivileged Debian 13 on reference host) runs the v0.2 baseline additively atop the v0.1.3 toolchain; intentionally unchanged.
 - Worker (cont.): the existing baseline already supports git context (live-proven this session; worker git 2.47.3).
 - Baseline contents: pinned mise 2026.8.3, `store-v1` roots, manifest at `/opt/rexec/worker/manifest`; owning runbook in operations `.../rexec/`.

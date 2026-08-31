@@ -8,6 +8,10 @@
   - `run.go` gives each command a private `scratch/rexec-<invocation-id>` `TMPDIR` beside the mirror, refusing a symlinked or non-directory scratch parent.
   - `run.go`'s leader script also holds a shared `flock` lease on the workspace's `last-used` stamp for the command's lifetime, re-touched on `EXIT`.
   - `reclaim.go`/`manage.go` (`clean --cache`) NUL-frame worker listings, since a workspace name is untrusted input; each removal is rechecked before it runs.
+  - FR-031 exclusion object: one per workspace root, created once, held shared for every sync/execute/`--pull` span, exclusively by `reclaim`/`clean --all` while removing.
+  - Released by process exit, never an explicit unlock call; `clean --cache` withholds it, matching how it withholds the mirror.
+  - Race-closure is conditional: closed for a workspace once every touching client implements FR-031; a workspace shared with a pre-v0.6.0 client keeps the FR-030 exposure.
+  - A restored pre-v0.6.0 client never opens it; rollback (§12.3) gains no step, and a leftover object is inert.
 
 ## Package structure
 
