@@ -621,3 +621,53 @@ func TestCleanAllAtomicityHidesThePartialRemoval(t *testing.T) {
 	mustBeGone(t, f.workspace, "clean --all left the workspace behind")
 	mustExist(t, w.layout.Workspaces, "clean --all removed the workspaces root itself")
 }
+
+// #17: every clean variant other than `--all` holds the same protected span a
+// run and a sync hold, but the removals were made without ever observing that
+// hold: a clean whose holder had died went on deleting inside a workspace
+// `reclaim` was free to rename away and delete underneath it, and then exited 0.
+//
+// The loss is staged on the remote enumeration `--cache` performs, which sits
+// between the span's acquisition and the first removal, so the drain in front of
+// the removal loop is the thing under test: nothing may be removed after it, and
+// the invocation must classify as ERR-012 rather than succeed. The status is the
+// non-synchronization side of ERR-012's split, because no transfer is in flight.
+//
+// Cross-file contract with [workspaceEntriesScript]: the enumeration is the
+// remote command whose argv0 is `rexec-workspace-entries`. A renamed argv0
+// silently disarms this staging.
+func TestCleanObservesSpanLossBeforeRemoving(t *testing.T) {
+	exclusionFlock(t)
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	f := newCleanFixture(t, w)
+	stageExclusionObject(t, f.workspace)
+	stageHolderLoss(t, p)
+	// The pid-recording ssh with one addition: the enumeration also kills the
+	// recorded holder's tree and waits for the reap, so the loss is genuinely
+	// observable by the client's non-blocking drain by the time the removals
+	// would begin.
+	p.script(t, "ssh", strings.Replace(holderPidSSH(),
+		"esac\n",
+		"esac\ncase \"$rexec_last\" in\n*rexec-workspace-entries*)\n"+killHolderShell+";;\nesac\n", 1))
+
+	code := run([]string{"clean", "--cache"})
+	stdout, stderr := p.output()
+
+	if code != statusClientOrCancelled {
+		t.Fatalf("exit status = %d, want %d (stderr %q)", code, statusClientOrCancelled, stderr)
+	}
+	rec := onlyRecord(t, p)
+	if rec.Outcome != string(reasonExclusionLost) {
+		t.Errorf("outcome = %q, want %q", rec.Outcome, reasonExclusionLost)
+	}
+	if strings.Contains(stdout, "removing ") {
+		t.Errorf("a removal ran after the span was lost: %q", stdout)
+	}
+	// The sibling is exactly what `--cache` would have deleted, so its survival
+	// is the observable form of "nothing further was removed".
+	mustExist(t, f.sibling, "workspace state a clean removed after losing its span")
+	mustExist(t, f.worktree, "the mirror a clean must never remove without --cache reaching it")
+}

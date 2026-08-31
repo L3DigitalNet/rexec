@@ -1456,3 +1456,46 @@ func TestCleanAllUnreadableRootReportsFailedWithoutLeakingADiagnostic(t *testing
 	}
 	mustExist(t, workspace, "a workspace whose removal could not read the root")
 }
+
+// #17: a standalone `rexec sync` holds the same protected span a run holds, but
+// made no liveness observation at all: it printed "synchronized ..." and exited
+// 0 after its custody had died, telling the caller the mirror was ready and
+// protected while `reclaim` had been free to delete the workspace throughout the
+// transfer being reported.
+//
+// The loss is observed at the transfer boundary, so it is the `22` side of
+// ERR-012's split and classifies at statusSyncFailure exactly as run mode's
+// does. The kill rides on the transfer itself rather than on a sleep, and
+// killHolderShell returns only once the holder's tree has been reaped, which is
+// what makes the client's non-blocking drain able to see it.
+func TestSyncObservesSpanLossBeforeReportingSuccess(t *testing.T) {
+	exclusionFlock(t)
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	stageExclusionObject(t, workspaceFor(w, t))
+	stageHolderLoss(t, p)
+	p.script(t, "rsync", `#!/bin/sh
+set -u
+printf '%s\n' "$*" >> "$REXEC_TEST_RSYNC_LOG"
+`+killHolderShell+`
+exit 0
+`)
+
+	code := run([]string{"sync"})
+	stdout, stderr := p.output()
+
+	if code != statusSyncFailure {
+		t.Fatalf("exit status = %d, want %d (stderr %q)", code, statusSyncFailure, stderr)
+	}
+	rec := onlyRecord(t, p)
+	if rec.Outcome != string(reasonExclusionLost) || rec.Phase != phaseSync {
+		t.Errorf("record outcome/phase = %q/%q, want %q/%q", rec.Outcome, rec.Phase, reasonExclusionLost, phaseSync)
+	}
+	if strings.Contains(stdout, "synchronized") {
+		t.Errorf("the sync reported success after its span was lost: %q", stdout)
+	}
+	if !strings.Contains(stderr, "exclusion span was lost during "+phaseSync) {
+		t.Errorf("the diagnostic does not name the observed loss: %q", stderr)
+	}
+}

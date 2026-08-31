@@ -444,6 +444,27 @@ func cmdSyncTarget(ctx context.Context, inv targetInvocation) (int, error) {
 			}
 			return rc.fail(rec, reasonSyncFailure, fmt.Errorf("synchronization failed after %d pass(es): %w", passes, err))
 		}
+		// The same mandatory liveness observation the run path makes at this
+		// boundary, and for the same reason: a standalone sync that reported
+		// success after its hold was already observed lost would tell the caller
+		// the mirror is ready while `reclaim` was free to delete the workspace
+		// during the very transfer being reported (ERR-012, FR-031 **Protected
+		// span**). A loss observed inside synchronization is the `22` side of
+		// ERR-012's split, so it classifies through [exclusionLostStatus] exactly
+		// as run mode's does.
+		//
+		// DOCUMENTED BOUND, deliberate: the observation is taken at phase
+		// boundaries, not continuously through the transfer, so a holder that
+		// dies mid-transfer is detected at the next boundary rather than
+		// aborting rsync in flight. Only the retrieval carries an in-flight
+		// watcher ([watchSpanLoss]), which is what EC-031 requires of `--pull`
+		// and of nothing else; a mid-sync abort would mean cancelling a transfer
+		// whose partial state the next pass reconciles anyway, and the drain
+		// still guarantees the operation never REPORTS success across a loss it
+		// could have seen.
+		if loss := observeSpanLoss(span); loss.lost {
+			return failExclusionLost(rec, phaseSync, spanLostError(phaseSync, loss))
+		}
 		// `rexec sync` prepares the mirror a later `rexec --` will run against,
 		// so it must leave the Git context in the same state the run path
 		// requires; skipping it here would make the first command after a sync
@@ -461,6 +482,11 @@ func cmdSyncTarget(ctx context.Context, inv targetInvocation) (int, error) {
 				}
 				return rc.fail(rec, reasonGitContextFailure,
 					fmt.Errorf("the repository enables [sync].git_context, but the worker's Git context could not be established: %w", err))
+			}
+			// The materialization runs inside synchronization for ERR-012's
+			// split, so a loss observed at its boundary is `22` as well.
+			if loss := observeSpanLoss(span); loss.lost {
+				return failExclusionLost(rec, phaseGitContext, spanLostError(phaseGitContext, loss))
 			}
 		}
 		fmt.Printf("synchronized %s:%s in %d pass(es)\n", rc.root.Remote.Host, view.worktree, passes)
@@ -515,15 +541,21 @@ func cmdCleanTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		// skipping the span for that case instead would leave the enumeration
 		// and the removals unprotected in exactly the case a concurrent
 		// bootstrap is most likely.
+		// Declared outside the branch because every drain below observes it:
+		// `--all` takes no shared span at all, and observeSpanLoss reports a nil
+		// holder as no loss, so the removals it performs under its own exclusive
+		// custody are unaffected.
+		var span *spanHolder
 		if !inv.opts.cleanAll {
 			rec.enterPhase(phaseLayout)
-			span, spanErr := rc.acquireSpan(ctx, view.compat.Layout.Workspaces, spanPaths(view))
+			acquired, spanErr := rc.acquireSpan(ctx, view.compat.Layout.Workspaces, spanPaths(view))
 			if spanErr != nil {
 				if cancelled := rc.cancellation(ctx, rec, phaseLayout); cancelled != nil {
 					return rc.fail(rec, reasonPreCommandCancelled, cancelled)
 				}
 				return rc.fail(rec, spanFailureReason(spanErr), spanErr)
 			}
+			span = acquired
 			// Released by holder-process death alone; this defer is only the
 			// graceful path, and it deliberately outlives the removal loop
 			// below rather than ending at the enumeration.
@@ -547,6 +579,20 @@ func cmdCleanTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		}
 
 		for _, target := range targets {
+			// FR-031's mandatory liveness observation, before EVERY removal
+			// rather than once before the loop: each removal is a separate
+			// protected operation, and ERR-012 forbids continuing to mutate the
+			// workspace once the hold cannot be proven. Without it a clean whose
+			// holder had died went on deleting inside a workspace `reclaim` was
+			// free to remove and rename underneath it, and then reported success.
+			//
+			// The phase is the one the recorder is in, so a loss here classifies
+			// at [exclusionLostStatus]'s non-synchronization status: no transfer
+			// is in progress and nothing is left completion-unknown, because a
+			// removal that did run is reported by the line printed above it.
+			if loss := observeSpanLoss(span); loss.lost {
+				return failExclusionLost(rec, phaseLayout, spanLostError(phaseLayout, loss))
+			}
 			fmt.Printf("removing %s:%s\n", rc.root.Remote.Host, target)
 			// The containment root is the worker's own workspaces root, so a
 			// removal can never reach the shared tool store, the receipts, the
@@ -554,6 +600,13 @@ func cmdCleanTarget(ctx context.Context, inv targetInvocation) (int, error) {
 			if err := rc.client.RemoveUnderRoot(ctx, view.compat.Layout.Workspaces, target); err != nil {
 				return rc.fail(rec, reasonWorkerUnavailable, err)
 			}
+		}
+		// One last drain, so success is never REPORTED across a loss this client
+		// could already see: the removals above are complete, but a hold lost
+		// during the last of them leaves the caller believing a workspace it no
+		// longer had custody of was cleaned under protection.
+		if loss := observeSpanLoss(span); loss.lost {
+			return failExclusionLost(rec, phaseLayout, spanLostError(phaseLayout, loss))
 		}
 		return 0, nil
 	})
