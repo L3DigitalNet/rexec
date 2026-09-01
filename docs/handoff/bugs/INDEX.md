@@ -12,3 +12,5 @@
 | 008 | git-context-treated-rsync-refs-churn-as-fatal | Concurrent ref deletion aborted an unrelated remote gate |
 | 009 | mirror-exclude-rules-protected-content-from-delete | rsync excludes protected stale receiver content from `--delete` (#9/#10/#11) |
 | 010 | tmp-tmpfs-scratch-oom-killed-worker | `/tmp` tmpfs scratch OOM-killed worker; scratch moved to the workspace volume (#12) |
+| 011 | exec-redirection-kills-dash-uncatchably | Bare `exec N>file` kills dash before `\|\| exit N` runs; fixed with `command exec` + brace group (#17) |
+| 012 | inode-reuse-falsified-repair-oracle | ext4 inode reuse made a bare before/after inode compare a false failure; fixed with a witness hardlink (#16) |

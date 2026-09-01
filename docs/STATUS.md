@@ -2,7 +2,12 @@
 
 ## Current snapshot
 
-- `rexec` v0.5.0 is released and installed 2026-08-27; acceptance recorded in `docs/evidence/rexec-v0.5.0/release-acceptance.md`.
+- `rexec` v0.6.0 is released and installed 2026-09-01 (UTC); evidence under `docs/evidence/rexec-v0.6.0/`, `docs/handoff/deployed.md`.
+- v0.6.0 closes GitHub #16 (FR-029 Git-context dedup) and #17 (FR-031 worker-visible exclusion protocol); both issues are closed with evidence comments.
+- Tag v0.6.0 = `rev-019`, PGP-signed; release run 33466917559 (self-hosted, success); linux-amd64 asset installed on laptop, doctor ready.
+- Rollback to v0.5.0 proven live and v0.6.0 restored; worker unchanged by this release (no baseline delta).
+- Storage growth from #16 (worker filling ~9.6 GiB/day, 8.4 GiB waste) ends with this release; dedup ratios 0.59/0.39 re-measured live (355-file link-count-3 proof).
+- The operator reclaim-cadence stopgap tracked since v0.5.0 is retired; `reclaim` remains available for idle cleanup, not a required cadence.
 - Command scratch lives at `<workspace>/scratch/rexec-<invocation-id>`, fixing the `/tmp`-tmpfs OOM-kill of worker (GitHub #12; `docs/handoff/bugs/010-*.md`).
 - Released v0.5.0: `clean --cache`/`--all` reclaim a leaked scratch directory; the scratch parent is refused when symlink/non-directory.
 - Released v0.5.0: the invocation leaf is created without `-p` and torn down only when still under that parent, closing a race the command could otherwise steer.
@@ -13,7 +18,6 @@
 - `clean --all` removes the workspace directory itself (GitHub #13).
 - `rexec doctor`'s tailnet diagnosis matches the configured host through its `ssh -G`-resolved destination too.
 - That probe is bounded to 5 s with process-group cancellation and a sixth clause for a future-dated handshake.
-- Establish an operator cadence for running `rexec reclaim`; see `docs/TODO.md`.
 - Worker-side tmpfs caps for worker are tracked upstream in `private deployment record`, not in this repository.
 - All 28 fleet repositories migrated in the 2026-08-10 cutover; rollback assets retained.
 - The full CLI and failure matrix is live-verified on `rexec` (Debian 13, 40 CPUs), including provisioning, transport loss, logging, and cleanup.
@@ -35,20 +39,16 @@
 - A fleet usage review of 1,421 telemetry records and 4,468 agent invocations is published at `docs/reviews/2026-08-26-rexec-fleet-usage-review.md`.
 - The review's source defect (git-context aborting on rsync exit 24) and diagnostic gaps 1-5, 7 were fixed 2026-08-26.
 - Version-alias 8 was also fixed 2026-08-26; recs 6/13, 8's history reader, and 9-12 landed 2026-08-26 too (26 commits, `rev-285..rev-356`).
-- Spec `docs/specs/rexec-tool.md` is at revision 0.13; FR-029 (Git-context deduplication, GitHub #16, the whole of v0.6.0) is **implemented and proven**.
+- Spec `docs/specs/rexec-tool.md` is at revision 0.13; FR-029 (#16 dedup) and FR-031 (#17 exclusion protocol) are **implemented, proven, released**.
 - The spec's lifecycle sections are rebased onto the released v0.5.0 baseline; revisions 0.7 and 0.8 shipped in v0.4.0 and v0.5.0 respectively.
 - GitHub #16: the opt-in Git context stored one full object store per workspace; 31 of 49 workspaces held a byte-identical 285 MB pack (8.4 GiB for 285 MB unique data).
 - The fix hardlinks a per-common-directory context reference; a missing, partial, or concurrent reference degrades to a full copy rather than a failure.
-- FR-029 dedup live ratios and per-workspace repair are proven live (T8; `docs/evidence/rexec-v0.6.0/release-acceptance.md`, EV-001).
-- FR-029 released-client interop is reproven under the corrected EC-027 clause (T10 rerun, all seven PV-T10-\* proofs pass; EV-002, `.../released-client-interop.md`).
-- That rerun proves a released v0.5.0 client privatizes every object of the workspace it materializes, one-time, self-healing on re-materialization by v0.6.0.
-- It never retains the sharing of the workspace it materializes.
+- A released v0.5.0 client privatizes every object of the workspace it materializes, one-time, self-healing on re-materialization by v0.6.0; it never retains sharing.
 - Rollback from v0.6.0: restore the previously released binary (either direction) **and** run `rexec clean --all` in every repo declaring `[sync] git_context = true`.
-- `clean --all` is required for two measured reasons: the re-materialized workspace is privatized onto fresh inodes, holding a private copy no later operation reclaims.
-- Second reason: every workspace the restored client never re-materializes keeps its sharing behind the released per-workspace disposal wording.
-- GitHub #17 tracks the deferred worker-visible exclusion protocol that would close `reclaim`'s disclosed synchronization race; FR-029 does not require it.
-- v0.6.0 release readiness: FR-029 is release-ready; the release is pending the sibling FR-031 plan's close-out (T15 live acceptance in progress, T18 deployment close-out ahead).
-- Release execution itself remains outstanding and owner-run: no tag, build publication, install, or fleet action has been taken.
+- `clean --all` is required: the re-materialized workspace is privatized onto fresh inodes, and a never-re-materialized workspace keeps sharing behind disposal wording.
+- GitHub #17 (FR-031): the wrapper holds a worker-visible exclusion object across sync/execute/`--pull`; `reclaim`/`clean --all` take it exclusively.
+- Bug 011 (`docs/handoff/bugs/011-*.md`): a special-builtin `exec` redirection failure kills dash uncatchably; fixed at seven sites with `command exec` + brace group.
+- Bug 012 (`docs/handoff/bugs/012-*.md`): a bare inode before/after test oracle was falsified by ext4 inode reuse; fixed with a witness hardlink.
 - FR-019 through FR-027, including mirror self-healing (perishable exclusions, nested-worktree purge, bounded divergence recovery), are released in v0.4.0.
 - Issues #9 (wedged mirror), #10 (orphan misreported as local churn), and #11 (sibling worktree leaking into the mirror) are resolved and released in v0.4.0.
 - Remaining owner-decision item (fleet rollout of the new optional keys to the rest of the fleet) is tracked in `docs/TODO.md`.

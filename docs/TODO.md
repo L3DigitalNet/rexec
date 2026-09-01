@@ -30,14 +30,11 @@ Recommendations 1-5, 7, 8 (version-alias and history reader), 9-12, plus follow-
 ### From the v0.5.0 release (2026-08-27, GitHub #12-#15)
 
 - Worker-side tmpfs caps for worker depend on `private deployment record`; not resolvable in this repository.
-- Establish an operator cadence for running `rexec reclaim` (idle-workspace sweep); no schedule exists yet.
+- Operator reclaim-cadence item retired 2026-09-01: v0.6.0 (#16 dedup) ends the storage growth this stopgap covered; `reclaim` remains for idle cleanup only.
 
-### From the #16 git-context deduplication work (2026-08-31)
+### From v0.6.0 (GitHub #16, #17), released and deployed 2026-09-01
 
-FR-029 is implemented and proven for v0.6.0 (dedup live ratios, per-workspace repair, released-client interop reproven under the corrected EC-027 clause; EV-001, EV-002). Remaining:
-
-- v0.6.0 release is pending the FR-031 plan's close-out (T15 live acceptance in progress, T18 deployment close-out ahead) and the release action, owner-run.
-- GitHub #17: specify the worker-visible exclusion protocol for `reclaim` versus in-progress synchronization; six constraints are recorded on the issue.
+- Nothing outstanding: both issues are closed with evidence comments; see `docs/handoff/deployed.md` and `docs/evidence/rexec-v0.6.0/`.
 - Worker hygiene: golangci-lint's shared cache can replay another workspace's findings into a rexec Go gate; `cache clean` on the worker clears it.
 
 ## Post-review hardening (code review 2026-08-09)
