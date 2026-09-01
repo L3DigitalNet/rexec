@@ -1235,7 +1235,16 @@ lock="$1"; temp="$2"
 shift 2
 lockdir=${lock%/*}
 [ -d "$lockdir" ] || mkdir -p -- "$lockdir" || exit 6
-exec 9>"$lock" || exit 6
+# The lock descriptor is opened once and retained for the whole loop, so it
+# must be guarded: exec is a POSIX special builtin and a redirection failure on
+# it terminates a non-interactive shell before the || exit 6 can run, which
+# would hand the caller a status that is not this script's classification and
+# let the shell's own diagnostic naming the lock path escape to stderr. The
+# command prefix is XCU 2.14's exemption from that rule and still binds fd 9 in
+# THIS shell, because a brace group is not a subshell; the redirection sits on
+# the group so the open's own diagnostic is suppressed rather than racing ahead
+# of it.
+if ! { command exec 9>"$lock"; } 2>/dev/null; then exit 6; fi
 flock 9 || exit 6
 for base in "$@"; do
   case "$base" in ''|.|..|*/*) continue ;; esac

@@ -1528,3 +1528,113 @@ func TestHostedGitContextDegradesWhenTheReferenceCannotBeReproved(t *testing.T) 
 		t.Fatalf("pass sequence =\n%s\nwant\n%s", strings.Join(r.events, "\n"), strings.Join(want, "\n"))
 	}
 }
+
+// 2026-08-31 Codex verification, third pass: the two local removal call sites
+// ran after a whole rsync round trip with no adjacent containment proof, and
+// the local removal opens its destination with os.OpenRoot, which follows a
+// symlink in the ROOT NAME itself (Go 1.26, os/root.go). So a concurrent holder
+// that swapped the mirror root -- or `.git`, or `objects` -- any time after the
+// last pre-pass proof had the object-store repair, and the D-005 pre-removal,
+// delete beneath its target. os.Root confines the paths BELOW the root it was
+// handed; it says nothing about how that root was reached.
+//
+// The interval is what this pins, not the syscall-scale lstat-to-unlink
+// residual disclosed at [Syncer.verifyPassDest]: an unbounded window spanning
+// an rsync execution is attacker-schedulable, and the fix is to re-prove the
+// chain immediately before the removal rather than only before the pass.
+//
+// The swap is staged from the Run hook of the detect pass, which also returns
+// the itemized line naming the stale entry -- that is what routes control into
+// the repair removal at all. The sentinel lives where the stale path resolves
+// to AFTER the swap, so an unproved removal deletes it and a proved one cannot.
+func TestGitContextRemovalRefusesAContainmentRootSwappedAfterDetection(t *testing.T) {
+	local, _ := gitFixture(t)
+	gc, err := DiscoverGitContext(t.Context(), local)
+	if err != nil {
+		t.Fatalf("DiscoverGitContext: %v", err)
+	}
+	base := t.TempDir()
+	worktree := filepath.Join(base, "worktree")
+	external := filepath.Join(base, "outside")
+	// The swap target is shaped like an already-materialized context, so the
+	// stale path the detect pass itemizes names a real file under it.
+	externalPack := filepath.Join(external, GitContextDirName, GitContextObjectsDirName, "pack")
+	if err := os.MkdirAll(externalPack, 0o750); err != nil {
+		t.Fatalf("create %s: %v", externalPack, err)
+	}
+	sentinel := filepath.Join(externalPack, "damaged.pack")
+	writeFile(t, sentinel, "sentinel")
+	if err := os.MkdirAll(filepath.Join(worktree, GitContextDirName, GitContextObjectsDirName), 0o750); err != nil {
+		t.Fatalf("create the mirror context: %v", err)
+	}
+
+	calls := 0
+	s := &Syncer{
+		LocalRoot:      local,
+		RemoteWorktree: worktree,
+		Stderr:         io.Discard,
+		Run: func(_ context.Context, _ exec.Cmd) (string, int, error) {
+			calls++
+			if calls == 1 {
+				if err := os.RemoveAll(worktree); err != nil {
+					t.Fatalf("clear the proven root: %v", err)
+				}
+				if err := os.Symlink(external, worktree); err != nil {
+					t.Fatalf("plant the symlink: %v", err)
+				}
+				return ">f.st...... pack/damaged.pack\n", 0, nil
+			}
+			return "", 0, nil
+		},
+	}
+	if err := s.PushGitContext(t.Context(), gc, ""); err == nil {
+		t.Error("PushGitContext kept materializing into a mirror root swapped for a symlink after detection")
+	}
+	if got, err := os.ReadFile(sentinel); err != nil || string(got) != "sentinel" { // #nosec G304 -- inside the test sandbox.
+		t.Fatalf("the object-store repair deleted through the swapped root: content %q, err %v", got, err)
+	}
+}
+
+// 2026-08-31 Codex verification, third pass (advisory): the root proof inside
+// ensureLocalGitContextDest had no case of its own. Every other local
+// containment case enters through verifyPassDest, so deleting that call would
+// have left the suite green while a mirror root that was ALREADY a symlink when
+// materialization started had the context directory and its object store
+// created under the link's target -- before any pass, and therefore before any
+// per-pass proof could speak.
+func TestGitContextRefusesAMirrorRootThatIsAlreadyASymlink(t *testing.T) {
+	local, _ := gitFixture(t)
+	gc, err := DiscoverGitContext(t.Context(), local)
+	if err != nil {
+		t.Fatalf("DiscoverGitContext: %v", err)
+	}
+	base := t.TempDir()
+	worktree := filepath.Join(base, "worktree")
+	external := filepath.Join(base, "outside")
+	if err := os.MkdirAll(external, 0o750); err != nil {
+		t.Fatalf("create %s: %v", external, err)
+	}
+	if err := os.Symlink(external, worktree); err != nil {
+		t.Fatalf("plant the symlink: %v", err)
+	}
+
+	s := &Syncer{
+		LocalRoot:      local,
+		RemoteWorktree: worktree,
+		Stderr:         io.Discard,
+		Run: func(_ context.Context, _ exec.Cmd) (string, int, error) {
+			t.Error("a transfer pass ran against a mirror root that was a symlink from the start")
+			return "", 0, nil
+		},
+	}
+	if err := s.PushGitContext(t.Context(), gc, ""); err == nil {
+		t.Fatal("PushGitContext materialized a Git context under a symlinked mirror root")
+	}
+	entries, err := os.ReadDir(external)
+	if err != nil {
+		t.Fatalf("read %s: %v", external, err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("ensureLocalGitContextDest created %v beneath the symlink's target", entries)
+	}
+}

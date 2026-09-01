@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1538,4 +1539,53 @@ exit 0
 	if !strings.Contains(stderr, "exclusion span was lost during "+phaseSync) {
 		t.Errorf("the diagnostic does not name the observed loss: %q", stderr)
 	}
+}
+
+// 2026-08-31 Codex verification, third pass: reclaimScript retained the worker
+// mutation lock with a bare `exec 9>"$lock" || exit 6`. exec is a POSIX special
+// builtin, so a redirection failure on it terminates a non-interactive shell
+// outright -- the `|| exit 6` never runs, the caller reads whatever status the
+// shell died with instead of the reclaim-specific 6, and the shell's own
+// diagnostic naming the lock path escapes to stderr. Reclamation is the one
+// management command that deletes shared state, so an unclassifiable lock
+// failure is exactly the case that must stay fail-closed.
+//
+// RLIMIT_NOFILE lowered to 9 stages that deterministically: fd 9 is refused
+// while every lower descriptor the script needs is admitted. It is the same
+// classification the real window between two adjacent builtins produces.
+func TestReclaimScriptLockOpenFailureExitsSix(t *testing.T) {
+	requireShellTooling(t)
+
+	base := t.TempDir()
+	temp := filepath.Join(base, "temp")
+	orphan := filepath.Join(temp, "ws-orphan")
+	if err := os.MkdirAll(orphan, 0o750); err != nil {
+		t.Fatalf("stage the orphan: %v", err)
+	}
+	lock := filepath.Join(base, "lock", "rexec.lock")
+	if err := os.MkdirAll(filepath.Dir(lock), 0o750); err != nil {
+		t.Fatalf("stage the lock directory: %v", err)
+	}
+
+	cmd := exec.Command("sh", "-c", // #nosec G204 -- the script is the package's own constant over this test's fixture paths.
+		`ulimit -n 9 || exit 99; exec sh -c "$1" rexec-reclaim "$2" "$3" "$4"`,
+		"rexec-fd-limit", reclaimScript, lock, temp, "ws-orphan")
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("reclaim with an unopenable lock exited %v, want the classified failure (stdout %q, stderr %q)", err, stdout.String(), stderr.String())
+	}
+	if got := exitErr.ExitCode(); got != 6 {
+		t.Errorf("reclaim exit status for an unretainable lock descriptor = %d, want 6", got)
+	}
+	if stderr.String() != "" {
+		t.Errorf("the reclaim leaked a shell diagnostic naming the lock path: %q", stderr.String())
+	}
+	if strings.Contains(stdout.String(), "rexec-reclaimed") {
+		t.Errorf("reclaim removed residue without holding the mutation lock: %q", stdout.String())
+	}
+	mustExist(t, orphan, "residue whose reclamation could not take the mutation lock")
 }

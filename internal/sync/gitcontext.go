@@ -523,7 +523,7 @@ func (s *Syncer) PushGitContext(ctx context.Context, gc GitContext, reference st
 	objectSource := withTrailingSlash(filepath.Join(gc.CommonDir, GitContextObjectsDirName))
 	workspaceObjects := path.Join(dest, GitContextObjectsDirName)
 
-	linkDest := s.materializeReferenceObjects(ctx, objectSource, reference, dest)
+	linkDest := s.materializeReferenceObjects(ctx, root, objectSource, reference, dest)
 
 	if err := s.pushGitContextObjects(ctx, root, objectSource, workspaceObjects, linkDest, s.Stderr); err != nil {
 		return err
@@ -762,7 +762,7 @@ func ensureLocalGitContextDest(dest string) error {
 // links rather than transfers. It is deliberately *not* unconditional: without a
 // reference it would force a full re-transfer on every materialization, which is
 // exactly the cost degradation must not have.
-func (s *Syncer) materializeReferenceObjects(ctx context.Context, objectSource, reference, dest string) string {
+func (s *Syncer) materializeReferenceObjects(ctx context.Context, root, objectSource, reference, dest string) string {
 	if reference == "" {
 		return ""
 	}
@@ -772,7 +772,7 @@ func (s *Syncer) materializeReferenceObjects(ctx context.Context, objectSource, 
 			"reference", referenceObjects, "error", err)
 		return ""
 	}
-	if err := s.removeGitContextEntries(ctx, dest, []string{GitContextObjectsDirName}); err != nil {
+	if err := s.removeGitContextEntries(ctx, root, dest, []string{GitContextObjectsDirName}); err != nil {
 		slog.Info("git context objects could not be cleared for re-linking; materializing a private object store",
 			"dest", dest, "error", err)
 		return ""
@@ -819,7 +819,7 @@ func (s *Syncer) pushGitContextObjects(ctx context.Context, root, objectSource, 
 		return err
 	}
 	if stale := gitContextRepairPaths(itemized); len(stale) > 0 {
-		if err := s.removeGitContextEntries(ctx, dest, stale); err != nil {
+		if err := s.removeGitContextEntries(ctx, root, dest, stale); err != nil {
 			return fmt.Errorf("sync: repair the Git context object store at %s: %w", dest, err)
 		}
 	}
@@ -844,11 +844,16 @@ func (s *Syncer) pushGitContextObjects(ctx context.Context, root, objectSource, 
 // validation for every path, and, in local mode, an [os.Root] so the kernel
 // refuses a symlinked component rather than following it out of the store.
 //
+// containment is the root the pass itself is contained by (the mirror worktree,
+// or the context reference), and root is the removal's own anchor below it. The
+// two are separate arguments because [os.Root] cannot vouch for the chain that
+// reaches its root; see the proof adjacent to the open below.
+//
 // The list is not bounded by count. Every path in it comes from rsync's own
 // itemization of this destination against its source, and a large list means a
 // badly damaged object store, which is exactly the case that must still be
 // repaired; refusing there would leave the damage in place.
-func (s *Syncer) removeGitContextEntries(ctx context.Context, root string, rels []string) error {
+func (s *Syncer) removeGitContextEntries(ctx context.Context, containment, root string, rels []string) error {
 	if len(rels) == 0 {
 		return nil
 	}
@@ -862,6 +867,25 @@ func (s *Syncer) removeGitContextEntries(ctx context.Context, root string, rels 
 	}
 	if s.Host != "" {
 		return errors.New("sync: no removal hook for a hosted worker")
+	}
+	// Re-proved HERE, adjacent to the open, and not merely by the caller's
+	// pre-pass check: every path into this function crosses at least one rsync
+	// execution, so a proof taken before that pass leaves an unbounded window a
+	// concurrent holder can schedule into. [os.OpenRoot] confines the paths
+	// resolved BELOW the root it is handed and says nothing about how that root
+	// was reached -- Go 1.26 documents that it follows a symlink in the root
+	// name itself -- so a `.git`, an `objects`, or the mirror root swapped after
+	// the pass would have the removals below delete beneath the link's target
+	// (2026-08-31 Codex verification, third pass). The hosted branch above needs
+	// no equivalent because remote.Client's removal re-proves containment per
+	// target inside its own round trip (removeManyUnderContainedRootLoop in
+	// internal/remote/ops.go); this is the local half of that guarantee.
+	//
+	// The syscall-scale residual between this lstat chain and the open below is
+	// the accepted one disclosed at [Syncer.verifyPassDest]; only the unbounded
+	// interval is closed here.
+	if err := s.verifyPassDest(ctx, containment, root); err != nil {
+		return err
 	}
 	osRoot, err := os.OpenRoot(root)
 	if err != nil {
