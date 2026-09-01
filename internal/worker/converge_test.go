@@ -2,8 +2,10 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -773,5 +775,46 @@ func TestProbeRejectsIncompleteBaseline(t *testing.T) {
 				t.Fatalf("reason = %q (err=%v)", got, err)
 			}
 		})
+	}
+}
+
+// TestConvergeLockOpenFailureIsClassified pins the guarded retained lock open:
+// when descriptor 9 cannot be opened at all, the transaction must report the
+// protocol's own lock_error classification on stdout and exit 6, not die on the
+// special-builtin redirection failure and leak the shell's diagnostic naming
+// the lock path.
+func TestConvergeLockOpenFailureIsClassified(t *testing.T) {
+	base := t.TempDir()
+	lock := filepath.Join(base, "lockdir", "converge.lock")
+	if err := os.MkdirAll(filepath.Dir(lock), 0o750); err != nil {
+		t.Fatalf("stage the lock directory: %v", err)
+	}
+	tools := filepath.Join(base, "tools")
+	receipts := filepath.Join(base, "receipts")
+	tmp := filepath.Join(base, "tmp")
+	cache := filepath.Join(base, "cache")
+
+	cmd := osexec.Command("sh", "-c", // #nosec G204 -- the script is the package's own constant over this test's fixture paths.
+		`ulimit -n 9 || exit 99; exec sh -c "$1" rexec-converge "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" "${12}" "${13}"`,
+		"rexec-fd-limit", convergeScript,
+		lock, tools, receipts, tmp, cache, "dg-test",
+		"30", "5", "1", "0", "key-test", "1.0.0")
+	cmd.Stdin = strings.NewReader("aGVsbG8=\n")
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+
+	var exitErr *osexec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("converge with an unopenable lock exited %v, want the classified failure (stdout %q, stderr %q)", err, stdout.String(), stderr.String())
+	}
+	if got := exitErr.ExitCode(); got != 6 {
+		t.Errorf("converge exit status for an unretainable lock descriptor = %d, want 6", got)
+	}
+	if !strings.Contains(stdout.String(), "rexec-status lock_error") {
+		t.Errorf("converge did not classify the lock failure on its own protocol stream: %q", stdout.String())
+	}
+	if stderr.String() != "" {
+		t.Errorf("the converge leaked a shell diagnostic naming the lock path: %q", stderr.String())
 	}
 }

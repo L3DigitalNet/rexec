@@ -334,7 +334,11 @@ IFS= read -r cfg64 || fail protocol_error 7
 [ -n "$cfg64" ] || fail protocol_error 7
 
 mkdir -p -- "$tools" "$receipts" "$tmp" "$cache" || fail install_failed 4
-exec 9>"$lock" || fail lock_error 6
+# exec is a special builtin, so a bare failed redirection kills a POSIX shell
+# before || can classify it. The command prefix strips that fatality (XCU 2.14)
+# while the brace group -- not a subshell -- keeps fd 9 bound in this shell; the
+# suppression sits on the group so the lock path never leaks to stderr.
+if ! { command exec 9>"$lock"; } 2>/dev/null; then fail lock_error 6; fi
 printf 'rexec-lock waiting\n'
 flock 9 || fail lock_error 6
 printf 'rexec-lock acquired\n'
