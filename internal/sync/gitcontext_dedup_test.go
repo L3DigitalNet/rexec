@@ -749,8 +749,27 @@ func TestIntegrationDedupDegradedReferenceStillMaterializes(t *testing.T) {
 				want := digest(readBytes(t, sourcePath))
 				wantMode := statEntry(t, sourcePath).mode
 
+				// The witness hardlink pins the damaged inode for the whole
+				// case. Without it, unlink-and-recreate frees the inode
+				// before rsync writes the replacement, and a filesystem that
+				// reuses freed inode numbers (ext4 on the release runner)
+				// hands the new entry the old number — a correct repair then
+				// fails a bare inode comparison. Pinned, an equal inode can
+				// only mean a genuine in-place write, and the witness also
+				// proves the repair never reached through the old inode.
+				witness := filepath.Join(f.root, "witness-"+strings.ReplaceAll(tc.name, " ", "-"))
+				if err := os.Link(path, witness); err != nil {
+					t.Fatalf("pin %s with a witness link: %v", path, err)
+				}
 				before := statEntry(t, path)
 				tc.damage(t, path)
+				damagedMode := statEntry(t, path).mode
+				// Mode damage can leave the inode unreadable; the content
+				// half of the witness proof only applies where it can read.
+				var damaged string
+				if damagedMode&0o400 != 0 {
+					damaged = digest(readBytes(t, path))
+				}
 
 				m := f.mustPush(t, ws, "")
 				if got := m.linkDests(); len(got) != 0 {
@@ -759,6 +778,18 @@ func TestIntegrationDedupDegradedReferenceStillMaterializes(t *testing.T) {
 				after := statEntry(t, path)
 				if after.ino == before.ino {
 					t.Errorf("%s was repaired in place on inode %d; the entry must be unlinked and re-created", rel, after.ino)
+				}
+				witnessAfter := statEntry(t, witness)
+				if witnessAfter.ino != before.ino {
+					t.Fatalf("the witness link moved from inode %d to %d; the pin is broken and the case proves nothing", before.ino, witnessAfter.ino)
+				}
+				if damaged != "" {
+					if got := digest(readBytes(t, witness)); got != damaged {
+						t.Errorf("the repair wrote through the damaged inode: the witness digest changed from the staged damage")
+					}
+				}
+				if witnessAfter.mode != damagedMode {
+					t.Errorf("the repair changed the damaged inode's mode to %04o; it must leave the old inode untouched", witnessAfter.mode)
 				}
 				if after.mode != wantMode {
 					t.Errorf("%s has mode %04o, want the source mode %04o", rel, after.mode, wantMode)
