@@ -146,7 +146,7 @@ Per-path `du -sk`: `10647`, `10647`, `10647` — each store is a complete object
 | Dedup-off (v0.5.0), T8.2           | 2 workspaces             | 21294 (= 2 × 10647) |
 | Dedup-on (candidate), T8.4         | 2 workspaces + reference | 12610               |
 
-Ratio: `12610 / 21294` = **0.59** for two workspaces; against the three complete stores the enabled run presents (`3 × 10647` = `31941` if unshared) it is **0.39**. The residual `1964` KiB above one store is **directory metadata, not object data**, and is measured rather than assumed: every regular file in all three stores has a link count above 1, and the second and third stores add exactly `982` KiB each.
+Ratio: `12610 / 21294` = **0.59** for two workspaces; against the three complete stores the enabled run presents (`3 × 10647` = `31941` if unshared) it is **0.39**. The residual `1963` KiB above one store (the per-path subtotals sum to `12611`; `du -c` reports `12610` because its grand total re-rounds the block sum once rather than summing the already-rounded subtotals) is **directory metadata, not object data**, and is measured rather than assumed: every regular file in all three stores has a link count above 1, and the second and third stores add exactly `982` KiB each.
 
 ```text
 $ (from H) for p in <ON_A> <ON_B> <REF>; do find $p -type f -links 1 …; done
