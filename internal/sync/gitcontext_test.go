@@ -1279,6 +1279,172 @@ func TestGitContextRefusesADestinationSwappedBetweenPasses(t *testing.T) {
 	}
 }
 
+// 2026-08-31 Codex verification, F5: the host-less per-pass proof accepts and
+// refuses exactly what the hosted script (verifyContainedPathScript in
+// internal/remote/ops.go) accepts and refuses, so the mode a caller happens to
+// run in never decides whether an escape is caught.
+//
+// The two cases the released walk missed are the last two here. It only ever
+// lstat'd root-plus-a-component, so a RemoteWorktree replaced by a symlink was
+// followed by every test it ran; and it accepted any existing component that was
+// not a symlink, so a plain file at the terminal destination was handed to rsync
+// as a directory.
+func TestVerifyPassDestMatchesTheHostedContainmentRules(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	external := filepath.Join(base, "outside")
+	if err := os.MkdirAll(filepath.Join(external, "objects"), 0o750); err != nil {
+		t.Fatalf("create %s: %v", external, err)
+	}
+
+	newRoot := func(t *testing.T) string {
+		t.Helper()
+		root := filepath.Join(t.TempDir(), "worktree")
+		if err := os.MkdirAll(filepath.Join(root, GitContextDirName), 0o750); err != nil {
+			t.Fatalf("create %s: %v", root, err)
+		}
+		return root
+	}
+
+	cases := map[string]struct {
+		stage    func(t *testing.T, root string) string
+		accepted bool
+	}{
+		"an absent destination is accepted, because the D-005 pre-removal makes absence ordinary": {
+			stage: func(_ *testing.T, root string) string {
+				return filepath.Join(root, GitContextDirName, GitContextObjectsDirName)
+			},
+			accepted: true,
+		},
+		"an honest directory is accepted": {
+			stage: func(t *testing.T, root string) string {
+				t.Helper()
+				dest := filepath.Join(root, GitContextDirName, GitContextObjectsDirName)
+				if err := os.MkdirAll(dest, 0o750); err != nil {
+					t.Fatalf("create %s: %v", dest, err)
+				}
+				return dest
+			},
+			accepted: true,
+		},
+		"a symlinked component is refused": {
+			stage: func(t *testing.T, root string) string {
+				t.Helper()
+				dest := filepath.Join(root, GitContextDirName)
+				if err := os.RemoveAll(dest); err != nil {
+					t.Fatalf("clear %s: %v", dest, err)
+				}
+				if err := os.Symlink(external, dest); err != nil {
+					t.Fatalf("plant the symlink: %v", err)
+				}
+				return filepath.Join(dest, GitContextObjectsDirName)
+			},
+		},
+		"a symlinked containment root is refused": {
+			stage: func(t *testing.T, root string) string {
+				t.Helper()
+				if err := os.RemoveAll(root); err != nil {
+					t.Fatalf("clear %s: %v", root, err)
+				}
+				if err := os.Symlink(external, root); err != nil {
+					t.Fatalf("plant the symlink: %v", err)
+				}
+				return filepath.Join(root, GitContextDirName)
+			},
+		},
+		"a missing containment root is refused": {
+			stage: func(t *testing.T, root string) string {
+				t.Helper()
+				if err := os.RemoveAll(root); err != nil {
+					t.Fatalf("clear %s: %v", root, err)
+				}
+				return filepath.Join(root, GitContextDirName)
+			},
+		},
+		"a non-directory terminal destination is refused": {
+			stage: func(t *testing.T, root string) string {
+				t.Helper()
+				dest := filepath.Join(root, GitContextDirName)
+				if err := os.RemoveAll(dest); err != nil {
+					t.Fatalf("clear %s: %v", dest, err)
+				}
+				writeFile(t, dest, "not a directory")
+				return dest
+			},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := newRoot(t)
+			dest := tc.stage(t, root)
+			err := (&Syncer{RemoteWorktree: root}).verifyPassDest(t.Context(), root, dest)
+			if tc.accepted && err != nil {
+				t.Fatalf("verifyPassDest(%q) = %v, want acceptance", dest, err)
+			}
+			if !tc.accepted && err == nil {
+				t.Fatalf("verifyPassDest(%q) accepted a destination the hosted proof refuses", dest)
+			}
+		})
+	}
+}
+
+// 2026-08-31 Codex verification, F5: the containment ROOT is re-proved per pass
+// too, so a RemoteWorktree replaced by a symlink mid-materialization stops the
+// transfer instead of being followed by every component test below it.
+//
+// This is the root's half of TestGitContextRefusesADestinationSwappedBetweenPasses
+// and is staged the same way, from the Run hook, which is the one point inside
+// materialization a test can reach between two passes.
+func TestGitContextRefusesAContainmentRootSwappedBetweenPasses(t *testing.T) {
+	local, _ := gitFixture(t)
+	gc, err := DiscoverGitContext(t.Context(), local)
+	if err != nil {
+		t.Fatalf("DiscoverGitContext: %v", err)
+	}
+	base := t.TempDir()
+	worktree := filepath.Join(base, "worktree")
+	external := filepath.Join(base, "outside")
+	if err := os.MkdirAll(external, 0o750); err != nil {
+		t.Fatalf("create %s: %v", external, err)
+	}
+	sentinel := filepath.Join(external, "must-survive")
+	writeFile(t, sentinel, "sentinel")
+	if err := os.MkdirAll(worktree, 0o750); err != nil {
+		t.Fatalf("create %s: %v", worktree, err)
+	}
+
+	calls := 0
+	s := &Syncer{
+		LocalRoot:      local,
+		RemoteWorktree: worktree,
+		Stderr:         io.Discard,
+		Run: func(_ context.Context, _ exec.Cmd) (string, int, error) {
+			calls++
+			if calls == 1 {
+				if err := os.RemoveAll(worktree); err != nil {
+					t.Fatalf("clear the proven root: %v", err)
+				}
+				if err := os.Symlink(external, worktree); err != nil {
+					t.Fatalf("plant the symlink: %v", err)
+				}
+			}
+			return "", 0, nil
+		},
+	}
+	if err := s.PushGitContext(t.Context(), gc, ""); err == nil {
+		t.Error("PushGitContext kept transferring into a mirror root swapped for a symlink mid-materialization")
+	}
+	if entries, err := os.ReadDir(external); err != nil || len(entries) != 1 {
+		t.Fatalf("the external target was written into: entries %v, err %v", entries, err)
+	}
+	if got, err := os.ReadFile(sentinel); err != nil || string(got) != "sentinel" { // #nosec G304 -- inside the test sandbox.
+		t.Fatalf("the external target was reached: content %q, err %v", got, err)
+	}
+}
+
 // PV-T3-013 (2026-08-31 Codex re-review, finding 1, hosted half): a hosted
 // materialization consults [Syncer.VerifyRemotePath] adjacent to every pass, so
 // a destination swapped after the caller's pre-transfer proof is refused

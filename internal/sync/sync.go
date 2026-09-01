@@ -216,11 +216,12 @@ type Syncer struct {
 	// start.
 	RemoveRemote func(ctx context.Context, root string, rels []string) error
 
-	// VerifyRemotePath re-proves, in one round trip, that no component from
-	// root down to target has become a symlink or a non-directory since the
-	// caller's pre-transfer proof. It must ACCEPT a missing component: the
-	// D-005 pre-removal deletes the object store immediately before the pass
-	// that re-creates it. cmd/rexec wires it to
+	// VerifyRemotePath re-proves, in one round trip, that neither root itself
+	// nor any component from root down to target has become a symlink or a
+	// non-directory since the caller's pre-transfer proof. It must ACCEPT a
+	// missing component below the root — the D-005 pre-removal deletes the
+	// object store immediately before the pass that re-creates it — and must
+	// refuse a missing root. cmd/rexec wires it to
 	// remote.Client.VerifyContainedPath; it is a separate hook from
 	// RemoveRemote because a probe implemented by removal would make a broken
 	// removal hook fail a materialization that must degrade instead, and

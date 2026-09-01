@@ -1689,6 +1689,57 @@ func TestReclaimUnwritableStampFailsOneCandidateWithoutLeakingADiagnostic(t *tes
 	mustExist(t, blocked, "a workspace whose lease could not be probed")
 }
 
+// 2026-08-31 Codex verification, F6: remove_unprotected's arbitration
+// descriptor had the same shape the stamp lease below had before it was fixed --
+// a subshell probe of the root followed by a separate bare `exec 6<"$root"`. The
+// retained open was the unguarded one, so a root whose openability changed
+// between the two killed the shell driving the WHOLE candidate list: every
+// remaining candidate went unclassified and the open's diagnostic corrupted the
+// NUL-framed stream.
+//
+// RLIMIT_NOFILE is lowered to 6 to refuse exactly fd 6 while admitting every
+// earlier descriptor, because the window between two adjacent shell builtins
+// cannot be forced from outside the process. The workspace carries no exclusion
+// object, which is what routes the removal into the objectless custody; the
+// second candidate holds the containment, since the loop must still classify it.
+func TestReclaimRetainedRootOpenFailureClassifiesTheCandidate(t *testing.T) {
+	requireShellTooling(t)
+
+	root := t.TempDir()
+	const base = "ws-root-open-fails"
+	dir := stageExclusionWorkspace(t, root, base, nil)
+	stageExclusionWorkspace(t, root, "ws-after", nil)
+
+	cmd := exec.Command("sh", "-c", // #nosec G204 -- the script is a package constant and every operand is this test's own fixture path.
+		`ulimit -n 6 || exit 99; exec sh -c "$1" reclaim-test "$2" "$3" "$4" "$5"`,
+		"rexec-fd-limit", reclaimWorkspacesScript, root, reclaimCutoff1h(), base, "ws-after")
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("the removal script did not survive an unopenable root: %v (stdout %q, stderr %q)", err, stdout.String(), stderr.String())
+	}
+
+	outcomes := map[string]string{}
+	for _, r := range matchReclaimOutcomes([]string{base, "ws-after"}, stdout.String()) {
+		outcomes[r.name] = r.outcome
+	}
+	if got := outcomes[base]; got != outcomeFailed {
+		t.Errorf("outcome for the unretainable root descriptor = %q, want %q", got, outcomeFailed)
+	}
+	if outcomes["ws-after"] == "" {
+		t.Errorf("the candidate behind it went unclassified: the loop did not survive (stdout %q)", stdout.String())
+	}
+	mustExist(t, dir, "a workspace whose arbitration descriptor could not be retained")
+	if stderr.String() != "" {
+		t.Errorf("the removal leaked a shell diagnostic naming the workspaces root: %q", stderr.String())
+	}
+	for _, raw := range []string{"Bad file descriptor", "Too many open files", "Permission denied"} {
+		if strings.Contains(stdout.String(), raw) {
+			t.Errorf("the shell's own redirection diagnostic escaped into the NUL-framed stream: %q", stdout.String())
+		}
+	}
+}
+
 // M12, #17: the removal script probed the stamp in a subshell and then opened
 // the lease it retains with a bare `exec 8>>"$stamp"`. That second open is a
 // special-builtin redirection, so a stamp that became unopenable between the

@@ -198,11 +198,14 @@ func ExclusionObjectPath(workspace string) string {
 //	    Classifies and opens the object, leaving fd 7 open read-only on a
 //	    verified descriptor with NO lock taken. Returns 0 on success and 1 for a
 //	    containment rejection the caller must classify, an expired probe
-//	    included. An expiry of the deadline on the ACQUIRING open or the
-//	    verification instead *exits* the calling process with REJECT_STATUS:
-//	    that expiry arrives as a signal while the process is blocked in the
-//	    open, and a trap that merely returned would resume the blocked open, so
-//	    exiting is the only unwind. A caller that must survive a rejection (a
+//	    included, and equally an acquiring open that failed outright. An expiry
+//	    of the deadline during the VERIFICATION instead *exits* the calling
+//	    process with REJECT_STATUS: that expiry arrives as a signal while the
+//	    process is mid-verification, where there is no branch to take it, so
+//	    exiting is the only unwind. An expiry during the acquiring open itself
+//	    may take either route -- the trap, or the open's own guard returning 1
+//	    -- and the routes converge because every caller here turns that 1 into
+//	    the same REJECT_STATUS. A caller that must survive a rejection (a
 //	    removal iterating over candidates) therefore calls this in a subshell,
 //	    and gets that status as the subshell's own: the watchdog signals the
 //	    process that armed the trap, never the shell that invoked it.
@@ -379,14 +382,32 @@ rexec_exclusion_open() {
     trap - ALRM
     return 1
   fi
-  # This one open is deliberately NOT wrapped in command, unlike the retained
-  # opens in bootstrap_hold and in the two removal wrappers: it is the open the
-  # armed ALRM watchdog must be able to interrupt, and its failure classification
-  # is owned by that trap's unwind (exit "$rexec_reject"). Making the failure
-  # ordinary would put the trap and a || branch in a race to classify the same
-  # interrupted open, which is exactly the deadline behavior
-  # TestExclusionContainmentIsLstatFirstAndLocksOutsideTheDeadline pins.
-  exec 7<"$rexec_object"
+  # The acquiring open is guarded like every other retained open in this
+  # protocol, and for the same reason: the probe above ran in a separate process,
+  # so an object whose openability changed between the probe and this open --
+  # unlinked, chmod'd, or replaced -- would fail HERE, and a bare special builtin
+  # whose redirection fails kills this shell with status 1 before any trap runs.
+  # That status is no party's rejection convention, which is the "unusable, never
+  # unremovable" outcome FR-031 Containment and D-009 forbid (2026-08-31 Codex
+  # verification, F6). command exec is XCU 2.14's exemption from the fatal
+  # redirection rule and still binds fd 7 in this shell, and the 2>/dev/null sits
+  # on the brace group rather than on the redirection so the diagnostic naming the
+  # object cannot escape ahead of it.
+  #
+  # The guard does NOT usurp the deadline, and the two classifications converge
+  # by construction rather than by racing. A watchdog ALRM that arrives while
+  # this open blocks interrupts it, so either the pending trap runs first and
+  # exits "$rexec_reject", or this branch runs first and returns 1 -- and every
+  # caller of these rules turns that 1 into the same reject status it passed
+  # here, so the observable outcome is identical either way. What the trap is
+  # still load-bearing for is the verification below, which is not a redirection
+  # and has no branch of its own; that is the case
+  # TestExclusionDeadlineExpiryUnwindsTheProcessThatArmedTheTrap pins.
+  if ! { command exec 7<"$rexec_object"; } 2>/dev/null; then
+    kill "$rexec_guard" 2>/dev/null
+    trap - ALRM
+    return 1
+  fi
   # Descriptor verification, proved on the descriptor rather than on the name: a
   # symlink planted or exchanged around the open leaves the descriptor resolving
   # somewhere other than the canonical workspace path, which no check on the

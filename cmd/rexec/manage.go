@@ -735,17 +735,25 @@ remove_locked() {
 # caller discards its earlier observation and returns to the object-bearing
 # path. Nothing is ever created at the object's path here.
 remove_unprotected() {
-  # The readability probe is a subshell for the reason bootstrap_hold's is (see
-  # remote.ExclusionShellFunctions): a redirection failure on a special builtin
-  # kills the shell it runs in, and this function already runs in a
-  # subshell whose status the caller reads as a custody signal -- a bare 1 is
-  # neither 66 nor 67, so the loop breaks having printed no outcome token at
-  # all and the client cannot classify the removal.
-  if [ ! -d "$root" ] || ! ( exec 3<"$root" ) 2>/dev/null; then
+  # The arbitration descriptor is opened ONCE, guarded, and retained. A
+  # redirection failure on the special builtin exec kills the shell it runs in,
+  # and this function already runs in a subshell whose status the caller reads as
+  # a custody signal -- a bare 1 is neither 66 nor 67, so the caller stops having
+  # printed no outcome at all and cannot classify the removal. command is XCU
+  # 2.14's exemption from that rule and still binds fd 6 in THIS shell (a brace
+  # group is not a subshell), and the 2>/dev/null is on the group because
+  # redirections apply left to right and the open's own diagnostic would
+  # otherwise escape ahead of it.
+  #
+  # Probing in a subshell and then opening fd 6 bare, which is what the released
+  # form did, left the retained open unguarded: a root whose accessibility
+  # changed between the two opens still killed this shell (2026-08-31 Codex
+  # verification, F6). The [ -d ] test stays because it classifies a
+  # non-directory root, which an open would happily accept.
+  if [ ! -d "$root" ] || ! { command exec 6<"$root"; } 2>/dev/null; then
     printf 'failed\n'
     exit 0
   fi
-  exec 6<"$root"
   if ! flock -x 6; then
     printf 'failed\n'
     exit 0

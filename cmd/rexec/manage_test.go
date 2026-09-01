@@ -1457,6 +1457,46 @@ func TestCleanAllUnreadableRootReportsFailedWithoutLeakingADiagnostic(t *testing
 	mustExist(t, workspace, "a workspace whose removal could not read the root")
 }
 
+// 2026-08-31 Codex verification, F6: remove_unprotected probed the workspaces
+// root in a subshell and then retained the arbitration descriptor through a
+// separate bare `exec 6<"$root"`. That second open is the one that matters, and
+// it was unguarded: a root whose openability changed between the two opens
+// killed the shell on a special-builtin redirection, so the client read a bare
+// status that is neither 66 nor 67 with no outcome line printed, and the open's
+// diagnostic naming the workspaces root reached its stderr.
+//
+// RLIMIT_NOFILE lowered to 6 stages that divergence deterministically -- fd 6 is
+// refused while every earlier descriptor the script opens is admitted -- because
+// the real window between two adjacent shell builtins cannot be forced from
+// outside the process. What the case pins is the classification, which is the
+// same one the window produces.
+func TestCleanAllRetainedRootOpenFailureReportsFailed(t *testing.T) {
+	requireCustodyTooling(t)
+
+	root := t.TempDir()
+	workspace := filepath.Join(root, "ws-objectless")
+	if err := os.MkdirAll(filepath.Join(workspace, "worktree"), 0o750); err != nil {
+		t.Fatalf("stage the workspace: %v", err)
+	}
+
+	cmd := exec.Command("sh", "-c", // #nosec G204 -- the script is the package's own constant over this test's fixture paths.
+		`ulimit -n 6 || exit 99; exec sh -c "$1" rexec-clean-workspace "$2" "$3"`,
+		"rexec-fd-limit", cleanWorkspaceScript, root, "ws-objectless")
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("the removal script did not survive an unopenable root: %v (stdout %q, stderr %q)", err, stdout.String(), stderr.String())
+	}
+
+	if got := strings.TrimSpace(stdout.String()); got != outcomeFailed {
+		t.Errorf("clean --all outcome for an unretainable root descriptor = %q, want %q", got, outcomeFailed)
+	}
+	if stderr.String() != "" {
+		t.Errorf("the removal leaked a shell diagnostic naming the workspaces root: %q", stderr.String())
+	}
+	mustExist(t, workspace, "a workspace whose arbitration descriptor could not be retained")
+}
+
 // #17: a standalone `rexec sync` holds the same protected span a run holds, but
 // made no liveness observation at all: it printed "synchronized ..." and exited
 // 0 after its custody had died, telling the caller the mirror was ready and

@@ -577,7 +577,15 @@ func runAcquisitionSnippet(t *testing.T, body string, args ...string) (stdout, s
 // distinction the deadline cases assert.
 func runAcquisitionSnippetWithPath(t *testing.T, stubDir, body string, args ...string) (stdout, stderr string, status int) {
 	t.Helper()
-	script := ExclusionShellFunctions + "\n" + body
+	return runAcquisitionSnippetWithFunctions(t, stubDir, ExclusionShellFunctions, body, args...)
+}
+
+// runAcquisitionSnippetWithFunctions is the same runner over a caller-supplied
+// rule set, so a case can run a deliberate MUTANT of the shipped functions --
+// see acquiringOpenReachedDirectly for why one case must.
+func runAcquisitionSnippetWithFunctions(t *testing.T, stubDir, functions, body string, args ...string) (stdout, stderr string, status int) {
+	t.Helper()
+	script := functions + "\n" + body
 	cmd := exec.Command("sh", "-c", script, "rexec-acquisition-case") // #nosec G304,G204 -- the script is this package's own text and every operand is a test-sandbox path.
 	cmd.Args = append(cmd.Args, args...)
 	if stubDir != "" {
@@ -693,30 +701,36 @@ func TestExclusionHolderReportsUnusableForAnUnreadableObject(t *testing.T) {
 	}
 }
 
-// acquiringOpenGuard returns the statement that guards the acquiring open,
-// taken from the emitted text rather than restated here: located structurally
-// as the conditional immediately preceding `exec 7<"$rexec_object"`, so a
-// future editor who reshapes the guard gets this case's verdict on the new
-// shape instead of on a stale copy of the old one.
+// acquiringOpenLine returns the index of the emitted statement that performs the
+// acquiring open, so the cases below assert against the shipped text rather than
+// against a copy of it that an editor can leave stale.
+func acquiringOpenLine(t *testing.T, lines []string) int {
+	t.Helper()
+	for i, line := range lines {
+		if strings.Contains(line, `exec 7<"$rexec_object"`) {
+			return i
+		}
+	}
+	t.Fatal("the emitted script contains no acquiring open")
+	return -1
+}
+
+// acquiringOpenGuard returns the BOUNDED probe that precedes the acquiring open:
+// located structurally as the nearest conditional above the open's own line, so
+// a future editor who reshapes it gets this case's verdict on the new shape.
+//
+// The open's own guard (`command exec`, which classifies an immediate failure)
+// is deliberately skipped by starting the search one line above it: what the
+// caller of this helper times is the bound, and only the probe carries one.
 func acquiringOpenGuard(t *testing.T) string {
 	t.Helper()
 	lines := strings.Split(ExclusionShellFunctions, "\n")
-	open := -1
-	for i, line := range lines {
-		if strings.TrimSpace(line) == `exec 7<"$rexec_object"` {
-			open = i
-			break
-		}
-	}
-	if open < 0 {
-		t.Fatal("the emitted script contains no acquiring open")
-	}
-	for i := open; i >= 0; i-- {
+	for i := acquiringOpenLine(t, lines) - 1; i >= 0; i-- {
 		if strings.HasPrefix(strings.TrimSpace(lines[i]), "if ! ") {
 			return lines[i]
 		}
 	}
-	t.Fatal("the acquiring open is not guarded by a conditional")
+	t.Fatal("the acquiring open is not preceded by a bounded probe")
 	return ""
 }
 
@@ -783,6 +797,127 @@ func TestExclusionAcquiringOpenGuardIsBoundedWithoutTheWatchdog(t *testing.T) {
 	if elapsed > deadline+5*time.Second {
 		t.Fatalf("the guard returned after %v, want its own %v deadline", elapsed, deadline)
 	}
+}
+
+// dropShellBlock returns text with the `if` block whose header contains marker
+// removed, matched by its own indentation so a nested block cannot end it early.
+// It is the mutation primitive the case below needs and nothing more.
+func dropShellBlock(t *testing.T, text, marker string) string {
+	t.Helper()
+	lines := strings.Split(text, "\n")
+	start := -1
+	for i, line := range lines {
+		if strings.Contains(line, marker) {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		t.Fatalf("the emitted script contains no line matching %q", marker)
+	}
+	indent := lines[start][:len(lines[start])-len(strings.TrimLeft(lines[start], " "))]
+	for i := start + 1; i < len(lines); i++ {
+		if lines[i] == indent+"fi" {
+			return strings.Join(append(append([]string{}, lines[:start]...), lines[i+1:]...), "\n")
+		}
+	}
+	t.Fatalf("the block matching %q is never closed", marker)
+	return ""
+}
+
+// acquiringOpenReachedDirectly returns [ExclusionShellFunctions] with both
+// classifications that stand in front of the acquiring open removed -- the lstat
+// and the bounded probe -- so that the open itself runs on a path whose open
+// fails immediately.
+//
+// Why a mutant rather than a fixture, for the same reason lstatlessOpen in
+// cmd/rexec is one: the shipped rules run no PATH-resolvable command between the
+// probe and the open, so nothing can revoke the object in that window on demand,
+// and any "unlink it now" attempt would be a race whose losing side is silent.
+// The state under test -- the acquiring open failing after the probe accepted
+// the path, which is exactly what an unlink or chmod between them produces -- is
+// what this mutant reaches deterministically.
+func acquiringOpenReachedDirectly(t *testing.T) string {
+	t.Helper()
+	functions := dropShellBlock(t, ExclusionShellFunctions, `[ -L "$rexec_object" ] || [ ! -f "$rexec_object" ]`)
+	return dropShellBlock(t, functions, "rexec-exclusion-probe")
+}
+
+// 2026-08-31 Codex verification, F6: an acquiring open that fails outright is a
+// classified containment rejection for every party, not a dead shell.
+//
+// The released form left this open as a bare special builtin, whose failed
+// redirection kills a non-interactive shell with a bare status before any trap
+// runs -- so an object unlinked or chmod'd between the probe and the open
+// escaped the protocol's own rejection statuses entirely, and an exclusive
+// remover that saw it reported the workspace failed forever ("unusable, never
+// unremovable", FR-031 Containment and D-009).
+func TestExclusionAcquiringOpenFailureIsAClassifiedRejection(t *testing.T) {
+	requireWorkerTools(t)
+
+	deadline := strconv.Itoa(int(ExclusionOpenVerifyDeadline.Seconds()))
+	unusable := strconv.Itoa(ExclusionExitUnusable)
+
+	// Each shape is the caller shape one party really uses: the holder exits its
+	// own rejection status, while a remover iterating over candidates calls the
+	// rules in a subshell and must survive to classify the next name.
+	cases := map[string]struct {
+		body   string
+		want   int
+		stdout string
+	}{
+		"holder": {
+			body: `rexec_exclusion_open "$1" "$2" "$3" ` + unusable + ` || exit ` + unusable + `
+printf 'accepted\n'`,
+			want: ExclusionExitUnusable,
+		},
+		"remover": {
+			body: `( rexec_exclusion_open "$1" "$2" "$3" 66 || exit 66 )
+printf 'rc=%s survived\n' "$?"
+exit 0`,
+			want:   0,
+			stdout: "rc=66 survived\n",
+		},
+	}
+
+	// The object's parent does not exist, so the open fails with ENOENT the
+	// instant it is attempted: no timing, no stub, no race.
+	object := filepath.Join(t.TempDir(), "absent-workspace", ExclusionObjectName)
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			stdout, stderr, status := runAcquisitionSnippetWithFunctions(
+				t, "", acquiringOpenReachedDirectly(t), tc.body, object, object, deadline)
+			if status != tc.want {
+				t.Fatalf("the %s shape exited %d, want %d (a bare 1 or 2 is a shell killed by the redirection; stdout %q, stderr %q)",
+					name, status, tc.want, stdout, stderr)
+			}
+			if tc.stdout != "" && stdout != tc.stdout {
+				t.Fatalf("the %s shape printed %q, want %q", name, stdout, tc.stdout)
+			}
+			if strings.Contains(stdout, "accepted") {
+				t.Fatalf("the %s shape accepted an object it never opened", name)
+			}
+			if stderr != "" {
+				t.Fatalf("the %s shape leaked the open's diagnostic to stderr: %q", name, stderr)
+			}
+		})
+	}
+
+	// The shipped rules on the same fixture: the classification the mutant
+	// removed rejects the path before any open, and this half is what says the
+	// mutant tests the guard rather than replacing the design.
+	t.Run("shipped", func(t *testing.T) {
+		stdout, stderr, status := runAcquisitionSnippet(t,
+			`rexec_exclusion_open "$1" "$2" "$3" `+unusable+` || exit `+unusable+`
+printf 'accepted\n'`, object, object, deadline)
+		if status != ExclusionExitUnusable {
+			t.Fatalf("the shipped rules exited %d, want %d (stdout %q, stderr %q)", status, ExclusionExitUnusable, stdout, stderr)
+		}
+		if stderr != "" {
+			t.Fatalf("the shipped rules leaked to stderr: %q", stderr)
+		}
+	})
 }
 
 // slowDescriptorReadlinkStub shadows readlink so that exactly the descriptor

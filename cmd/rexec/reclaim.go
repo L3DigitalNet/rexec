@@ -859,20 +859,26 @@ remove_locked() {
 # Exit 67 means the re-check found a usable object after all, so the caller
 # discards its earlier observation and returns to the object-bearing path.
 remove_unprotected() {
-  # The readability probe is a subshell for the same reason the object's is
-  # (see rexec_exclusion_open in internal/remote/exclusion.go): before this fix
-  # the probe was : <"$root" 2>/dev/null, and ":" is a POSIX special builtin,
-  # so a redirection error on it is fatal to the shell it runs in -- an EACCES
-  # root killed this function's caller subshell with a bare status 1 instead of
-  # the printed "failed" outcome, and its diagnostic naming "$root" escaped
-  # because the redirection is applied before that trailing 2>/dev/null takes
-  # effect. ( exec 3<"$root" ) demotes that fatal exit to the subshell's
-  # ordinary command failure, which the trailing 2>/dev/null then suppresses.
-  if [ ! -d "$root" ] || ! ( exec 3<"$root" ) 2>/dev/null; then
+  # The arbitration descriptor is opened ONCE, guarded, and retained. A
+  # redirection error on the special builtin exec is fatal to the shell it runs
+  # in, and an EACCES or newly absent root is the ordinary way this open fails;
+  # this function runs in a subshell whose status the caller reads as a custody
+  # signal, so a bare 1 would abandon the candidate with no outcome token printed
+  # and the diagnostic naming "$root" would corrupt the NUL-framed stream.
+  # command is XCU 2.14's exemption from that rule while fd 6 is still bound in
+  # THIS shell, and the brace group is not a subshell, so the descriptor survives
+  # it; the 2>/dev/null sits on the group rather than on the redirection because
+  # redirections apply left to right.
+  #
+  # The released form probed the root in a subshell and then opened fd 6 bare,
+  # which left the retained open -- the one that matters -- unguarded: a root
+  # whose accessibility changed between the two opens still killed this shell
+  # (2026-08-31 Codex verification, F6). The [ -d ] test stays because it
+  # classifies a non-directory root, which an open would happily accept.
+  if [ ! -d "$root" ] || ! { command exec 6<"$root"; } 2>/dev/null; then
     printf 'failed\0%s\0' "$base"
     exit 0
   fi
-  exec 6<"$root"
   if ! flock -x 6; then
     printf 'failed\0%s\0' "$base"
     exit 0

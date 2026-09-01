@@ -561,7 +561,8 @@ func (s *Syncer) PushGitContext(ctx context.Context, gc GitContext, reference st
 }
 
 // verifyPassDest re-proves, immediately before one rsync pass is spawned, that
-// no component from root down to dest has become a symlink.
+// the containment root and every component from it down to dest is still a
+// directory and not a symlink.
 //
 // The pre-transfer proof -- remote.Client.EnsureContainedDirs for a hosted
 // Syncer, [ensureLocalGitContextDest] for a local one -- answers about the
@@ -587,8 +588,16 @@ func (s *Syncer) PushGitContext(ctx context.Context, gc GitContext, reference st
 // A MISSING destination is accepted, and that is not a hole: the D-005
 // pre-removal deletes the object store immediately before the pass that
 // re-creates it, so absence is the ordinary state here, and rsync creates the
-// final component itself. What must not be missed is a symlink at any component
-// on the way to it, which is what both branches below actually test.
+// final component itself. Absence is the ONLY thing accepted, though: a
+// component that exists -- the terminal destination included -- must be a
+// directory and must not be a symlink. A terminal regular file or FIFO would
+// otherwise be handed to rsync as a destination directory, which is the same
+// escape the symlink test refuses one step earlier.
+//
+// The root itself is proved before the walk, and it is not redundant with the
+// pre-transfer proof above: the walk only ever inspects root-plus-a-component,
+// so a RemoteWorktree replaced by a symlink is FOLLOWED by every lstat below it
+// and no component test can see it (2026-08-31 Codex verification, F5).
 //
 // Hosted mode runs the same proof over the control channel through the
 // [Syncer.VerifyRemotePath] hook, which cmd/rexec wires to
@@ -623,6 +632,9 @@ func (s *Syncer) verifyPassDest(ctx context.Context, root, dest string) error {
 		}
 		return nil
 	}
+	if err := verifyLocalContainmentRoot(root); err != nil {
+		return err
+	}
 	prefix := root
 	for component := range strings.SplitSeq(rel, "/") {
 		prefix = path.Join(prefix, component)
@@ -636,12 +648,42 @@ func (s *Syncer) verifyPassDest(ctx context.Context, root, dest string) error {
 		if info.Mode()&fs.ModeSymlink != 0 {
 			return fmt.Errorf("sync: refusing to transfer into %q, reached through the symlink %q, which points outside the paths this invocation owns", dest, prefix)
 		}
+		if !info.IsDir() {
+			return fmt.Errorf("sync: refusing to transfer into %q, because %q exists and is not a directory", dest, prefix)
+		}
+	}
+	return nil
+}
+
+// verifyLocalContainmentRoot proves the host-less half of what
+// verifyContainedPathScript's first test proves on a worker: the containment
+// root exists, is a directory, and is not a symlink.
+//
+// Cross-file contract with that script in internal/remote/ops.go -- the hosted
+// and host-less branches of [Syncer.verifyPassDest] must accept and refuse the
+// same shapes, or the mode a caller happens to run in decides whether an escape
+// is caught. A missing root is a refusal on both sides, unlike a missing
+// component BELOW the root: rsync creates only the final component of its
+// destination, so a materialization whose root is gone cannot succeed anyway,
+// and the caller's failure policy (degrade for a reference, fail for a
+// workspace) is the right place to absorb it.
+func verifyLocalContainmentRoot(root string) error {
+	info, err := os.Lstat(root)
+	if err != nil {
+		return fmt.Errorf("sync: inspect the containment root %q: %w", root, err)
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return fmt.Errorf("sync: refusing to materialize a Git context under the symlink %q, which points outside the paths this invocation owns", root)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("sync: refusing to materialize a Git context under %q, which is not a directory", root)
 	}
 	return nil
 }
 
 // ensureLocalGitContextDest creates the context directory and its object store
-// for a host-less Syncer, refusing to reach either one through a symlink.
+// for a host-less Syncer, refusing to reach either one through a symlink — the
+// mirror root they hang from included.
 //
 // The remote half of this proof is [remote.Client.EnsureContainedDirs], called
 // by cmd/rexec before the transfer; this is the same guarantee for the local
@@ -657,8 +699,19 @@ func (s *Syncer) verifyPassDest(ctx context.Context, root, dest string) error {
 // a silent repair — removing a path chosen by whatever wrote the link is a
 // destructive act on unowned state, and this caller can fail closed instead.
 func ensureLocalGitContextDest(dest string) error {
-	if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
-		return fmt.Errorf("sync: create the local mirror root %q: %w", filepath.Dir(dest), err)
+	root := filepath.Dir(dest)
+	if err := os.MkdirAll(root, 0o750); err != nil {
+		return fmt.Errorf("sync: create the local mirror root %q: %w", root, err)
+	}
+	// The root is proved AFTER the MkdirAll and before any directory is created
+	// beneath it, because MkdirAll accepts an existing symlink-to-directory
+	// silently -- it stats rather than lstats -- and creates nothing, so an
+	// unchecked root would be followed by the two Mkdirs below and the whole
+	// context would be materialized outside the mirror (2026-08-31 Codex
+	// verification, F5). Checking first instead would have to special-case the
+	// ordinary absent root this MkdirAll exists to create.
+	if err := verifyLocalContainmentRoot(root); err != nil {
+		return err
 	}
 	for _, dir := range []string{dest, filepath.Join(dest, GitContextObjectsDirName)} {
 		info, err := os.Lstat(dir)

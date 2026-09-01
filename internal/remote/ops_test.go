@@ -387,4 +387,11 @@ func TestVerifyContainedPathRefusesASwapButAcceptsAnAbsentDestination(t *testing
 	if err := c.VerifyContainedPath(ctx, plain, plain+"/.git/objects"); KindOf(err) != RemoteExit {
 		t.Fatalf("non-directory component err = %v (kind %v), want a remote refusal", err, KindOf(err))
 	}
+	// The TERMINAL destination is held to that same rule, and it is the case the
+	// host-less walk in internal/sync used to miss: existence alone is not
+	// enough, because rsync pointed at a plain file where a directory must be
+	// writes through whatever the worker planted there.
+	if err := c.VerifyContainedPath(ctx, plain, plain+"/.git"); KindOf(err) != RemoteExit {
+		t.Fatalf("non-directory terminal destination err = %v (kind %v), want a remote refusal", err, KindOf(err))
+	}
 }
