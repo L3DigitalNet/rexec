@@ -2,8 +2,16 @@
 
 ## Current environments
 
-- `laptop`: `rexec` v0.5.0, installed 2026-08-27; `bin/rexec` is the published linux-amd64 asset, sha256 `599115d31a32421e4e5fa8e5dee6d164a6c7eca142aa1598d0926f78378948af`.
-- `~/.local/bin/rexec` symlink target is unchanged; `rexec --version` reports v0.5.0; the published `SHA256SUMS` passed (`sha256sum -c`, both OK).
+- `laptop`: `rexec` v0.6.0, installed 2026-09-01; `bin/rexec` is the published linux-amd64 asset, sha256 `b77bfc9fa4c5aff560f39d5ff5ba08198b59046626bf3f59c9281543cefcdaa3`.
+- `~/.local/bin/rexec` symlink target unchanged; `rexec --version` reports v0.6.0; the published `SHA256SUMS` passed (`sha256sum -c`, both OK).
+- Tag v0.6.0 = `rev-019`, PGP-signed; release run 33466917559 (self-hosted, success). A first run (33466534583) failed on an unsound test inode oracle on the runner's ext4 — fixed by the tag commit itself, no product defect.
+- Release also published `rexec-v0.6.0-darwin-arm64` (sha `e71117c459c80705d2832a6dd1bacd21b050aff53462b073743e6bc139566290`), build-only per NFR-005.
+- Ships GitHub #16 (FR-029 Git-context dedup: hardlinked per-repository context reference) and #17 (FR-031 worker-visible exclusion protocol), plus the four-round review fix wave (guarded retained shell opens, per-pass/per-action containment re-proof, per-pass exit-24 policy, symlink refusal, mode-drift repair isolation).
+- Live acceptance against the release-candidate bytes (same production code as the tag): PV-T15-001 1h14m span kept twice mid-span and removed once ended; PV-T15-002 dead-holder custody holds; dedup re-measured 0.59/0.39 with a 355-file link-count-3 proof (`docs/evidence/rexec-v0.6.0/`).
+- `rexec doctor` ready from this repo and example-wiki post-install; live production smoke: the v0.6.0 client reclaimed the leftover `git-context-04aa465784ca` reference under a one-entry listing with the FR-031 guard annotation.
+- Worker unchanged by this release (no manifest or baseline delta; the exclusion object and context references are ordinary workspace-root entries); 107 workspaces remain.
+- Rollback: `bin/rexec-v0.5.0.rollback` (sha `599115d31a32421e4e5fa8e5dee6d164a6c7eca142aa1598d0926f78378948af`) proven live post-release: installed over `bin/rexec`, doctor ready, v0.6.0 restored. The full §12.3 two-step (binary restore + `rexec clean --all` per git_context repository, inode identity) is proven in `released-client-interop.md` T10.10.
+- Prior state (superseded): `laptop` ran v0.5.0 via the published linux-amd64 asset, installed 2026-08-27, sha256 `599115d31a32421e4e5fa8e5dee6d164a6c7eca142aa1598d0926f78378948af`.
 - Tag v0.5.0 = `rev-050`, PGP-signed; release run 33130941824 (self-hosted, success).
 - Release also published `rexec-v0.5.0-darwin-arm64` (sha `4dcb9f59c915f0e3250d51aacb1d91bdb2fbc89cf96ced68d2c01e6341cba2d6`), build-only per NFR-005.
 - Ships GitHub #12–#15: `doctor` volume-fill warning and tailnet reachability attribution, relocated invocation scratch, `rexec reclaim`, and confirmed `clean --all` removal.
@@ -14,11 +22,8 @@
 - Live smoke: `TMPDIR` was `/srv/rexec/workspaces/remote-execution-a5fee37d57d8/scratch/rexec-20260828T010338…-1`, on `pool/data/worker` (ZFS).
   - `rexec reclaim --older-than 365d --dry-run` exited `0`: no workspace on the worker has been idle that long.
 - Worker unchanged by this release.
-- Rollback: `bin/rexec-v0.4.1.rollback` is the v0.4.1 release asset (sha `b130c12028bd5f07bea96eb7805b21c059edc06f2d83f4c583bd491baf01c088`).
-  - Proven live: installed over `bin/rexec`, `rexec doctor` reported ready, then v0.5.0 was restored.
-  - Restoring is one copy over `bin/rexec`; the v0.4.0, v0.3.0, and v0.2.0 rollback assets are also retained.
+- Rollback assets retained: v0.4.1 (`b130c120…`), v0.4.0, v0.3.0, v0.2.0; restoring is one copy over `bin/rexec`.
 - Evidence: `docs/evidence/rexec-v0.5.0/release-acceptance.md`.
-- Prior state (superseded): `laptop` ran v0.4.1 via the published linux-amd64 asset, installed 2026-08-27, sha256 `b130c12028bd5f07bea96eb7805b21c059edc06f2d83f4c583bd491baf01c088`.
 - 2026-08-26: `make build` rebuilt `bin/rexec` past the tag; `~/.local/bin/rexec` now reports `v0.3.0-44-grev-356`.
 - That build carries the 34 fleet-review fixes/features landed above `rev-285` through `rev-356`; no new tag or release was cut.
 - 2026-08-26 (phase 3): `make build` rebuilt again; `~/.local/bin/rexec` now reports `v0.3.0-57-grev-216`.
@@ -51,7 +56,7 @@
 - Release channel: self-hosted release workflow (`.github/workflows/release.yml`), through tag `v0.3.0` (run 31726939222).
 - Release channel (cont.): through tag `v0.4.0` (run 33002673900).
 - Release channel (cont.): through tag `v0.4.1` (run 33109931960).
-- Release channel (cont.): through tag `v0.5.0` (run 33130941824).
+- Release channel (cont.): through tag `v0.5.0` (run 33130941824) and tag `v0.6.0` (run 33466917559).
 - Rollback: prior v0.1.3 binary bytes and release sums captured; prior fleet configs Git-recoverable.
 - Worker rollback is the manifest-removal switch, proven live (EV-001).
 - Historical Fedora verification remains recorded against `worker`; it is no longer the built-in or scaffolded host.
