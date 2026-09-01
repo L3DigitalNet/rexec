@@ -2,7 +2,7 @@
 
 Task T17 of `docs/plans/2026-08-31-rexec-v0-6-0-fr031.md`, issue #17. Requirement-level record for REQ-030 and the artifact identity T15 cites and re-verifies before its first live case.
 
-Build tip `rev-411` — the integrated candidate T14 proved green (`docs/evidence/rexec-v0.6.0/fr031-proof-summary.md`), with the working tree clean at build time (`git status --porcelain` empty). No release action was taken: nothing was tagged, published, installed, distributed, or copied onto any worker or host. The artifacts live in the Git-ignored `dist/` tree only, and `bin/rexec`, the installed client, and the `Makefile` are untouched.
+Build tip `rev-246` — the integrated candidate after the full post-review fix wave (four Codex verification rounds; `docs/evidence/rexec-v0.6.0/fr031-proof-summary.md`), with the working tree clean at build time (`git status --porcelain` empty). This rebuild supersedes the earlier record at tip `rev-411`, per this record's own rebuild rule, because ten source-changing commits landed after that build. No release action was taken: nothing was tagged, published, installed, distributed, or copied onto any worker or host. The artifacts live in the Git-ignored `dist/` tree only, and `bin/rexec`, the installed client, and the `Makefile` are untouched.
 
 This record is separate from the FR-029 candidate records in `docs/evidence/rexec-v0.6.0/release-acceptance.md` (EV-001), which were built at earlier tips for that milestone's own verification. The artifacts recorded here are the FR-031 release artifacts and the only ones T15 may drive.
 
@@ -15,10 +15,10 @@ This record is separate from the FR-029 candidate records in `docs/evidence/rexe
 | Item | Value |
 | --- | --- |
 | Command | `rexec --pull dist -- make go-release-build VERSION=v0.6.0` |
-| Working directory | `/home/dev/projects/remote-execution/.claude/worktrees/fr031-t17` |
+| Working directory | `/home/dev/projects/remote-execution` |
 | Exit status | `0` |
 | Output | `Building linux/amd64...`, `Building darwin/arm64...`, `cd dist && sha256sum rexec-v0.6.0-* > SHA256SUMS` |
-| Elapsed | 18.9s wall |
+| Elapsed | under 60s wall |
 
 The build is a moderate workload and ran on the worker; `--pull dist` is what returned the artifacts and `SHA256SUMS` to the workstation, so the local `dist/` listing below is itself evidence that the transfer happened — nothing but a named `--pull` path returns from the worker.
 
@@ -28,8 +28,8 @@ Both platforms `RELEASE_PLATFORMS` names (`linux/amd64 darwin/arm64`, `Makefile`
 
 | Platform | Absolute path | Size (bytes) | SHA256 |
 | --- | --- | --- | --- |
-| linux/amd64 | `/home/dev/projects/remote-execution/.claude/worktrees/fr031-t17/dist/rexec-v0.6.0-linux-amd64` | 4444322 | `8d51f9a6e8d96dfa2e38465f12df2c8e9fb25bc0d6019f941fd8bced9f42b71e` |
-| darwin/arm64 | `/home/dev/projects/remote-execution/.claude/worktrees/fr031-t17/dist/rexec-v0.6.0-darwin-arm64` | 4149634 | `d4a1d4795b6f7910d82be92a7127356bfbe646a16a6262d1494fe379f6989286` |
+| linux/amd64 | `/home/dev/projects/remote-execution/dist/rexec-v0.6.0-linux-amd64` | 4493474 | `8c671aef83facb2d84d5fc22388b3c78f6001917c6dc7685ceadd4ab127f260a` |
+| darwin/arm64 | `/home/dev/projects/remote-execution/dist/rexec-v0.6.0-darwin-arm64` | 4199202 | `70bda4c10f85355e90b6fa809354cc1c2042af3b99ab9501005e1241749ebbf6` |
 
 `cd dist && sha256sum -c SHA256SUMS` exits `0` with `rexec-v0.6.0-darwin-arm64: OK` and `rexec-v0.6.0-linux-amd64: OK`, so the verification is against the pulled bytes on the workstation rather than against worker-side state: a truncated or altered transfer fails here rather than during the live smoke.
 
@@ -48,7 +48,7 @@ Green. `dist/SHA256SUMS` is two lines, one per artifact, with no other `rexec` e
 Green. Run on the supported Linux workstation by absolute path:
 
 ```text
-$ /home/dev/projects/remote-execution/.claude/worktrees/fr031-t17/dist/rexec-v0.6.0-linux-amd64 --version
+$ /home/dev/projects/remote-execution/dist/rexec-v0.6.0-linux-amd64 --version
 rexec v0.6.0
 ```
 
@@ -58,4 +58,4 @@ Exit `0`, and the reported version is the bound version string verbatim.
 
 ## What T15 must use
 
-T15 issues every live command through `/home/dev/projects/remote-execution/.claude/worktrees/fr031-t17/dist/rexec-v0.6.0-linux-amd64`, invoked by absolute path, re-verifying `8d51f9a6e8d96dfa2e38465f12df2c8e9fb25bc0d6019f941fd8bced9f42b71e` against this record immediately before its first case. A case driven by `go run`, by `bin/rexec`, or by the installed client does not satisfy PV-T15-001. If the artifact is moved or the worktree is removed before T15 runs, the artifact is rebuilt by the same command at the same bound version and its hash re-recorded here rather than assumed unchanged.
+T15 issues every live command through `/home/dev/projects/remote-execution/dist/rexec-v0.6.0-linux-amd64`, invoked by absolute path, re-verifying `8c671aef83facb2d84d5fc22388b3c78f6001917c6dc7685ceadd4ab127f260a` against this record immediately before its first case. A case driven by `go run`, by `bin/rexec`, or by the installed client does not satisfy PV-T15-001. If the artifact is moved or the worktree is removed before T15 runs, the artifact is rebuilt by the same command at the same bound version and its hash re-recorded here rather than assumed unchanged.
