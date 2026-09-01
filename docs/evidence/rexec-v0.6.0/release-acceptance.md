@@ -443,3 +443,138 @@ CHECK_EXIT=0
 ```
 
 The release status recorded above is unchanged and applies to this artifact too: nothing was tagged, published, installed, distributed, or copied onto a worker or any host; `bin/rexec` and the installed client are untouched; `dist/` remains gitignored and uncommitted.
+
+## Re-measurement with the release candidate (`8c671aef…`, tip `rev-246`)
+
+Run on 2026-09-01 (00:52Z–00:58Z) against the reference worker `rexec` (worker) from the `fr029-t8-rerun` worktree at base `rev-264`. **This section supersedes the T8.2/T8.4/T8.5 readings above as the measurement authority for the FR-029 dedup acceptance (EV-001).** Those sections are retained unchanged as the record of the first pass and of every T8 proof they alone carry (T8.3, T8.6–T8.9); nothing in them is retracted, but the dedup ratios and sharing readings of record for the release are the ones below, because the earlier ones were taken with `89e58a2f…`, cut from `rev-022`, and ten source commits landed after it — including `rev-077`/`rev-266` (per-pass Git-context containment re-proof), `rev-282`/`rev-037`/`rev-246` (guarded lock and lease opens), and the object applying pass switching to `--ignore-existing`, all of which touch the code path that produces the shared object stores measured here.
+
+Candidate identity, re-verified before the first invocation and driven by absolute path for every live command (never `bin/rexec`, never the installed client):
+
+| Item | Value |
+| --- | --- |
+| Candidate (`$CAND`), absolute path | `/home/dev/projects/remote-execution/dist/rexec-v0.6.0-linux-amd64` |
+| Size | 4493474 bytes |
+| SHA-256 | `8c671aef83facb2d84d5fc22388b3c78f6001917c6dc7685ceadd4ab127f260a` (matches EV-007) |
+| `"$CAND" --version` | `rexec v0.6.0` (exit `0`) |
+| Source tip | `rev-246` (EV-007, `fr031-release-artifacts.md`) |
+
+### Fixture provenance: byte-identical to the T8.2 baseline corpus
+
+The v0.5.0 dedup-off baseline was **not** re-run. It is cited from T8.2 (`21294` KiB for two workspaces, `2 × 10647`), which is only legitimate if the measured corpus is the same bytes. It is: the rerun fixtures were cloned from the surviving T8 source clone `/tmp/fr029-t8/src` at the same commit `3b2c66cf053cc7955982cda15484db0e277e30cf`, whose `.git/objects` still reads `9556` KiB = `$S`. The clone `/tmp/fr029-t8-rerun/R-on` reads the same `9556` KiB, and the materialized per-workspace store below reads `10647` KiB — identical to both dedup-off workspaces of T8.2, which is the direct check that the baseline applies.
+
+| Fixture | Role | `[sync] git_context` |
+| --- | --- | --- |
+| `/tmp/fr029-t8-rerun/R-on` | clone of `src` at `3b2c66cf`, branch `t8base` | true (inherited from the fixture's committed `.rexec.toml`) |
+| `/tmp/fr029-t8-rerun/R-on-wt2` | linked `git worktree` of `R-on`, branch `wt2r` — same Git common directory, so one reference serves both | true |
+| `/tmp/fr029-t8-rerun/H` | helper for every worker-side reading; materializes no context and refreshes no reference stamp | **absent** |
+
+`"$CAND" -- true` from `R-on` and from `R-on-wt2`, both exit `0`, produced exactly one reference for the pair:
+
+```text
+$ "$CAND" -- ls -1 /srv/rexec/workspaces        (from H)
+R-on-7410bf24288d
+R-on-wt2-a464de5bdccc
+…
+git-context-04aa465784ca        (foreign: the T8 fresh-stamp control, left untouched)
+git-context-77a52d5e7e50        ($REF, this run's)
+```
+
+`$ON_A` = `R-on-7410bf24288d`, `$ON_B` = `R-on-wt2-a464de5bdccc`, `$REF` = `git-context-77a52d5e7e50`.
+
+### Readings and ratios
+
+Taken from `H`, both scratch checkouts idle with no invocation outstanding:
+
+```text
+$ "$CAND" -- du -ckx -- $WS/$ON_A/worktree/.git/objects $WS/$ON_B/worktree/.git/objects $WS/$REF/context/objects
+10647	/srv/rexec/workspaces/R-on-7410bf24288d/worktree/.git/objects
+982	/srv/rexec/workspaces/R-on-wt2-a464de5bdccc/worktree/.git/objects
+982	/srv/rexec/workspaces/git-context-77a52d5e7e50/context/objects
+12610	total
+```
+
+Per-path `du -sk`, each in its **own** invocation: `10647`, `10647`, `10647` — each store is a complete object store in its own right. The separate invocations are load-bearing: `du` suppresses a hardlinked file after its first occurrence _within one invocation_, so passing all three paths to a single `du -sk` returns `10647 982 982`, which measures sharing rather than completeness. Both forms were run and both are reported above.
+
+| Reading                             | Stores counted           | Total (KiB)         |
+| ----------------------------------- | ------------------------ | ------------------- |
+| `$S` (source clone `.git/objects`)  | 1                        | 9556                |
+| Dedup-off (v0.5.0), cited from T8.2 | 2 workspaces             | 21294 (= 2 × 10647) |
+| Dedup-on (candidate `8c671aef…`)    | 2 workspaces + reference | 12610               |
+
+Ratios, recomputed against the cited baseline: `12610 / 21294` = **0.59** for two workspaces, and `12610 / 31941` (`3 × 10647` if the three complete stores were unshared) = **0.39**. Both are unchanged from the first pass to two significant figures — the ten intervening commits, `--ignore-existing` included, changed no measured byte of the dedup outcome.
+
+The `du -c` grand-total rounding caveat recorded at T8.4 reproduces exactly: the per-path subtotals sum to `12611` while `du -c` prints `12610`, because the grand total re-rounds the block sum once rather than summing already-rounded subtotals. The residual `1963` KiB above one store is directory metadata, not object data, and is measured below rather than assumed.
+
+### Sharing: link counts and inode identity
+
+Every regular file in all three stores is shared; nothing is a private copy:
+
+```text
+$ (from H) find <store> -type f -links 1 …   for each of $ON_A, $ON_B, $REF
+unshared_KiB=0  files_links1=0  total_files=355  dirs=187      (identical for all three)
+$ find $WS/$ON_A/…/objects -type f -printf '%n\n' | sort -n | uniq -c
+    355 3
+```
+
+Link count is exactly `3` for all 355 regular files — the two workspaces and the reference, with no fourth holder — so the object files are stored once for the repository and each store's own 187 directories are the only per-workspace cost. Inode identity on both packs this fixture carries:
+
+```text
+$ "$CAND" -- stat -c '%i %h %s %n'          (from H)
+4366773 3 4802516  $ON_A/…/objects/pack/pack-48d814e0f8b5dd4f5892ede5880f5061c0d741c9.pack
+4366773 3 4802516  $ON_B/…/                same pack
+4366773 3 4802516  $REF/context/objects/…   same pack
+4363923 3  288714  $ON_A/…/objects/pack/pack-d82a2db424d396649088082cb374eb40968207e5.pack
+4363923 3  288714  $ON_B/…/                same pack
+4363923 3  288714  $REF/context/objects/…   same pack
+```
+
+Both mirrors resolve history and prove clean under the candidate's applying pass:
+
+```text
+R-on-7410bf24288d      rev-parse HEAD = 3b2c66cf053cc7955982cda15484db0e277e30cf  branch t8base  fsck exit 0, 0 error/corrupt lines
+R-on-wt2-a464de5bdccc  same commit                                                 branch wt2r    fsck exit 0, 0 error/corrupt lines
+```
+
+### Cleanup, and the reference removed the FR-030 way
+
+`"$CAND" clean --all` from `R-on`, `R-on-wt2` and `H` removed all three workspaces this run created (each exit `0`, each naming exactly its own workspace). With both checkouts gone, every one of the reference's 355 regular files dropped to link count `1`, which is the second, independent confirmation that `git-context-77a52d5e7e50` served this run's repository and no other.
+
+The reference was then removed under the same owner-authorized backdating deviation recorded above: backdate this run's own stamp past every foreign entry, raise the cutoff, and prove the selection before removing anything.
+
+| Reading                                                   | Epoch      |
+| --------------------------------------------------------- | ---------- |
+| `stat -c '%Y' $WS/$REF/last-used` before                  | 1788224004 |
+| `date +%s` at that moment                                 | 1788224220 |
+| `"$CAND" -- touch -d '30 days ago' -- $WS/$REF/last-used` | exit 0     |
+| `stat -c '%Y'` after                                      | 1785632220 |
+| Cutoff for `--older-than 168h` (`now - 604800`)           | 1787619420 |
+
+```text
+$ "$CAND" reclaim --older-than 168h --dry-run        (from H)
+IDLE                SIZE  SIGNAL   WORKSPACE
+30d 0h          10.4 MiB  stamp    git-context-77a52d5e7e50  (no exclusion object: the pre-v0.6.0 stamp and age rules alone decide it)
+1 workspace(s) idle longer than 168h on rexec, 10.4 MiB
+dry run: nothing was removed
+```
+
+The dry run listed **exactly one** entry, this run's own, so §3.4's rule was satisfied rather than waived; no foreign row appeared at this cutoff. Removal, with the whole workspaces root enumerated immediately before and after:
+
+```text
+$ "$CAND" -- ls -1 /srv/rexec/workspaces | wc -l   →  113
+$ "$CAND" reclaim --older-than 168h --yes          (from H)
+removed rexec:/srv/rexec/workspaces/git-context-77a52d5e7e50  (no exclusion object: the pre-v0.6.0 stamp and age rules alone decide it)
+reclaimed 1 of 1 workspace(s)
+$ "$CAND" -- ls -1 /srv/rexec/workspaces | wc -l   →  112
+$ diff before after
+84d83
+< git-context-77a52d5e7e50
+```
+
+One entry removed, the entry this run created; the listing is otherwise identical. `git-context-04aa465784ca` was never selected, touched or mutated, and the concurrent FR-031 T15 live leg's workspaces — which appeared as foreign rows in the root listings and account for the count rising while this run's own entries were being removed — were likewise only observed. This run's live-state footprint on the worker is therefore zero: three workspaces created and removed, one reference created and reclaimed. Local fixtures under `/tmp/fr029-t8-rerun/` were deleted after the readings were transcribed.
+
+### Gates
+
+| Command | Outcome |
+| --- | --- |
+| `npx prettier --check docs/evidence/rexec-v0.6.0/release-acceptance.md` | pass |
+| `npx markdownlint-cli2 --no-globs :docs/evidence/rexec-v0.6.0/release-acceptance.md` | pass |
