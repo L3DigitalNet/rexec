@@ -8,12 +8,12 @@ This record is the live half of #17: it proves on the real worker that a synchro
 
 The whole protocol was first executed on 2026-08-31 and passed both proofs, but it drove a **superseded** binary (SHA256 `8d51f9a6…`) built ten source commits before the shipping bytes, after which the custody scripts and the wrapper paths changed (guarded command-exec opens, wrapper post-lock revalidation, span-loss observation). That execution is retained in full in the appendix as history. It is **not** the acceptance of the release candidate.
 
-The rerun recorded in the body below was executed on 2026-09-01 against the final release candidate `dist/rexec-v0.6.0-linux-amd64`, SHA256 `8c671aef83facb2d84d5fc22388b3c78f6001917c6dc7685ceadd4ab127f260a`. It is authoritative for what it covers, and it does not cover everything:
+The rerun recorded in the body below was executed on 2026-09-01 against the final release candidate `dist/rexec-v0.6.0-linux-amd64`, SHA256 `8c671aef83facb2d84d5fc22388b3c78f6001917c6dc7685ceadd4ab127f260a`, in two legs: PV-T15-002 and a first, aborted PV-T15-001 attempt in one session, then PV-T15-001 itself in a second session that launched its span detached. Both proofs now stand on the candidate:
 
 | Proof | State against the final candidate `8c671aef…` |
 | --- | --- |
 | PV-T15-002 | **re-proven** on the candidate; readings below |
-| PV-T15-001 | **not re-proven**: the rerun's synchronization span was destroyed by the executing session's own process supervisor at ~3560 s, before either mid-span `reclaim --yes` attempt could be issued. No failure of the candidate was observed. The proof stands only on the superseded binary in the appendix and must be rerun before the release is accepted |
+| PV-T15-001 | **re-proven** on the candidate: a real 4477 s (1 h 14 m 37 s) synchronization span, eligible at the natural `1h` floor mid-transfer with no `(no exclusion object: …)` note, refused two mid-span `reclaim --older-than 168h --yes` attempts (`reclaimed 0 of 1`, exit `0`) while the transfer was still writing, and was removed by the same command once the span had ended (`reclaimed 1 of 1`, exit `0`). The first attempt at this rerun, killed by its own session's process supervisor, is retained below as history |
 
 Live-state discipline followed throughout (plan §3.4): every entry this task created, mutated, or removed was created by this session, and no `--yes` removal was authorized against a listing containing a foreign entry.
 
@@ -59,8 +59,17 @@ All created by this session and all removed by it (see "Live-state footprint"):
 | --- | --- | --- |
 | `H` | `/tmp/fr031-t15-rerun/H` | helper repository; every worker-side reading and every stamp backdating is issued from here |
 | `probe` | `/var/tmp/fr031-t15-rerun/probe` | throughput calibration only; its payload was removed before the acceptance span began |
-| `L` | `/var/tmp/fr031-t15-rerun/L` | the long-synchronization repository of the PV-T15-001 attempt |
+| `L` | `/var/tmp/fr031-t15-rerun/L` | the long-synchronization repository of the aborted PV-T15-001 attempt |
 | `M` | `/var/tmp/fr031-t15-rerun/M` | the execution-hold repository of PV-T15-002 |
+
+Second leg (the detached PV-T15-001 span), same discipline:
+
+| Fixture | Path | Role |
+| --- | --- | --- |
+| `H2` | `/tmp/fr031-t15-span/H` | helper repository; every worker-side reading and the stamp backdating are issued from here |
+| `L2` | `/var/tmp/fr031-t15-span/L` | the long-synchronization repository of the completed PV-T15-001 span |
+
+The second leg ran no calibration probe: it reused the first leg's measured end-to-end throughput to size the payload, so `H2` and `L2` are the only workspaces it created.
 
 ## PV-T15-002: the execution hold under a dead span holder (T15.5)
 
@@ -173,19 +182,144 @@ rexec: the workspace exclusion span ended before this invocation finished (the h
 M_EXIT=0    M_END=1788225806    (M_START=1788224294)
 ```
 
-## PV-T15-001 rerun: attempted, aborted by the executing session, not re-proven
+## PV-T15-001: a real synchronization that outruns the idle threshold (T15.2 - T15.4)
 
-This section records an incomplete case. It is kept because the next run needs its readings and its cause, and because an evidence file that quietly omitted a failed attempt would misrepresent what the candidate has been put through.
+Executed in a second session on 2026-09-01 with the same candidate, after the first attempt below was killed. The only method change is the one that attempt asked for: the client was launched **detached** (`setsid nohup … >span.log 2>&1 </dev/null &`, from `L2`), so its lifetime is bounded by the transfer and not by the launching session's task supervisor, and every reading below is a short foreground command issued from `H2` while the detached client ran. The client's own session id differed from the launching shell's, confirmed at launch (`ps -o pid,pgid,sid`: pid 313920, pgid 313916, sid 313916).
+
+### How the slow synchronization was produced (second leg)
+
+`L2` carried a 66 GiB working-tree payload of 66 zero-filled 1 GiB files, produced with `dd if=/dev/zero`. As in the first leg the slowness is entirely the **volume of data transferred** by an unpatched client over an ordinary `rexec` synchronization, and zero-filled content is chosen so the worker's ZFS dataset compresses the payload away rather than filling a volume with 49.7 GiB free — the wire cost is unchanged, because rexec's rsync flags carry no `-z` (`internal/sync/args.go`). No separate calibration probe was run: the payload was sized from the first leg's measured 14.3 MiB/s to land in the 70-90 minute band, and the run then held 15.1 MiB/s end to end (66 GiB in 4477 s), which is the same figure to within the first leg's own spread.
+
+### The span (T15.2)
+
+One ordinary invocation, `"$CAND" -- true`, from `L2`. The command is trivial on purpose: the whole span under test is the synchronization that precedes it.
+
+| Reading | Epoch | UTC |
+| --- | --- | --- |
+| synchronization start (client launched) | 1788228567 | 2026-09-01T02:09:27Z |
+| exclusion object created | 1788228571 | 2026-09-01T02:09:31Z |
+| `last-used` written by the bootstrap | 1788228573 | 2026-09-01T02:09:33Z |
+| invocation end, exit `0` | 1788233044 | 2026-09-01T03:24:04Z |
+| **elapsed** | **4477 s = 1 h 14 m 37 s** | against a `1h` (3600 s) floor |
+
+Worker workspace `$L` = `/srv/rexec/workspaces/L-19b75db0e26f`, carrying `.rexec-exclusion` (33 bytes, inode `4366326`) and `last-used` from the first seconds of the span. The client wrote nothing to `span.log`; `span.exit` recorded `0`. Progress readings, taken from `H2` while the transfer was writing, show a genuine steady transfer rather than a stalled one:
+
+```text
+t = 44 s      533M   /srv/rexec/workspaces/L-19b75db0e26f/worktree   (apparent size)
+t = 639 s     9.4G
+t = 1861 s    28G
+t = 2419 s    36G
+t = 3032 s    45G
+t = 3571 s    53G
+t = 3636 s    54G     <- immediately before the natural 1h dry run
+t = 3675 s    55G     <- immediately after it
+t = 3742 s    56G     <- first mid-span reclaim --yes
+t = 4061 s    61G     <- second mid-span reclaim --yes
+t = 4477 s    67G     <- final, invocation exit 0
+```
+
+### Eligibility at the real `1h` floor, mid-synchronization (T15.3)
+
+At 3636 s elapsed — past the `1h` `--older-than` floor, with the stamp still the **natural** one the bootstrap wrote at 1788228573 and never backdated — the workspace is already a removal candidate at the real floor, and its row carries **no** `(no exclusion object: …)` note:
+
+```text
+$ "$CAND" -- sh -c 'du -sh --apparent-size $L/worktree'   54G          (epoch 1788232203)
+$ "$CAND" reclaim --older-than 1h --dry-run               (from H2, epoch 1788232203-1788232229, exit 0)
+IDLE                SIZE  SIGNAL   WORKSPACE
+3d 14h         200.0 MiB  stamp    example-wiki-55582cf55059  (no exclusion object: ...)
+...
+1h 0m            0.0 MiB  stamp    L-19b75db0e26f
+109 workspace(s) idle longer than 1h on rexec, 27.8 GiB
+dry run: nothing was removed
+$ "$CAND" -- sh -c 'du -sh --apparent-size $L/worktree'   55G          (epoch 1788232242)
+```
+
+Of the 109 rows, 107 carry the `(no exclusion object: …)` note; the two that do not are `L-19b75db0e26f` and the sibling FR-029 leg's `fr029-t10b-e45d00a64855`, which is likewise driving a v0.6.0 client. So the workspace is in the **protected** regime, at the real floor, from a stamp nothing touched — and the payload grew from 54G to 55G across the reading, so the span was demonstrably still writing when it was taken. `SIZE` reads `0.0 MiB` because `reclaim` sizes with `du` and the worker's ZFS dataset has compressed the zero-filled payload away.
+
+### Why `--yes` was not run at `1h`, and what was run instead
+
+Of the 109 candidates at the `1h` cutoff, exactly one — `L-19b75db0e26f` — was created by this session; `reclaim` has no per-entry selector, so `--yes` there would have removed 108 foreign entries, which plan §3.4 forbids. The T8-era authorized deviation was applied instead, unchanged in form: backdate **this session's own stamp** far past every foreign entry and raise the cutoff to match.
+
+```text
+$ "$CAND" -- sh -c 'stat -c %Y $L/last-used; date +%s'    1788228573 / 1788232265
+$ "$CAND" -- touch -d '30 days ago' -- $L/last-used       exit 0
+$ "$CAND" -- sh -c 'stat -c %Y $L/last-used; date +%s'    1785640277 / 1788232289
+$ "$CAND" reclaim --older-than 168h --dry-run             (from H2, exit 0)
+IDLE                SIZE  SIGNAL   WORKSPACE
+30d 0h           0.0 MiB  stamp    L-19b75db0e26f
+1 workspace(s) idle longer than 168h on rexec, 0.0 MiB
+dry run: nothing was removed
+```
+
+Exactly one entry, this session's, so `--yes` was authorized against this listing. The deviation changes only **which clock makes the workspace eligible**; what refuses the removal below is still the exclusion object's exclusive acquisition failing against the live span's shared hold, and the naturally aged reading above is recorded precisely so the real-floor eligibility does not rest on the backdate.
+
+### The race: two `reclaim --yes` attempts against the live span (T15.3)
+
+```text
+$ epoch 1788232309  (t = 3742 s; 2 client processes alive; worktree 56G)
+$ "$CAND" reclaim --older-than 168h --yes         (from H2)
+IDLE                SIZE  SIGNAL   WORKSPACE
+30d 0h           0.0 MiB  stamp    L-19b75db0e26f
+1 workspace(s) idle longer than 168h on rexec, 0.0 MiB
+L-19b75db0e26f: in use by a run on the worker, kept
+reclaimed 0 of 1 workspace(s)
+$ echo $?                                         0
+$ epoch 1788232337  (2 client processes still alive)
+$ "$CAND" -- sh -c 'ls -d $L; stat -c "%d %i %h %s" $L/.rexec-exclusion'
+                                                  /srv/rexec/workspaces/L-19b75db0e26f
+                                                  59 4366326 1 33
+
+$ epoch 1788232628  (t = 4061 s; worktree 61G; stamp still the backdated 1785640277)
+$ "$CAND" reclaim --older-than 168h --dry-run     30d 0h  0.0 MiB  stamp  L-19b75db0e26f   (that entry only)
+$ "$CAND" reclaim --older-than 168h --yes         (from H2)
+L-19b75db0e26f: in use by a run on the worker, kept
+reclaimed 0 of 1 workspace(s)
+$ echo $?                                         0
+$ epoch 1788232670  (2 client processes still alive; worktree 61G)
+$ "$CAND" -- sh -c 'stat -c "%d %i %h %s" $L/.rexec-exclusion'    59 4366326 1 33
+```
+
+Both attempts landed strictly inside the span, at 3742 s and 4061 s of a 4477 s synchronization, with the payload growing from 56G to 61G between them and the invocation going on to exit `0` afterwards — so each was refused while the transfer was verifiably still writing, not against a finished one. The workspace was selected, the removal was attempted, the attempt was refused by the span's hold, the workspace survived on the same exclusion inode, and the command exited `0`. This is EC-022 closed on the live worker with the shipping bytes: an idle-threshold sweep can no longer delete a mirror out from under a synchronization that has outrun the threshold.
+
+### Removal after the span (T15.4)
+
+The wrapper refreshes the stamp when the invocation finishes, so the mid-span backdate did not survive the span — `last-used` read `1788233044`, the end epoch itself, which independently confirms the workspace was in ordinary use until the moment the span closed. Re-aging was therefore required, with the same deviation parameters:
+
+```text
+$ "$CAND" -- sh -c 'stat -c %Y $L/last-used; date +%s'    1788233044 / 1788233066
+$ "$CAND" -- sh -c 'du -sh --apparent-size $L/worktree'   67G     (the whole payload arrived)
+$ "$CAND" -- touch -d '30 days ago' -- $L/last-used       exit 0
+$ "$CAND" -- sh -c 'stat -c %Y $L/last-used; date +%s'    1785641078 / 1788233090
+$ "$CAND" reclaim --older-than 168h --dry-run             30d 0h  0.1 MiB  stamp  L-19b75db0e26f   (that entry only)
+$ "$CAND" -- sh -c 'ls -1 /srv/rexec/workspaces | wc -l'  110
+$ "$CAND" reclaim --older-than 168h --yes                 (from H2, epoch 1788233122)
+IDLE                SIZE  SIGNAL   WORKSPACE
+30d 0h           0.1 MiB  stamp    L-19b75db0e26f
+1 workspace(s) idle longer than 168h on rexec, 0.1 MiB
+removed rexec:/srv/rexec/workspaces/L-19b75db0e26f
+reclaimed 1 of 1 workspace(s)
+$ echo $?                                                 0
+$ "$CAND" -- sh -c 'ls -1 /srv/rexec/workspaces | wc -l'  109
+$ diff before after                                       2d1
+                                                          < L-19b75db0e26f
+$ "$CAND" reclaim --older-than 168h --yes                 no workspace on rexec has been idle longer than 168h   (exit 0)
+```
+
+**This is the discriminator PV-T15-001 asks for**, now on the candidate: the same workspace, the same command, the same cutoff and the same aged stamp — kept twice while the span ran, removed once it had ended, and a no-op on the immediate repeat. The kept result is therefore attributable to the span and not to the threshold, the stamp, or the workspace's contents. One entry was removed, it is this session's, and the listing is otherwise identical, so no foreign entry was touched.
+
+### First attempt at this rerun (history): the span was killed by its own session
+
+This subsection records an incomplete case. It is kept because the next run needs its readings and its cause, and because an evidence file that quietly omitted a failed attempt would misrepresent what the candidate has been put through.
 
 **Nothing here is a defect of the candidate.** The synchronization was destroyed by the executing agent session's own background-process supervisor, which reaped the client after roughly an hour; rexec reported the interruption correctly and left no residue that the ordinary `reclaim` path could not clear.
 
-### How the slow synchronization was produced
+#### How the slow synchronization was produced
 
 `L` carried a 63 GiB working-tree payload of zero-filled 1 GiB files. The slowness is entirely the **volume of data transferred**: the client is unpatched, the transfer is an ordinary `rexec` synchronization, and the elapsed time is wall-clock time the executor waits out. Calibration immediately before the run, with this candidate, moved a 4 GiB zero-filled payload in 286 s — 14.3 MiB/s, consistent with the 14.6-14.8 MiB/s the first execution measured — so 63 GiB was sized to overrun the `1h` floor by roughly 10 minutes.
 
 Zero-filled content was chosen deliberately over random content, and the choice changes nothing the proof depends on. rexec's rsync mode flags carry no `-z` (`internal/sync/args.go`: `-rlptD --delete --delete-delay`), so every byte crosses the wire uncompressed and costs full wire time either way. What zero-filled content avoids is worker **storage** cost: the worker's ZFS dataset compresses it away, so the transfer does not consume 63 GiB of a volume with 49.7 GiB free and does not endanger the concurrent legs' workspaces.
 
-### What the attempt did establish
+#### What the attempt did establish
 
 One ordinary invocation, `"$CAND" -- true`, from `L` (start epoch 1788224237). Worker workspace `$L` = `/srv/rexec/workspaces/L-3263f3428d7d`, carrying `.rexec-exclusion` (33 bytes, mtime 1788224242) and `last-used` (1788224243) from the first seconds of the span. The transfer was genuine and steady:
 
@@ -213,7 +347,7 @@ dry run: nothing was removed
 
 That row is recorded for completeness only. **It does not carry the proof**: by 1788228036 the transfer had already stopped growing, so the reading cannot be claimed as mid-span. `SIZE` reads `0.0 MiB` because `reclaim` sizes with `du` and the worker's ZFS dataset has compressed the zero-filled payload away.
 
-### The abort
+#### The abort
 
 ```text
 $ (client stderr, captured by the session's background task)
@@ -225,9 +359,9 @@ rexec: interrupted during sync: context canceled
 
 The kill came from the harness that owned the client process, not from rexec, not from the worker, and not from any concurrent leg: the session's background-task supervisor reaped the task at roughly one hour of runtime. Afterwards the worker held the workspace with a stale `.rexec-exclusion` file and **no** live holder — the only worker processes still naming `L-3263f3428d7d` were the probe invocations that were asking the question, identified by argv.
 
-Consequence for the proof: the two mid-span `reclaim --older-than 168h --yes` attempts, and the post-span removal that discriminates them, were never issued against this candidate. PV-T15-001 is therefore **outstanding** on `8c671aef…`.
+Consequence for the proof at the time: the two mid-span `reclaim --older-than 168h --yes` attempts, and the post-span removal that discriminates them, were never issued in this attempt. They were issued in the second leg recorded above, which is what closes PV-T15-001 on `8c671aef…`.
 
-**Method note for the next run.** Do not hold a >1h `rexec` invocation in an agent background task. Detach it from the session's process supervisor (`setsid nohup … >log 2>&1 </dev/null &`) and poll the log with short foreground calls, so the span's lifetime is not bounded by the harness's task lifetime. The rest of the recipe in the appendix stands as written.
+**Method fix, applied by the second leg.** Do not hold a >1h `rexec` invocation in an agent background task. Detach it from the session's process supervisor (`setsid nohup … >log 2>&1 </dev/null &`) and poll the log with short foreground calls, so the span's lifetime is not bounded by the harness's task lifetime. That is exactly what the second leg did, and its span ran 4477 s to a clean exit `0`.
 
 ## Live-state footprint
 
@@ -257,17 +391,34 @@ No foreign entry was ever selected for removal: every `--yes` in this rerun ran 
 
 Local fixtures under `/tmp/fr031-t15-rerun/` and `/var/tmp/fr031-t15-rerun/` are this session's own; the 63 GiB payload was deleted after the run, leaving 328 KiB under `/var/tmp/fr031-t15-rerun` and 264 KiB under `/tmp/fr031-t15-rerun`.
 
+The second leg closed out the same way. It created exactly two worker entries and removed both:
+
+| Entry | Created by | Removed by |
+| --- | --- | --- |
+| `L-19b75db0e26f` | the 4477 s PV-T15-001 synchronization | `"$CAND" reclaim --older-than 168h --yes` (epoch 1788233122; one entry listed, this one) |
+| `H2-44ee52a85426` (listed as `H-44ee52a85426`) | the helper repository | `"$CAND" clean --all` from `H2`, last |
+
+```text
+$ (final, over plain ssh so that no new workspace is created)
+  session entries matching ^(L-|M-|probe-|H-):             none
+  /srv/rexec/workspaces entries:                           108
+  /srv/rexec/workspaces/git-context-04aa465784ca:          present, mtime 1788205945 — older than this
+                                                           leg's first command (1788228519), so untouched
+```
+
+Its only hand-made worker-side mutations were the two `touch -d '30 days ago'` backdates of its own `L-19b75db0e26f` stamp; it killed no process. Both of its `--yes` removals ran against a listing containing exactly one entry, its own, and the 108-entry final listing matches the first leg's. Local fixtures under `/tmp/fr031-t15-span/` and `/var/tmp/fr031-t15-span/` are this leg's own; the 66 GiB payload was deleted after the run, leaving 176 KiB under `/var/tmp/fr031-t15-span` and 196 KiB under `/tmp/fr031-t15-span`.
+
 ## Result
 
 | Proof | Verdict against `8c671aef…` |
 | --- | --- |
 | PV-T15-002 | **holds** — with the separate holder killed mid-command, `reclaim` and `clean --all` both contended, kept the workspace and exited `0`, while `clean --cache` left the exclusion object on inode `4362366` and the wrapper's hold intact (exclusive probe `1`, shared probe `0`) with the stamp gone and removal still excluded afterwards; the invocation finished `0` with the pass-through classification |
-| PV-T15-001 | **outstanding** — the span was destroyed by the executing session's process supervisor at ~3560 s, before any mid-span removal attempt; no candidate defect was observed, and the proof still rests on the superseded binary in the appendix |
-| REQ-030 (live half) | **holds for what ran** — every case in this rerun was driven by `dist/rexec-v0.6.0-linux-amd64` by absolute path at the SHA256 recorded in EV-007; the `darwin/arm64` artifact was never executed |
+| PV-T15-001 | **holds** — a 4477 s synchronization (start 1788228567, end 1788233044, exit `0`) was a candidate at the natural `1h` floor mid-transfer with no `(no exclusion object: …)` note, refused `reclaim --older-than 168h --yes` twice at 3742 s and 4061 s with the payload growing 56G to 61G between them (`in use by a run on the worker, kept`, `reclaimed 0 of 1`, exit `0`), and was removed by the same command after the span (`reclaimed 1 of 1`, exit `0`, root count 110 to 109, one-line diff), with an immediate repeat a no-op |
+| REQ-030 (live half) | **holds** — every case in both legs of this rerun was driven by `dist/rexec-v0.6.0-linux-amd64` by absolute path at the SHA256 recorded in EV-007; the `darwin/arm64` artifact was never executed |
 
 ## Deviations from the plan text
 
-One, the same one the appendix records: wherever T15.3 and T15.4 say `--older-than 1h`, this run substitutes a `touch -d '30 days ago'` backdate of **this session's own stamp** plus `--older-than 168h`, the substitution the owner authorized for T8 and T10 (`release-acceptance.md`, "Authorized deviation"; `released-client-interop.md`). The reason is unchanged: the `1h` cutoff selected 110 candidates of which all but this session's were foreign, and `reclaim` has no per-entry selector, so `--yes` there is forbidden by plan §3.4.
+One, the same one the appendix records: wherever T15.3 and T15.4 say `--older-than 1h`, this run substitutes a `touch -d '30 days ago'` backdate of **this session's own stamp** plus `--older-than 168h`, the substitution the owner authorized for T8 and T10 (`release-acceptance.md`, "Authorized deviation"; `released-client-interop.md`). The reason is unchanged: the `1h` cutoff selected 110 candidates in the first leg and 109 in the second, of which all but this session's own were foreign, and `reclaim` has no per-entry selector, so `--yes` there is forbidden by plan §3.4.
 
 ## Gates
 
