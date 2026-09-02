@@ -65,6 +65,7 @@ type rawRoot struct {
 
 	Sync *struct {
 		Exclude    []string `toml:"exclude"`
+		Preserve   []string `toml:"preserve"`
 		MaxPasses  *int     `toml:"max_passes"`
 		LockWait   *bool    `toml:"lock_wait"`
 		GitContext *bool    `toml:"git_context"`
@@ -281,6 +282,7 @@ func definedKeys(md toml.MetaData) map[string]bool {
 		"sync.max_passes",
 		"sync.lock_wait",
 		"sync.exclude",
+		"sync.preserve",
 		"sync.git_context",
 		"logging.enabled",
 		"logging.history_max_bytes",
@@ -413,6 +415,17 @@ func applyOperational(cfg *Root, raw rawRoot) error {
 			}
 		}
 		cfg.Sync.Exclude = append([]string(nil), raw.Sync.Exclude...)
+		seenPreserve := make(map[string]struct{}, len(raw.Sync.Preserve))
+		for _, rel := range raw.Sync.Preserve {
+			if err := validatePreservePath(rel); err != nil {
+				return errorf(ReasonSyncPathUnsafe, "sync.preserve", "%q is not an exact repository-root-relative path: %v", rel, err)
+			}
+			if _, duplicate := seenPreserve[rel]; duplicate {
+				return errorf(ReasonSyncPathUnsafe, "sync.preserve", "%q is declared more than once", rel)
+			}
+			seenPreserve[rel] = struct{}{}
+		}
+		cfg.Sync.Preserve = append([]string(nil), raw.Sync.Preserve...)
 	}
 
 	if raw.Logging != nil {
@@ -450,6 +463,28 @@ func applyOperational(cfg *Root, raw rawRoot) error {
 	if len(raw.Env) > 0 {
 		cfg.Env = make(map[string]string, len(raw.Env))
 		maps.Copy(cfg.Env, raw.Env)
+	}
+	return nil
+}
+
+func validatePreservePath(rel string) error {
+	switch {
+	case rel == "", strings.TrimSpace(rel) != rel:
+		return errors.New("the path is empty or has leading or trailing whitespace")
+	case strings.ContainsAny(rel, "\\\n\r\x00"):
+		return errors.New("backslashes, newlines, and NUL bytes are not allowed")
+	case path.IsAbs(rel), filepath.IsAbs(rel):
+		return errors.New("absolute paths are not allowed")
+	case path.Clean(rel) != rel, rel == ".":
+		return errors.New("the path must already be canonical, without '.', '..', empty, or trailing-slash components")
+	case strings.ContainsAny(rel, "*?["):
+		return errors.New("rsync glob metacharacters are not allowed")
+	}
+	parts := strings.Split(rel, "/")
+	for i, part := range parts {
+		if strings.EqualFold(part, ".git") || i == 0 && part == ".rexec" {
+			return errors.New("the path overlaps mandatory local-only metadata")
+		}
 	}
 	return nil
 }

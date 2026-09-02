@@ -1,6 +1,9 @@
 package sync
 
-import "strings"
+import (
+	"path"
+	"strings"
+)
 
 // FilterKind is the rsync filter-rule kind a pattern is emitted as.
 //
@@ -36,6 +39,14 @@ const (
 	// would preserve it forever. Hiding leaves rexec free to delete it while
 	// still never transferring the worktree itself.
 	KindHide
+
+	// KindProtect emits `P PATTERN`: a receiver-only rule that prevents
+	// deletion without making the matching local path eligible for upload.
+	KindProtect
+
+	// KindRisk emits `R PATTERN`: receiver content matching it remains eligible
+	// for deletion even below a protected ancestor.
+	KindRisk
 )
 
 // FilterRule is one rsync filter rule: a pattern plus the kind it is applied
@@ -51,8 +62,13 @@ type FilterRule struct {
 // Arg renders the rule as the single argv element rsync expects.
 func (r FilterRule) Arg() string {
 	prefix := "-p "
-	if r.Kind == KindHide {
+	switch r.Kind {
+	case KindHide:
 		prefix = "H "
+	case KindProtect:
+		prefix = "P "
+	case KindRisk:
+		prefix = "R "
 	}
 	return "--filter=" + prefix + r.Pattern
 }
@@ -84,10 +100,28 @@ func FilterRules(excludes, nested []string) []FilterRule {
 	return rules
 }
 
-// filterRules is the Syncer's own rule list: its configured exclusion order,
-// with the nested worktrees it was constructed with marked as hide rules.
+// filterRules is the Syncer's complete ordered policy. Preserve rules lead so
+// their exact protection wins first-match evaluation; risk then protect for
+// each ancestor lets a live directory delete ordinary siblings without itself
+// being removed. cleanupPreservedPaths supplies the corresponding directory
+// scan when an ancestor is absent. The direct nested-worktree purge remains
+// authoritative even when a caller constructs conflicting preserve policy.
 func (s *Syncer) filterRules() []FilterRule {
-	return FilterRules(s.Excludes, s.NestedWorktrees)
+	rules := make([]FilterRule, 0, len(s.Preserve)*3+len(s.Excludes))
+	for _, rel := range s.Preserve {
+		pattern := "/" + rel
+		rules = append(rules,
+			FilterRule{Kind: KindHide, Pattern: pattern},
+			FilterRule{Kind: KindProtect, Pattern: pattern},
+		)
+		for ancestor := path.Dir(rel); ancestor != "."; ancestor = path.Dir(ancestor) {
+			rules = append(rules,
+				FilterRule{Kind: KindRisk, Pattern: "/" + ancestor + "/**"},
+				FilterRule{Kind: KindProtect, Pattern: "/" + ancestor},
+			)
+		}
+	}
+	return append(rules, FilterRules(s.Excludes, s.NestedWorktrees)...)
 }
 
 // nestedWorktreeRels converts the anchored nested-worktree patterns

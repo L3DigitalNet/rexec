@@ -40,6 +40,7 @@ UV_CACHE_DIR = "{remote_cache}/uv"
 
 [sync]
 exclude = ["dist/", "/coverage"]
+preserve = ["build/go-verify.stamp", "reports/cache"]
 max_passes = 4
 lock_wait = false
 

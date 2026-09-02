@@ -190,12 +190,13 @@ type ExecutionPolicy struct {
 	Jobs         int
 }
 
-// SyncPolicy owns synchronization bounds and the configured exclusion list.
+// SyncPolicy owns synchronization bounds and configured path policy.
 // [sync].exclude is the sole configured exclusion authority in schema 1; a
 // `.rexecignore` file is rejected rather than merged, so an exclusion can
 // never be silently dropped during migration (FR-008, DR-001).
 type SyncPolicy struct {
 	Exclude   []string
+	Preserve  []string
 	MaxPasses int
 	LockWait  bool
 
@@ -360,6 +361,7 @@ func (r Root) Effective() []Setting {
 		r.setting("sync.max_passes", strconv.Itoa(r.Sync.MaxPasses)),
 		r.setting("sync.lock_wait", strconv.FormatBool(r.Sync.LockWait)),
 		r.setting("sync.exclude", strings.Join(r.Sync.Exclude, ",")),
+		r.setting("sync.preserve", strings.Join(r.Sync.Preserve, ",")),
 		r.setting("sync.git_context", strconv.FormatBool(r.Sync.GitContext)),
 		r.setting("logging.enabled", strconv.FormatBool(r.Logging.Enabled)),
 		r.setting("logging.history_max_bytes", strconv.FormatInt(r.Logging.HistoryMaxBytes, 10)),

@@ -76,6 +76,9 @@ func TestLoadRootValidSchemaRoundTrip(t *testing.T) {
 	if want := []string{"dist/", "/coverage"}; !equalStrings(cfg.Sync.Exclude, want) {
 		t.Errorf("Sync.Exclude = %v, want %v (declared order preserved)", cfg.Sync.Exclude, want)
 	}
+	if want := []string{"build/go-verify.stamp", "reports/cache"}; !equalStrings(cfg.Sync.Preserve, want) {
+		t.Errorf("Sync.Preserve = %v, want %v (declared order preserved)", cfg.Sync.Preserve, want)
+	}
 	if !equalStrings(cfg.Debian.Packages, []string{"build-essential", "pkg-config"}) {
 		t.Errorf("Debian.Packages = %v", cfg.Debian.Packages)
 	}
@@ -161,6 +164,7 @@ func TestLoadRootEffectiveOutputNamesDefaultsAndDeclarations(t *testing.T) {
 		"execution.auto_parallel":           "true",
 		"sync.max_passes":                   "3",
 		"sync.lock_wait":                    "true",
+		"sync.preserve":                     "",
 		"sync.git_context":                  "false",
 		"logging.enabled":                   "true",
 		"logging.history_max_bytes":         "5242880",
@@ -188,7 +192,7 @@ func TestLoadRootEffectiveOutputNamesDefaultsAndDeclarations(t *testing.T) {
 		t.Fatalf("LoadRoot(full): %v", err)
 	}
 	fullGot := effective(t, fullCfg)
-	for _, key := range []string{"ssh.connect_timeout_seconds", "execution.jobs", "sync.max_passes", "logging.history_max_bytes"} {
+	for _, key := range []string{"ssh.connect_timeout_seconds", "execution.jobs", "sync.max_passes", "sync.preserve", "logging.history_max_bytes"} {
 		if s := fullGot[key]; s.Source != config.SourceFile {
 			t.Errorf("Effective[%q].Source = %q, want %q", key, s.Source, config.SourceFile)
 		}
@@ -483,6 +487,41 @@ func TestLoadRootRejections(t *testing.T) {
 		{
 			name:       "sync exclude with a newline",
 			files:      map[string]string{config.RootFileName: validHeader + "[sync]\nexclude = [\"dist/\\nsecrets/\"]\n"},
+			wantReason: config.ReasonSyncPathUnsafe,
+		},
+		{
+			name:       "empty sync preserve",
+			files:      map[string]string{config.RootFileName: validHeader + "[sync]\npreserve = [\"\"]\n"},
+			wantReason: config.ReasonSyncPathUnsafe,
+		},
+		{
+			name:       "absolute sync preserve",
+			files:      map[string]string{config.RootFileName: validHeader + "[sync]\npreserve = [\"/build/stamp\"]\n"},
+			wantReason: config.ReasonSyncPathUnsafe,
+		},
+		{
+			name:       "traversing sync preserve",
+			files:      map[string]string{config.RootFileName: validHeader + "[sync]\npreserve = [\"build/../stamp\"]\n"},
+			wantReason: config.ReasonSyncPathUnsafe,
+		},
+		{
+			name:       "directory-shaped sync preserve",
+			files:      map[string]string{config.RootFileName: validHeader + "[sync]\npreserve = [\"build/cache/\"]\n"},
+			wantReason: config.ReasonSyncPathUnsafe,
+		},
+		{
+			name:       "glob sync preserve",
+			files:      map[string]string{config.RootFileName: validHeader + "[sync]\npreserve = [\"build/*.stamp\"]\n"},
+			wantReason: config.ReasonSyncPathUnsafe,
+		},
+		{
+			name:       "duplicate sync preserve",
+			files:      map[string]string{config.RootFileName: validHeader + "[sync]\npreserve = [\"build/stamp\", \"build/stamp\"]\n"},
+			wantReason: config.ReasonSyncPathUnsafe,
+		},
+		{
+			name:       "sync preserve overlaps git metadata",
+			files:      map[string]string{config.RootFileName: validHeader + "[sync]\npreserve = [\"fixtures/.git/HEAD\"]\n"},
 			wantReason: config.ReasonSyncPathUnsafe,
 		},
 		{

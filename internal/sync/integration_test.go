@@ -558,6 +558,71 @@ func TestIntegrationKeepsExcludedContentUnderALiveDirectory(t *testing.T) {
 	}
 }
 
+func TestIntegrationPreserveKeepsExactWorkerPathUnderAbsentLocalParent(t *testing.T) {
+	t.Parallel()
+	requireRsync(t)
+
+	local, remote := tempRepo(t), t.TempDir()
+	writeFile(t, filepath.Join(local, "keep.txt"), "keep\n")
+	writeFile(t, filepath.Join(remote, "build", "go-verify.stamp"), "worker state\n")
+	writeFile(t, filepath.Join(remote, "build", "stale-sibling.txt"), "delete me\n")
+	writeFile(t, filepath.Join(remote, "ordinary", "excluded.stamp"), "perishable\n")
+
+	root := config.Root{Sync: config.SyncPolicy{
+		Exclude:   []string{"ordinary/excluded.stamp"},
+		Preserve:  []string{"build/go-verify.stamp"},
+		MaxPasses: 3,
+	}}
+	s, err := NewRoot(root, local, remote, nil)
+	if err != nil {
+		t.Fatalf("NewRoot: %v", err)
+	}
+	s.Stderr = os.Stderr
+	if _, err := s.Converge(t.Context()); err != nil {
+		t.Fatalf("Converge: %v", err)
+	}
+
+	mustExist(t, filepath.Join(remote, "build", "go-verify.stamp"))
+	mustNotExist(t, filepath.Join(remote, "build", "stale-sibling.txt"))
+	mustNotExist(t, filepath.Join(remote, "ordinary"))
+	mustExist(t, filepath.Join(remote, "keep.txt"))
+}
+
+func TestIntegrationPreserveDeletesNonPreservedSiblingUnderLiveParent(t *testing.T) {
+	t.Parallel()
+	requireRsync(t)
+
+	local, remote := tempRepo(t), t.TempDir()
+	writeFile(t, filepath.Join(local, "build", "source.txt"), "source\n")
+	writeFile(t, filepath.Join(local, "build", "go-verify.stamp"), "local state\n")
+	writeFile(t, filepath.Join(remote, "build", "go-verify.stamp"), "worker state\n")
+	writeFile(t, filepath.Join(remote, "build", "stale-sibling.txt"), "delete me\n")
+
+	root := config.Root{Sync: config.SyncPolicy{
+		Preserve:  []string{"build/go-verify.stamp"},
+		MaxPasses: 3,
+	}}
+	s, err := NewRoot(root, local, remote, nil)
+	if err != nil {
+		t.Fatalf("NewRoot: %v", err)
+	}
+	s.Stderr = os.Stderr
+	if _, err := s.Converge(t.Context()); err != nil {
+		t.Fatalf("Converge: %v", err)
+	}
+
+	mustExist(t, filepath.Join(remote, "build", "go-verify.stamp"))
+	mustExist(t, filepath.Join(remote, "build", "source.txt"))
+	mustNotExist(t, filepath.Join(remote, "build", "stale-sibling.txt"))
+	got, err := os.ReadFile(filepath.Join(remote, "build", "go-verify.stamp")) // #nosec G304 -- test sandbox path.
+	if err != nil {
+		t.Fatalf("read preserved worker path: %v", err)
+	}
+	if string(got) != "worker state\n" {
+		t.Errorf("preserved content = %q, want worker bytes unchanged", got)
+	}
+}
+
 // Issue #11 against the real rsync: a nested worktree copy that reached the
 // mirror before the rule existed must be deleted, not preserved.
 //
@@ -605,6 +670,39 @@ func TestIntegrationNestedWorktreeCopyIsDeletedFromTheMirror(t *testing.T) {
 	// The nested worktree's own content was never sent: the mirror has the
 	// parent directory and nothing below it.
 	mustNotExist(t, filepath.Join(remote, ".claude", "worktrees", "leg-h", "after.txt"))
+}
+
+func TestIntegrationNestedWorktreePurgeOverridesPreserve(t *testing.T) {
+	local, home := gitFixture(t)
+	git(t, home, local, "worktree", "add", "--quiet", "-b", "leg-preserved", ".claude/worktrees/leg-preserved")
+
+	remote := t.TempDir()
+	poison := filepath.Join(remote, ".claude", "worktrees", "leg-preserved", "poison.txt")
+	writeFile(t, poison, "must be purged\n")
+
+	excludes, err := BuildRootExcludes(local, config.SyncPolicy{})
+	if err != nil {
+		t.Fatalf("BuildRootExcludes: %v", err)
+	}
+	nested, err := NestedWorktreeExcludes(local)
+	if err != nil {
+		t.Fatalf("NestedWorktreeExcludes: %v", err)
+	}
+	s := &Syncer{
+		LocalRoot:       local,
+		RemoteWorktree:  remote,
+		Excludes:        excludes,
+		Preserve:        []string{".claude/worktrees/leg-preserved"},
+		NestedWorktrees: nested,
+		MaxPasses:       3,
+		Stderr:          os.Stderr,
+	}
+	if _, err := s.Converge(t.Context()); err != nil {
+		t.Fatalf("Converge: %v", err)
+	}
+
+	mustNotExist(t, poison)
+	mustNotExist(t, filepath.Join(remote, ".claude", "worktrees", "leg-preserved"))
 }
 
 // The purge is what covers the case the hide rule cannot reach: when the

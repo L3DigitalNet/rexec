@@ -123,8 +123,8 @@ const (
 	// preserves none of the knowledge the table exists to keep.
 	ReasonRoutingIncomplete Reason = "config_routing_incomplete"
 
-	// ReasonSyncPathUnsafe means a [sync].exclude entry is empty, absolute, or
-	// carries characters that would not survive as one rsync argument.
+	// ReasonSyncPathUnsafe means a [sync].exclude or [sync].preserve entry is
+	// unsafe for its declared rsync semantics.
 	ReasonSyncPathUnsafe Reason = "config_sync_path_unsafe"
 
 	// ReasonValueOutOfRange covers bounded operational values outside [ssh].

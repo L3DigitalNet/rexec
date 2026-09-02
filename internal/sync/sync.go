@@ -170,6 +170,12 @@ type Syncer struct {
 	// NestedWorktrees, never from a pattern's spelling.
 	Excludes []string
 
+	// Preserve names exact repository-root-relative paths that stay worker-side
+	// across synchronization. filterRules emits their anchored sender-hide and
+	// receiver rules; cleanupPreservedPaths makes exact deletion possible when
+	// rsync would otherwise remove an absent ancestor wholesale.
+	Preserve []string
+
 	// NestedWorktrees are the anchored patterns for the linked `git worktree`
 	// checkouts discovered under LocalRoot at construction, also present in
 	// Excludes. Besides letting the command layer report what was withheld, it
@@ -290,6 +296,7 @@ func NewRoot(root config.Root, localRoot, remoteWorktree string, remoteShell []s
 		LocalRoot:       localRoot,
 		RemoteWorktree:  remoteWorktree,
 		Excludes:        rootExcludesFrom(mandatory, root.Sync),
+		Preserve:        append([]string(nil), root.Sync.Preserve...),
 		NestedWorktrees: nested,
 		MaxPasses:       root.Sync.MaxPasses,
 		RemoteShell:     remoteShell,
@@ -418,8 +425,8 @@ func (s *Syncer) Converge(ctx context.Context) (int, error) {
 
 	// The initial pass is not itemized: it is expected to transfer a lot, and
 	// its report would say nothing about stability anyway.
-	_, err := s.push(ctx, false /* itemize */)
-	passes++
+	initial, err := s.push(ctx, false /* itemize */)
+	passes += initial.invocations
 	if err != nil {
 		return passes, err
 	}
@@ -452,7 +459,7 @@ func (s *Syncer) Converge(ctx context.Context) (int, error) {
 		itemized++
 		prev, prevSnap = last, lastSnap
 		last, err = s.push(ctx, true /* itemize */)
-		passes++
+		passes += last.invocations
 		if err != nil {
 			return passes, err
 		}
@@ -547,6 +554,10 @@ func dedupePaths(lists ...[]string) []string {
 // passResult reports what one rsync pass observed. code and argv are carried
 // out of push so Converge can describe the pass it gave up on.
 type passResult struct {
+	// invocations includes the main transfer and any preserve cleanup transfers
+	// that had to materialize absent ancestors for receiver-side deletion.
+	invocations int
+
 	// changed is true when the pass saw the source move under it.
 	changed bool
 
@@ -578,13 +589,17 @@ type passResult struct {
 // true, since its report is empty by construction and must never be mistaken
 // for stability.
 func (s *Syncer) push(ctx context.Context, itemize bool) (passResult, error) {
+	cleanupInvocations, err := s.cleanupPreservedPaths(ctx)
+	if err != nil {
+		return passResult{invocations: cleanupInvocations}, err
+	}
 	argv := BuildArgs(s.rsyncPath(), s.source(), s.destination(), s.RemoteShell, s.filterRules(), itemize)
 	out, code, err := s.run(ctx, exec.Cmd{Argv: argv, Stderr: s.Stderr})
 	if err != nil {
-		return passResult{}, fmt.Errorf("sync: rsync push: %w", err)
+		return passResult{invocations: cleanupInvocations + 1}, fmt.Errorf("sync: rsync push: %w", err)
 	}
 
-	res := passResult{code: code, argv: argv}
+	res := passResult{code: code, argv: argv, invocations: cleanupInvocations + 1}
 	itemized := 0
 	if itemize {
 		res.paths = ItemizedPaths(out)
