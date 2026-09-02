@@ -2149,6 +2149,7 @@ func (rc *runContext) newSyncer(worktree string) (*sync.Syncer, error) {
 	}
 	syncer.ResolveRemotePath = rc.client.ResolveUnderRoot
 	syncer.RemoveRemote = rc.client.RemoveManyUnderRoot
+	syncer.VerifyRemotePath = rc.client.VerifyContainedPath
 	syncer.Stderr = os.Stderr
 	return syncer, nil
 }

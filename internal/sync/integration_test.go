@@ -590,6 +590,37 @@ func TestIntegrationPreserveKeepsExactWorkerPathUnderAbsentLocalParent(t *testin
 	mustExist(t, filepath.Join(remote, "keep.txt"))
 }
 
+func TestIntegrationPreserveCleanupRefusesSymlinkedAbsentAncestor(t *testing.T) {
+	t.Parallel()
+	requireRsync(t)
+
+	local, remote := tempRepo(t), t.TempDir()
+	external := t.TempDir()
+	writeFile(t, filepath.Join(local, "keep.txt"), "keep\n")
+	writeFile(t, filepath.Join(external, "go-verify.stamp"), "worker state\n")
+	canary := filepath.Join(external, "must-survive.txt")
+	writeFile(t, canary, "outside the mirror\n")
+	if err := os.Symlink(external, filepath.Join(remote, "build")); err != nil {
+		t.Fatalf("symlink preserve root: %v", err)
+	}
+
+	root := config.Root{Sync: config.SyncPolicy{
+		Preserve:  []string{"build/go-verify.stamp"},
+		MaxPasses: 3,
+	}}
+	s, err := NewRoot(root, local, remote, nil)
+	if err != nil {
+		t.Fatalf("NewRoot: %v", err)
+	}
+	s.Stderr = os.Stderr
+	if _, err := s.Converge(t.Context()); err == nil {
+		t.Fatal("Converge succeeded through a symlinked preserve cleanup root")
+	}
+
+	mustExist(t, canary)
+	mustExist(t, filepath.Join(external, "go-verify.stamp"))
+}
+
 func TestIntegrationPreserveDeletesNonPreservedSiblingUnderLiveParent(t *testing.T) {
 	t.Parallel()
 	requireRsync(t)

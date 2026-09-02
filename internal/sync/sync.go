@@ -234,11 +234,10 @@ type Syncer struct {
 	// separate from ResolveRemotePath because `realpath -e` cannot tell that
 	// legitimate absence from an escape.
 	//
-	// Nil leaves a hosted Syncer with the released behavior — the caller's
-	// single pre-transfer proof and nothing per pass — rather than failing
-	// closed, the same asymmetry RemoveRemote applies: a hosted caller that has
-	// not wired the hook must still be able to synchronize. Local mode never
-	// consults it and walks the components itself. See
+	// Git-context materialization preserves the released nil-hook behavior and
+	// degrades safely. Preserve cleanup is destructive and requires this hook
+	// in hosted mode; it fails closed before rsync when the hook is absent.
+	// Local mode never consults it and walks the components itself. See
 	// [Syncer.verifyPassDest].
 	VerifyRemotePath func(ctx context.Context, root, target string) error
 }

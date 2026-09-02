@@ -52,7 +52,14 @@ func (s *Syncer) cleanupPreservedPaths(ctx context.Context) (invocations int, re
 				FilterRule{Kind: KindProtect, Pattern: pattern},
 			)
 		}
-		dest := remoteSpec(s.Host, withTrailingSlash(path.Join(s.RemoteWorktree, group.root)))
+		destPath := path.Join(s.RemoteWorktree, group.root)
+		if s.Host != "" && s.VerifyRemotePath == nil {
+			return invocations, errors.New("sync: preserve cleanup containment verifier is unavailable")
+		}
+		if err := s.verifyPassDest(ctx, s.RemoteWorktree, destPath); err != nil {
+			return invocations, fmt.Errorf("sync: refuse preserve cleanup destination %q: %w", group.root, err)
+		}
+		dest := remoteSpec(s.Host, withTrailingSlash(destPath))
 		argv := BuildArgs(s.rsyncPath(), withTrailingSlash(source), dest, s.RemoteShell, rules, false)
 		_, code, runErr := s.run(ctx, exec.Cmd{Argv: argv, Stderr: s.Stderr})
 		invocations++
