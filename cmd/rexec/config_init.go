@@ -136,6 +136,12 @@ host = "rexec"
 # rules and the built-in defaults. This is the only configured exclusion authority.
 #exclude = [".env", ".env.*", "scratch/"]
 
+# preserve: exact repository-relative paths withheld from the sender and protected from
+# receiver deletion, so worker-generated state remains when the path is absent locally.
+# Unlike exclude, which is perishable when its local parent disappears, preserve keeps
+# the named worker path. Do not use patterns here.
+#preserve = ["build/go-verify.stamp"]
+
 # max_passes: how many convergence passes may run while waiting for the source tree to
 # stop changing. Exceeding it fails without starting the command.
 #max_passes = 3

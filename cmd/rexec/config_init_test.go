@@ -65,6 +65,25 @@ func TestRootTemplateGitContextCommentStatesTheNarrowedBoundary(t *testing.T) {
 	}
 }
 
+// Preserve is intentionally not another exclusion spelling: it withholds one
+// exact worker-owned path from the sender and protects it from receiver
+// deletion when its local parent vanishes (GitHub #19).
+func TestRootTemplatePreserveStatesThePersistenceBoundary(t *testing.T) {
+	t.Parallel()
+
+	for _, want := range []string{
+		"exact repository-relative paths",
+		"withheld from the sender and protected from\n# receiver deletion",
+		"remains when the path is absent locally",
+		"exclude, which is perishable when its local parent disappears",
+		"#preserve = [\"build/go-verify.stamp\"]",
+	} {
+		if !strings.Contains(rootConfigTemplate, want) {
+			t.Errorf("the root template's preserve comment does not state %q", want)
+		}
+	}
+}
+
 // The template documents every section schema 1 accepts, because it is what a
 // user reads before writing a configuration by hand.
 func TestRootTemplateCoversEverySection(t *testing.T) {
@@ -126,6 +145,9 @@ func TestRootTemplateParsesWhenUncommented(t *testing.T) {
 	}
 	if cfg.Env["UV_CACHE_DIR"] != "{remote_cache}/uv" {
 		t.Errorf("env[UV_CACHE_DIR] = %q, want the template's placeholder value", cfg.Env["UV_CACHE_DIR"])
+	}
+	if got, want := cfg.Sync.Preserve, "build/go-verify.stamp"; len(got) != 1 || got[0] != want {
+		t.Errorf("sync.preserve = %v, want [%q]", got, want)
 	}
 	if len(cfg.Tools) == 0 {
 		t.Error("the template documents no [tools] declaration that actually decodes")
