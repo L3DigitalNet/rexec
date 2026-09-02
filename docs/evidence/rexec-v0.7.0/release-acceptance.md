@@ -44,11 +44,11 @@ The release owner must confirm that the candidate does **not** add any of the fo
 
 | Evidence | Required result | Status / recorded evidence |
 | --- | --- | --- |
-| Clean committed candidate base and version | Candidate is built as `v0.7.0`; source commit and artifact checksums are recorded. | Pending |
-| `rexec -- make go-check` | Complete Go gate succeeds on the candidate source. | Pending |
-| Worker and command tests | `internal/worker`, `internal/sync`, and `cmd/rexec` test evidence covers #18, #19, and #20. | Pending |
-| Documentation format and lint | README, usage reference, and this record pass their targeted checks. | Pending |
-| Scope audit | Production diff maps only to the table above and every rejected expansion is absent. | Pending |
+| Clean committed candidate base and version | Candidate is built as `v0.7.0`; source commit and artifact checksums are recorded. | Complete at clean commit `72ce7909d2a690539031c25bd8e2fc747f5d5f8f`. `rexec --pull dist -- make go-release-build VERSION=v0.7.0` exited `0`. Linux/amd64: 4,546,722 bytes, SHA-256 `723cc9c9446e2b9ac67e4724a59491bf81c51ec1661104848a3627cab8b1f992`; Darwin/arm64: 4,232,354 bytes, SHA-256 `26c9a49b5fe2bcede2cb5eab1177f3a08faf20a023b52cdfffab92112340b97b`. `sha256sum -c` and the Linux artifact's `--version` both exited `0`; version output was `rexec v0.7.0`. |
+| `rexec -- make go-check` | Complete Go gate succeeds on the candidate source. | Complete, exit `0`. The first run exposed two task-owned lint findings; commit `rev-208` corrected them, targeted config/sync tests exited `0`, and the full rerun passed format, module, vet, lint, race/coverage tests, build, and vulnerability scan with `0 issues` and no called vulnerabilities. |
+| Worker and command tests | `internal/worker`, `internal/sync`, and `cmd/rexec` test evidence covers #18, #19, and #20. | Complete in the full gate: `cmd/rexec` 85.7%, `internal/sync` 91.0%, and `internal/worker` 86.6% statement coverage, with every package passing. Earlier focused integrated checks for those three packages also exited `0`. |
+| Documentation format and lint | README, usage reference, and this record pass their targeted checks. | Complete. Git-tracked Markdown/structured text passed Prettier and Markdown passed markdownlint; the two tracked `.claude` files intentionally absent from the worker mirror passed the same exact local checks. `technical-writer validate` checked README, usage, this evidence record, and both specs with 0 errors or warnings. The worker spec passed official validation; the tool spec retains only the inherited `SV-APX-FULLONLY` finding recorded in `docs/TODO.md`. |
+| Scope audit | Production diff maps only to the table above and every rejected expansion is absent. | Parent diff inventory complete for both repositories: every production path maps to #18, #19, or #20, and source/help searches found none of the rejected runtime surfaces. Independent verifier/security review pending. |
 
 ## Worker-baseline cutover
 
