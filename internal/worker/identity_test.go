@@ -37,7 +37,7 @@ func TestIdentityDigestCoversEveryField(t *testing.T) {
 		"checksum":     func(i *Identity) { i.Checksum = "sha256:" + strings.Repeat("b", 64) },
 		"mechanism":    func(i *Identity) { i.Mechanism = config.MechanismNative },
 		"mise_version": func(i *Identity) { i.MiseVersion = "2026.9.0" },
-		"store_schema": func(i *Identity) { i.StoreSchema = "store-v2" },
+		"store_schema": func(i *Identity) { i.StoreSchema = "store-v1" },
 	}
 	seen := map[string]string{base.Digest(): "base"}
 	for field, mutate := range mutations {

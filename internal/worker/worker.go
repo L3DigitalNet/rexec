@@ -53,12 +53,12 @@ const (
 	// ProtocolSchema names this package's fixed client-driven operation set:
 	// the scripts in protocol.go, their argv order, and their stdin/stdout
 	// handshake.
-	ProtocolSchema = "client-protocol-v1"
+	ProtocolSchema = "client-protocol-v2"
 
 	// StoreSchema names the shared-store layout generation. It appears as a
 	// path component of every owned store root, which is what makes a schema
 	// change a new root rather than a reinterpretation of existing bytes.
-	StoreSchema = "store-v1"
+	StoreSchema = "store-v2"
 
 	// ReceiptSchema names the receipt document this client writes and accepts.
 	ReceiptSchema = "receipt-v1"

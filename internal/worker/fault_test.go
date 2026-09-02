@@ -123,6 +123,63 @@ func TestTamperedReceiptForcesReconvergence(t *testing.T) {
 	}
 }
 
+func TestMissingBrokenOrEscapedContributionForcesReconvergence(t *testing.T) {
+	for _, damage := range []string{"missing", "broken", "escaped"} {
+		t.Run(damage, func(t *testing.T) {
+			w := newFakeWorker(t)
+			c := w.converger()
+			req := newRequest(t, w, coreTool("node", "22.11.0"))
+			id := req.Identities[0]
+			if _, err := c.Converge(t.Context(), req); err != nil {
+				t.Fatalf("Converge() prime error = %v, want nil", err)
+			}
+
+			contribution := filepath.Join(w.toolPath(id), contributionRelPath)
+			switch damage {
+			case "missing":
+				if err := os.Remove(contribution); err != nil {
+					t.Fatalf("Remove(%q) error = %v, want nil", contribution, err)
+				}
+			case "broken":
+				resolved, err := filepath.EvalSymlinks(contribution)
+				if err != nil {
+					t.Fatalf("EvalSymlinks(%q) error = %v, want nil", contribution, err)
+				}
+				if err := os.RemoveAll(resolved); err != nil {
+					t.Fatalf("RemoveAll(%q) error = %v, want nil", resolved, err)
+				}
+			case "escaped":
+				if err := os.Remove(contribution); err != nil {
+					t.Fatalf("Remove(%q) error = %v, want nil", contribution, err)
+				}
+				if err := os.Symlink(w.root, contribution); err != nil {
+					t.Fatalf("Symlink(%q, %q) error = %v, want nil", w.root, contribution, err)
+				}
+			}
+
+			found, rejected, err := c.Warm(t.Context(), req)
+			if err != nil {
+				t.Fatalf("Warm() error = %v, want nil", err)
+			}
+			if len(found) != 0 || rejected[id.Digest()] != ReasonInstallFailed {
+				t.Fatalf("Warm() found = %v, rejected = %v, want no warm receipt and %q", found, rejected, ReasonInstallFailed)
+			}
+
+			countBefore := w.installCount(t)
+			result, err := c.Converge(t.Context(), req)
+			if err != nil {
+				t.Fatalf("Converge() repair error = %v, want nil", err)
+			}
+			if result.Entries[0].Status != StatusInstalled || w.installCount(t) != countBefore+1 {
+				t.Fatalf("Converge() repair entry = %+v, install count = %d, want installed and %d", result.Entries[0], w.installCount(t), countBefore+1)
+			}
+			if _, err := c.Activate(req, result); err != nil {
+				t.Fatalf("Activate() after repair error = %v, want nil", err)
+			}
+		})
+	}
+}
+
 // Receipts written under a prior store schema are never reinterpreted: the
 // target client installs into its own root and leaves the prior one alone.
 func TestPriorSchemaReceiptsAreNeverReused(t *testing.T) {

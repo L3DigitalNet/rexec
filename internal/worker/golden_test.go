@@ -137,7 +137,16 @@ func TestGoldenReceiptAndResult(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build request: %v", err)
 	}
-	id := req.Identities[0]
+	var id Identity
+	for _, candidate := range req.Identities {
+		if candidate.Canonical() == "core:bun@1.0.0" {
+			id = candidate
+			break
+		}
+	}
+	if id.Name == "" {
+		t.Fatal("golden request has no core:bun@1.0.0 identity")
+	}
 	receipt := Receipt{
 		Schema:          ReceiptSchema,
 		ProtocolSchema:  ProtocolSchema,
@@ -145,7 +154,7 @@ func TestGoldenReceiptAndResult(t *testing.T) {
 		IdentityDigest:  id.Digest(),
 		Mechanism:       MechanismBackendRegistry,
 		Evidence:        EvidenceBackendRegistry,
-		InstallRelPath:  "installs/" + id.Name + "/" + id.Version,
+		InstallRelPath:  contributionRelPath,
 		HasBin:          true,
 		PublishedAtUnix: 1_770_000_000,
 		RequestID:       req.RequestID,
@@ -202,9 +211,9 @@ func TestGoldenCompatibilityRecord(t *testing.T) {
 // against, so their bytes are pinned too: an edit that changes remote behavior
 // cannot slip in as an invisible diff.
 func TestGoldenProtocolScripts(t *testing.T) {
-	checkGolden(t, "client-protocol-v1-compatibility.sh", []byte(compatibilityScript+"\n"))
-	checkGolden(t, "client-protocol-v1-warm.sh", []byte(warmScript+"\n"))
-	checkGolden(t, "client-protocol-v1-converge.sh", []byte(convergeScript+"\n"))
+	checkGolden(t, "client-protocol-v2-compatibility.sh", []byte(compatibilityScript+"\n"))
+	checkGolden(t, "client-protocol-v2-warm.sh", []byte(warmScript+"\n"))
+	checkGolden(t, "client-protocol-v2-converge.sh", []byte(convergeScript+"\n"))
 }
 
 // Every value a repository controls must reach the worker as one argv element,

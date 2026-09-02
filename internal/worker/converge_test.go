@@ -144,6 +144,46 @@ func TestColdConvergeThenWarmReuse(t *testing.T) {
 	}
 }
 
+func TestHTTPArchiveContributionSurvivesTransactionCleanup(t *testing.T) {
+	testArchiveContributionSurvivesTransactionCleanup(t, "1")
+}
+
+func TestRelativeSymlinkContributionSurvivesTransactionCleanup(t *testing.T) {
+	testArchiveContributionSurvivesTransactionCleanup(t, "2")
+}
+
+func testArchiveContributionSurvivesTransactionCleanup(t *testing.T, linkMode string) {
+	t.Helper()
+	w := newFakeWorker(t)
+	w.configureMise(map[string]string{"FAKE_ARCHIVE_LINK": linkMode})
+	c := w.converger()
+	tool := config.Tool{
+		Backend:   config.BackendHTTP,
+		Name:      "archive-tool",
+		Version:   "1.0.0",
+		URL:       "https://example.invalid/archive-tool.tgz",
+		Checksum:  "sha256:" + strings.Repeat("a", 64),
+		Mechanism: config.MechanismDeclaredChecksum,
+	}
+	req := newRequest(t, w, tool)
+
+	result, err := c.Converge(t.Context(), req)
+	if err != nil {
+		t.Fatalf("Converge() error = %v, want nil", err)
+	}
+	entry := result.Entries[0]
+	resolved, err := filepath.EvalSymlinks(entry.InstallPath)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q) error = %v, want nil", entry.InstallPath, err)
+	}
+	if !strings.HasPrefix(resolved, w.toolPath(req.Identities[0])+string(os.PathSeparator)) {
+		t.Fatalf("EvalSymlinks(%q) = %q, want a path under %q", entry.InstallPath, resolved, w.toolPath(req.Identities[0]))
+	}
+	if _, err := os.Stat(filepath.Join(entry.BinPath, "tool")); err != nil {
+		t.Fatalf("Stat(published executable) error = %v, want nil", err)
+	}
+}
+
 // Declaration bytes must survive the whole protocol as data: through TOML
 // generation, argv, the shell, and the base64 install-path response.
 func TestConvergeRoundTripsSpecialCharacters(t *testing.T) {
@@ -166,8 +206,8 @@ func TestConvergeRoundTripsSpecialCharacters(t *testing.T) {
 	if entry.Status != StatusInstalled || entry.Mechanism != MechanismDeclaredChecksum {
 		t.Fatalf("entry = %+v", entry)
 	}
-	if !strings.Contains(entry.InstallPath, `od d"name with $(spaces)`) {
-		t.Fatalf("install path lost the declaration bytes: %q", entry.InstallPath)
+	if filepath.Base(entry.InstallPath) != contributionRelPath {
+		t.Fatalf("install path = %q, want final contribution address %q", entry.InstallPath, contributionRelPath)
 	}
 	if _, err := os.Stat(entry.InstallPath); err != nil {
 		t.Fatalf("install path does not exist: %v", err)

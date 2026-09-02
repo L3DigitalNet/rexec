@@ -100,6 +100,7 @@ FAKE_SLEEP=0
 FAKE_EVIDENCE=""
 FAKE_VERSION="2026.8.3"
 FAKE_WHERE_ESCAPE=""
+FAKE_ARCHIVE_LINK=0
 [ -r "$knobs" ] && . "$knobs"
 
 case "${1:-}" in
@@ -117,6 +118,17 @@ case "${1:-}" in
     version=${spec##*@}
     if [ -n "$FAKE_WHERE_ESCAPE" ]; then printf '%s\n' "$FAKE_WHERE_ESCAPE"; exit 0; fi
     dir="$MISE_DATA_DIR/installs/$name/$version"
+    if [ "$FAKE_ARCHIVE_LINK" -ne 0 ]; then
+      archive="$MISE_DATA_DIR/http-tarballs/$name-$version"
+      mkdir -p "$archive/bin" "$(dirname "$dir")"
+      printf '#!/bin/sh\necho %s\n' "$version" > "$archive/bin/tool"
+      chmod +x "$archive/bin/tool"
+      target="$archive"
+      [ "$FAKE_ARCHIVE_LINK" -eq 2 ] && target="../../http-tarballs/$name-$version"
+      ln -s "$target" "$dir"
+      printf '%s\n' "$dir"
+      exit 0
+    fi
     mkdir -p "$dir/bin"
     printf '#!/bin/sh\necho %s\n' "$version" > "$dir/bin/tool"
     chmod +x "$dir/bin/tool"

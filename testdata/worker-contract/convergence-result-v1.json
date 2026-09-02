@@ -4,12 +4,12 @@
 	"entries": [
 		{
 			"canonical": "core:bun@1.0.0",
-			"digest": "0306f79f584872b173763fc7164108db00365e615cc40cbf89880e415d07eb5f",
+			"digest": "91069a6bc6f27e4178c58783015e7c832682b51ef6392e0f959263d8a9b8fa52",
 			"status": "installed",
 			"mechanism": "backend_registry",
 			"evidence": "backend_registry_integrity",
-			"install_path": "/srv/rexec/store-v1/tools/0306f79f584872b173763fc7164108db00365e615cc40cbf89880e415d07eb5f/installs/bun/1.0.0",
-			"bin_path": "/srv/rexec/store-v1/tools/0306f79f584872b173763fc7164108db00365e615cc40cbf89880e415d07eb5f/installs/bun/1.0.0/bin"
+			"install_path": "/srv/rexec/store-v2/tools/91069a6bc6f27e4178c58783015e7c832682b51ef6392e0f959263d8a9b8fa52/.rexec-contribution",
+			"bin_path": "/srv/rexec/store-v2/tools/91069a6bc6f27e4178c58783015e7c832682b51ef6392e0f959263d8a9b8fa52/.rexec-contribution/bin"
 		}
 	]
 }

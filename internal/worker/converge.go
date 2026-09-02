@@ -170,6 +170,24 @@ func (c *Converger) Warm(ctx context.Context, req Request) (map[string]Receipt, 
 	}
 
 	for line := range strings.SplitSeq(stdout.String(), "\n") {
+		if rest, ok := strings.CutPrefix(line, markerBroken); ok {
+			digest, payload, split := strings.Cut(rest, " ")
+			id, known := byDigest[digest]
+			if !split || !known {
+				return nil, nil, failf(ReasonProtocolMalformed, "warm", "", "receipt lookup returned an unrequested digest")
+			}
+			receipt, decodeErr := decodeReceiptPayload(payload)
+			if decodeErr != nil {
+				rejected[digest] = ReasonOf(decodeErr)
+				continue
+			}
+			if validateErr := receipt.Validate(id); validateErr != nil {
+				rejected[digest] = ReasonOf(validateErr)
+				continue
+			}
+			rejected[digest] = ReasonInstallFailed
+			continue
+		}
 		rest, ok := strings.CutPrefix(line, markerReceipt)
 		if !ok {
 			// The grammar is closed: a lookup answers each digest with exactly one

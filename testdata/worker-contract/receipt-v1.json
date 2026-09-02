@@ -1,6 +1,6 @@
 {
 	"schema": "receipt-v1",
-	"protocol_schema": "client-protocol-v1",
+	"protocol_schema": "client-protocol-v2",
 	"identity": {
 		"schema": "exact-tool-identity-v1",
 		"backend": "core",
@@ -9,12 +9,12 @@
 		"platform": "linux-x86_64",
 		"mechanism": "backend_registry",
 		"mise_version": "2026.8.3",
-		"store_schema": "store-v1"
+		"store_schema": "store-v2"
 	},
-	"identity_digest": "0306f79f584872b173763fc7164108db00365e615cc40cbf89880e415d07eb5f",
+	"identity_digest": "91069a6bc6f27e4178c58783015e7c832682b51ef6392e0f959263d8a9b8fa52",
 	"mechanism": "backend_registry",
 	"evidence": "backend_registry_integrity",
-	"install_rel_path": "installs/bun/1.0.0",
+	"install_rel_path": ".rexec-contribution",
 	"has_bin": true,
 	"published_at_unix": 1770000000,
 	"request_id": "req-golden"

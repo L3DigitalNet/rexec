@@ -16,7 +16,7 @@ func publishedReceipt(id Identity) Receipt {
 		IdentityDigest:  id.Digest(),
 		Mechanism:       id.Mechanism,
 		Evidence:        EvidenceDeclaredChecksum,
-		InstallRelPath:  "installs/cli/2.62.0",
+		InstallRelPath:  contributionRelPath,
 		HasBin:          true,
 		PublishedAtUnix: 1_770_000_000,
 		RequestID:       "req-1",

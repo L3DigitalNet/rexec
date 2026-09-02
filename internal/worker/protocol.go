@@ -60,6 +60,7 @@ const (
 	markerStatus  = "rexec-status "
 	markerReceipt = "rexec-receipt "
 	markerAbsent  = "rexec-absent "
+	markerBroken  = "rexec-broken "
 	markerInstall = "rexec-install "
 	markerReady   = "rexec-ready "
 	markerLock    = "rexec-lock "
@@ -95,10 +96,12 @@ func CompatibilityArgv(manifestPath string) []string {
 // This operation never touches the mutation lock, which is what lets a warm
 // activation proceed while a cold install holds it (NFR-003).
 func WarmArgv(l Layout, digests []string) []string {
-	argv := make([]string, 0, len(digests)+4)
-	argv = append(argv, "sh", "-c", warmScript, "rexec-warm", l.Receipts)
+	argv := make([]string, 0, len(digests)+5)
+	argv = append(argv, "sh", "-c", warmScript, "rexec-warm", l.Receipts, l.Tools)
 	return append(argv, digests...)
 }
+
+const contributionRelPath = ".rexec-contribution"
 
 // ConvergeParams are the bounds one cold transaction runs under. They are
 // arguments rather than constants inside the script so that fault-injection
@@ -221,15 +224,28 @@ printf 'free_bytes=%s\n' "$(( avail * 1024 ))"`
 // warmScript reads published receipts for the requested digests.
 //
 // It is strictly read-only and takes no lock: warm activation must not wait on
-// a cold install (NFR-003). Receipts are returned base64-encoded so that the
-// line-oriented protocol survives any byte a receipt contains.
+// a cold install (NFR-003). A receipt is returned only when its fixed
+// contribution physically resolves inside the corresponding immutable tool
+// root. Receipts are base64-encoded so that the line-oriented protocol survives
+// any byte a receipt contains.
 const warmScript = `set -u
 receipts="$1"
-shift
+tools="$2"
+shift 2
+toolsroot=$(cd -P -- "$tools" 2>/dev/null && pwd -P) || toolsroot=
 for d in "$@"; do
   f="$receipts/$d.json"
-  if [ -f "$f" ]; then
+  toolroot=$(cd -P -- "$tools/$d" 2>/dev/null && pwd -P) || toolroot=
+  contribution=$(cd -P -- "$tools/$d/.rexec-contribution" 2>/dev/null && pwd -P) || contribution=
+  if [ "$toolroot" = "$toolsroot/$d" ]; then
+    case "$contribution" in "$toolroot"/*) healthy=1 ;; *) healthy=0 ;; esac
+  else
+    healthy=0
+  fi
+  if [ -f "$f" ] && [ "$healthy" -eq 1 ]; then
     printf 'rexec-receipt %s %s\n' "$d" "$(base64 < "$f" | tr -d '\n')"
+  elif [ -f "$f" ]; then
+    printf 'rexec-broken %s %s\n' "$d" "$(base64 < "$f" | tr -d '\n')"
   else
     printf 'rexec-absent %s\n' "$d"
   fi
@@ -248,8 +264,8 @@ done`
 //     identity while this one waited (EC-002).
 //  4. Capacity check before acquisition begins (FR-013).
 //  5. Install into an inactive work directory under its own process group.
-//  6. Evidence and install location are reported to the client, which decides
-//     whether a receipt may be authored at all.
+//  6. Evidence and the fixed final contribution address are reported to the
+//     client, which decides whether a receipt may be authored at all.
 //  7. Publication: the tree is moved into the store first (inert, because
 //     activation resolves receipts, not directories) and the receipt rename is
 //     the single atomic act that makes the identity selectable.
@@ -405,13 +421,18 @@ emit_evidence
 where=$(cd -- "$work" && MISE_DATA_DIR="$work/data" MISE_CACHE_DIR="$cache" \
   MISE_CONFIG_FILE="$work/mise.toml" mise where "$key@$ver" 2>/dev/null)
 case "$where" in
-  "$work/data"/*) rel=${where#"$work/data"/} ;;
+  "$work/data"/*) ;;
   *) fail install_failed 4 ;;
 esac
 [ -d "$where" ] || fail install_failed 4
+resolved=$(cd -P -- "$where" 2>/dev/null && pwd -P) || fail install_failed 4
+case "$resolved" in
+  "$work/data"/*) resolved_rel=${resolved#"$work/data"/} ;;
+  *) fail install_failed 4 ;;
+esac
 hasbin=false
-[ -d "$where/bin" ] && hasbin=true
-printf 'rexec-install %s %s\n' "$(printf '%s' "$rel" | base64 | tr -d '\n')" "$hasbin"
+[ -d "$resolved/bin" ] && hasbin=true
+printf 'rexec-install %s %s\n' "$(printf '%s' '.rexec-contribution' | base64 | tr -d '\n')" "$hasbin"
 
 printf 'rexec-ready %s\n' "$dg"
 IFS= read -r rec64 || fail protocol_error 7
@@ -420,6 +441,11 @@ IFS= read -r rec64 || fail protocol_error 7
 
 rm -rf -- "$tools/$dg"
 mv -T -- "$work/data" "$tools/$dg" || fail install_failed 4
+# The relative link is created only at the final immutable address. Pointing it
+# at the resolved tree avoids retaining an archive backend's absolute scratch
+# link, while the still-absent receipt keeps this tree inactive.
+ln -s -- "$resolved_rel" "$tools/$dg/.rexec-contribution" || fail install_failed 4
+[ -d "$tools/$dg/.rexec-contribution" ] || fail install_failed 4
 printf '%s' "$rec64" | base64 -d >"$receipts/.$dg.tmp" || fail install_failed 4
 mv -- "$receipts/.$dg.tmp" "$recpath" || fail install_failed 4
 rm -rf -- "$work"

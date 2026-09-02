@@ -187,8 +187,8 @@ func TestCompatibilityRequiresExactEquality(t *testing.T) {
 	cases := map[string]string{
 		"record":          "worker-compatibility-v2",
 		"baseline_schema": BaselineSchema + "x",
-		"protocol_schema": "client-protocol-v2",
-		"store_schema":    "store-v2",
+		"protocol_schema": "client-protocol-v1",
+		"store_schema":    "store-v1",
 		"receipt_schema":  "receipt-v2",
 		"layout_schema":   "worker-layout-v0",
 		"mise_version":    "2026.8.4",

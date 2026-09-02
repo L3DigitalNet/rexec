@@ -37,10 +37,10 @@ type Receipt struct {
 	Mechanism string `json:"mechanism"`
 	Evidence  string `json:"evidence"`
 
-	// InstallRelPath is the installed tree's path relative to the identity's
-	// store directory, as reported by mise during the transaction. HasBin
-	// records whether that tree carries a bin directory, so warm activation can
-	// build a PATH without a second remote round trip.
+	// InstallRelPath is the fixed final contribution address relative to the
+	// identity's store directory. HasBin records whether the physically resolved
+	// contribution carries a bin directory, so warm activation can build a PATH
+	// without a second remote round trip.
 	InstallRelPath string `json:"install_rel_path"`
 	HasBin         bool   `json:"has_bin"`
 
@@ -117,6 +117,10 @@ func (r Receipt) Validate(want Identity) error {
 	}
 	if err := validateInstallRelPath(r.InstallRelPath, tool); err != nil {
 		return err
+	}
+	if r.InstallRelPath != contributionRelPath {
+		return failf(ReasonReceiptMalformed, "receipt", tool,
+			"receipt install path is not the store's final contribution address")
 	}
 	return nil
 }
