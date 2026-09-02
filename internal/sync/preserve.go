@@ -22,7 +22,7 @@ type preserveCleanup struct {
 // protect rule is consulted. An empty skeleton makes that first absent ancestor
 // visible for one bounded pass, so rsync deletes its non-preserved receiver
 // children while retaining only the declared paths and directories holding them.
-func (s *Syncer) cleanupPreservedPaths(ctx context.Context) (int, error) {
+func (s *Syncer) cleanupPreservedPaths(ctx context.Context) (invocations int, retErr error) {
 	groups, err := s.preserveCleanupGroups()
 	if err != nil || len(groups) == 0 {
 		return 0, err
@@ -31,9 +31,12 @@ func (s *Syncer) cleanupPreservedPaths(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("sync: create preserve skeleton: %w", err)
 	}
-	defer os.RemoveAll(tmp)
+	defer func() {
+		if cleanupErr := os.RemoveAll(tmp); cleanupErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("sync: remove preserve skeleton: %w", cleanupErr))
+		}
+	}()
 
-	invocations := 0
 	for _, group := range groups {
 		source := filepath.Join(tmp, filepath.FromSlash(group.root))
 		for _, rel := range group.paths {
