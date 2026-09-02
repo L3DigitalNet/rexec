@@ -21,7 +21,7 @@ ln -sf "$PWD/bin/rexec" ~/.local/bin/rexec
 Make sure `~/.local/bin` is on `PATH`. To update, run `git pull && make build`; the symlink keeps pointing at the freshly built binary. On a machine without a clone or a Go toolchain, download a versioned binary (linux-amd64, darwin-arm64) with a checksum from the [GitHub Releases](https://github.com/L3DigitalNet/remote-execution/releases) page instead, and install it under the plain `rexec` name:
 
 ```bash
-install -m 0755 rexec-v0.5.0-linux-amd64 ~/.local/bin/rexec
+install -m 0755 rexec-v0.7.0-linux-amd64 ~/.local/bin/rexec
 ```
 
 `go install ./cmd/rexec` also remains available as a from-source path.
@@ -49,10 +49,12 @@ rexec -- uv run pytest
 
 ## Features
 
-- **Exact tool environments**: `[tools]` declares each tool at one exact version, resolved through a pinned mise release. Every identity is installed once into the worker's shared immutable store, validated, and published with a receipt; later invocations reuse those bytes.
+- **Exact tool environments**: `[tools]` declares each tool at one exact version, resolved through a pinned mise release. In the v0.7.0 worker contract, every identity is installed into `store-v2`, physically contained in its final contribution path, validated, and published with a receipt. A missing, malformed, escaped, or broken contribution is not warm; `rexec setup` repairs it under the shared-store lock before it can be reused.
 - **Full worker CPU use**: `rexec` reads the worker's effective CPU count and rewrites recognized test/build invocations to use it, unless `--no-auto-parallel` is given.
 - **Artifact pull**: `--pull PATH` copies files or directories back from the worker workspace after the command completes.
 - **Ordered exclusions**: `[sync] exclude` adds repository patterns after the mandatory `.git` and `.rexec/` rules and the built-in defaults, in the order written. Every exclusion is perishable: it withholds and protects content only while the directory holding it still exists locally, so deleting that directory locally deletes it from the mirror in full; `rexec clean` is what removes excluded content still sitting under a directory that's still there.
+- **Durable worker-only paths**: `[sync] preserve` is an optional ordered list of exact repository-root-relative paths. It hides a locally absent path from the sender while protecting the matching receiver path from deletion, so a worker-generated stamp or cache can survive a local absence. It rejects unsafe, duplicate, and ancestor/descendant-overlapping paths; use the ancestor alone when a whole subtree is durable.
+- **Bounded command scratch**: each command receives a private `TMPDIR` below the worker-owned `/srv/rexec/s/<10-hex>/<8-hex>` namespace. Its rexec-controlled base is at most 32 bytes, leaving 75 bytes of the Linux 107-byte UNIX-domain pathname budget to the tool. The scratch root is disk-backed, real, and outside the mirror and shared store; an owner marker fences shortened-name collisions, and ordinary exit, `clean`, and `reclaim` remove the appropriate leaf or namespace.
 - **Opt-in disposable Git context**: `[sync] git_context = true` materializes a sanitized, non-authoritative Git context on the worker, so `git rev-parse`, `git ls-files`, and `git log --follow` succeed there and whole-repository verification gates become remotable. It is off by default, `.git/config` and hooks are never transferred, and a worker-side write that replaces a file (a commit, reset, or gc) is discarded on the next sync. This repository's workspaces share that context's object store by hardlink, never another repository's context and never your local checkout, so an in-place modification of a shared object is repaired, per workspace, only by re-materializing that workspace with a current client (`rexec clean --all` for a released pre-v0.6.0 client); a modification-time-only or ownership-only difference is repaired by no materialization and clears only once every entry naming the drifted inode, including the context reference via `rexec reclaim`, is removed.
 - **Repository-local execution log**: `<repo>/.rexec/history.jsonl` records one redacted JSON line per invocation, including correlation, phase, reason, outcomes, and timings. `diagnostics.log` appends correlated redacted debug diagnostics instead of overwriting prior evidence. The directory ignores itself and is never synchronized.
 - **`rexec doctor` / `rexec setup`**: an environment checklist and a converge step for the worker's declared package and tool baseline, useful for unattended agent or VS Code execution.
@@ -60,7 +62,7 @@ rexec -- uv run pytest
 
 `rexec --help` prints the complete manual, and `rexec help <topic>` covers `config`, `tools`, `migrate`, `exclusions`, `git-context`, `parallel`, `caches`, `logging`, and `exit-codes`; the binary carries its own documentation.
 
-See `docs/usage.md` for the full CLI reference, including the migration from v0.1 and the coupled cutover and rollback procedure. The normative contract is split between `docs/specs/rexec-tool.md` and `docs/specs/rexec-worker-lxc.md`.
+See `docs/usage.md` for the full CLI reference, including the migration from v0.1 and the v0.7.0 coupled cutover and rollback procedure. The normative contract is split between `docs/specs/rexec-tool.md` and `docs/specs/rexec-worker-lxc.md`; the v0.7.0 release evidence is recorded in `docs/evidence/rexec-v0.7.0/release-acceptance.md` as the release is verified.
 
 ## Development
 

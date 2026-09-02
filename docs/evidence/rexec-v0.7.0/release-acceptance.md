@@ -1,0 +1,80 @@
+# rexec v0.7.0 release acceptance
+
+This is the release record for the three bounded corrections in GitHub issues #18, #19, and #20. It is intentionally incomplete until each named command has been run against the candidate and the deployed worker. A blank or `Pending` row is a release blocker, not an assertion that the check passed.
+
+## Release boundary
+
+The v0.7.0 release unit is a client binary plus the worker's v2 baseline manifest. Compatibility is exact: a v0.7.0 client requires `worker-compatibility-v2`, `worker-baseline-v2`, `client-protocol-v2`, `store-v2`, and `worker-layout-v2`; the receipt and identity schemas remain v1. Any v1/v2 mismatch fails before tool installation, synchronization, cleanup, or command start.
+
+Rollback is likewise coupled: restore the released v0.6.0 binary **and** the v1 worker manifest as one operation. Leave `store-v2` and the compact scratch root in place as inert v2 residue; the restored client neither reads nor repairs them. Record the restored binary checksum, manifest checksum, `rexec --version`, and `rexec doctor` result in the rollback row below.
+
+## Scope audit — release-blocking
+
+Before tag creation, the release owner must compare the candidate's production diff with this table. Every changed production path must map to one of the three issue boundaries. An unmapped production change blocks the release until it is removed or this record is amended with a reviewed issue mapping and fresh acceptance evidence.
+
+| Changed production path or group | Issue | Bounded purpose |
+| --- | --- | --- |
+| `internal/worker/converge.go`, `internal/worker/protocol.go`, `internal/worker/receipt.go`, `internal/worker/worker.go` | #18 | Publish a tool's final `.rexec-contribution` only at its immutable store address; validate physical containment before treating a receipt as warm; repair an invalid contribution under the transaction lock. |
+| `internal/config/errors.go`, `internal/config/root.go`, `internal/config/rootload.go` | #19 | Add and validate the ordered exact `[sync].preserve` configuration surface. |
+| `internal/sync/filter.go`, `internal/sync/preserve.go`, `internal/sync/sync.go` | #19 | Build ordered hide/protect and ancestor cleanup rules so a preserved receiver path survives a local absence without retaining unrelated siblings. |
+| `cmd/rexec/run.go`, `cmd/rexec/manage.go`, `cmd/rexec/reclaim.go` | #20 | Create, remove, clean, and reclaim only the matching compact scratch leaf or owner-fenced namespace. |
+| `internal/worker/compat.go`, `internal/worker/layout.go`, `internal/worker/protocol.go`, `internal/worker/worker.go` | #20 | Require the scratch root in the v2 layout, bound rexec-created `TMPDIR` paths to 32 bytes, and make the v2 contract fail closed. |
+
+Tests and contract fixtures accompanying those paths prove the same three boundaries; they introduce no runtime surface of their own. Documentation and release evidence are reviewed separately and do not authorize additional production behavior.
+
+### Explicitly rejected scope expansions
+
+The release owner must confirm that the candidate does **not** add any of the following. Finding one is a scope-audit failure, not discretionary cleanup:
+
+- retained transaction scratch;
+- `store-v1` repair or reinterpretation;
+- scratch below the shared store;
+- whole-workspace shortening;
+- caller-provided `TMPDIR`;
+- a generic `/tmp` fallback;
+- pytest rewriting or another test-runner workaround;
+- a daemon or worker helper;
+- an all-backend installer redesign;
+- generic non-Linux socket-path negotiation; or
+- cleanup of candidate scratch by a released v0.6.0 client.
+
+## Candidate and static gates
+
+| Evidence | Required result | Status / recorded evidence |
+| --- | --- | --- |
+| Clean committed candidate base and version | Candidate is built as `v0.7.0`; source commit and artifact checksums are recorded. | Pending |
+| `rexec -- make go-check` | Complete Go gate succeeds on the candidate source. | Pending |
+| Worker and command tests | `internal/worker`, `internal/sync`, and `cmd/rexec` test evidence covers #18, #19, and #20. | Pending |
+| Documentation format and lint | README, usage reference, and this record pass their targeted checks. | Pending |
+| Scope audit | Production diff maps only to the table above and every rejected expansion is absent. | Pending |
+
+## Worker-baseline cutover
+
+| Step | Required result | Status / recorded evidence |
+| --- | --- | --- |
+| Pre-cutover health | Existing v0.6.0 binary and v1 manifest checksums, `--version`, and `doctor` are captured. | Pending |
+| Drain | No active rexec command or shared-store transaction remains before the compatibility cutover. | Pending |
+| Apply v2 baseline | Baseline publishes the v2 manifest, creates a real disk-backed scratch root outside workspaces and stores, and reports it through `root_scratch`. | Pending |
+| Install published asset | Installed bytes match the published linux-amd64 checksum and `rexec --version` reports `v0.7.0`. | Pending |
+| Post-cutover doctor | `rexec doctor` reports v2 compatibility and ready status. | Pending |
+| Rollback rehearsal | Restore v0.6.0 binary plus v1 manifest together; v2 store/scratch residue remains ignored; then restore the v0.7.0 pair or record a blocker. | Pending |
+
+## Live acceptance
+
+| Issue | Acceptance evidence | Status / recorded evidence |
+| --- | --- | --- |
+| #18 | A checksum-pinned HTTP archive tool has a final contribution physically inside `store-v2`; a warm reuse succeeds; deliberately missing, broken, or escaped contribution is rejected as not warm and `setup` repairs it under lock. | Pending |
+| #19 | A locally absent exact `[sync].preserve` path remains on the worker while a non-preserved sibling is deleted. Unsafe, duplicate, and overlapping declarations fail before SSH. Default `clean`, `--cache`, `--all`, and reclaim have the documented outcomes. | Pending |
+| #20 | A command creates an AF_UNIX socket below its assigned `TMPDIR`; the rexec-created base is no longer than 32 bytes and leaves 75 bytes of Linux's 107-byte pathname budget. The root is real, disk-backed, outside workspace/store, and an owner mismatch prevents cleanup. Leaf exit cleanup and clean/reclaim namespace cleanup succeed. | Pending |
+| Coupled compatibility | v0.7.0 against a v1 manifest and v0.6.0 against a v2 manifest both fail before mutation or command start. | Pending |
+
+## Publication and deployment
+
+| Evidence | Required result | Status / recorded evidence |
+| --- | --- | --- |
+| Git tag and release workflow | `v0.7.0` tag points to the accepted source; release workflow succeeds and publishes both named artifacts plus checksums. | Pending |
+| Published artifact verification | Downloaded release artifact hashes match the release checksum file before installation. | Pending |
+| Deployment record | Installed version, checksums, baseline manifest version, deployment time, and post-deploy doctor output are recorded in the operational handoff. | Pending |
+| Issue closure | #18, #19, and #20 receive links to completed acceptance evidence before closure. | Pending |
+
+No row in this document authorizes a release, deployment, or issue closure by itself. Completion requires recorded command output and exit codes from the release owner.
