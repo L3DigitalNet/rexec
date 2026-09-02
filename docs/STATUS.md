@@ -2,13 +2,13 @@
 
 ## Current snapshot
 
-- `rexec` v0.6.0 is released and installed 2026-09-01 (UTC); evidence under `docs/evidence/rexec-v0.6.0/`, `docs/handoff/deployed.md`.
-- v0.6.0 closes GitHub #16 (FR-029 Git-context dedup) and #17 (FR-031 worker-visible exclusion protocol); both issues are closed with evidence comments.
-- Tag v0.6.0 = `rev-019`, PGP-signed; release run 33466917559 (self-hosted, success); linux-amd64 asset installed on laptop, doctor ready.
-- Rollback to v0.5.0 proven live and v0.6.0 restored; worker unchanged by this release (no baseline delta).
-- Storage growth from #16 (worker filling ~9.6 GiB/day, 8.4 GiB waste) ends with this release; dedup ratios 0.59/0.39 re-measured live (355-file link-count-3 proof).
+- `rexec` v0.7.0 is released and deployed 2026-09-02; evidence is under `docs/evidence/rexec-v0.7.0/`.
+- v0.7.0 corrects GitHub #18 (contained contribution archive), #19 (exact preserve rules), and #20 (compact worker scratch).
+- Signed tag `v0.7.0` points to `rev-002`; self-hosted Release run 33590754032 published the verified assets.
+- `laptop` runs the published linux-amd64 asset; worker runs the v2 manifest, store/layout, and compact `/srv/rexec/s` scratch root.
+- Paired v0.6.0/v1 rollback and v0.7.0/v2 roll-forward both passed; live issue acceptance and `rexec doctor` are ready.
 - The operator reclaim-cadence stopgap tracked since v0.5.0 is retired; `reclaim` remains available for idle cleanup, not a required cadence.
-- Command scratch lives at `<workspace>/scratch/rexec-<invocation-id>`, fixing the `/tmp`-tmpfs OOM-kill of worker (GitHub #12; `docs/handoff/bugs/010-*.md`).
+- Command scratch lives under compact `/srv/rexec/s/<10-hex>/<8-hex>` paths on ZFS, retaining #12's disk-backed placement while fixing #20's AF_UNIX budget.
 - Released v0.5.0: `clean --cache`/`--all` reclaim a leaked scratch directory; the scratch parent is refused when symlink/non-directory.
 - Released v0.5.0: the invocation leaf is created without `-p` and torn down only when still under that parent, closing a race the command could otherwise steer.
 - Released v0.5.0: the run wrapper holds a shared `flock` lease on the workspace's `last-used` stamp for the command's whole lifetime and re-touches it on exit.
@@ -53,7 +53,7 @@
 - Issues #9 (wedged mirror), #10 (orphan misreported as local churn), and #11 (sibling worktree leaking into the mirror) are resolved and released in v0.4.0.
 - Remaining owner-decision item (fleet rollout of the new optional keys to the rest of the fleet) is tracked in `docs/TODO.md`.
 - Observed economics: 68.5% of completed invocations run under five seconds at a 4.7:1 transport-to-work ratio, while the top 1% consume 72.1% of remote execution time.
-- The worker runs the v0.2 worker baseline (pinned mise 2026.8.3, store-v1); rollback is the manifest-removal switch per the operations runbook.
+- The worker runs the v2 worker contract (pinned mise 2026.8.3, store-v2, compact scratch); paired v0.6/v1 rollback is proven in the operations runbook.
 - `docs/usage.md` documents the CLI, migration, and coupled cutover/rollback; revised 2026-08-27 to name v0.5.0.
 - `doctor`, the generated config template, and the direct-Git warning no longer call the Git context read-only; they say sanitized and disposable (`rev-189`).
 - AC-32 Debian parity is live-verified (apt install of ccache on a Debian 13 target); all acceptance criteria now pass on live hardware.

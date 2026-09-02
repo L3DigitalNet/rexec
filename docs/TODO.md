@@ -34,7 +34,6 @@ Recommendations 1-5, 7, 8 (version-alias and history reader), 9-12, plus follow-
 
 ### From v0.6.0 (GitHub #16, #17), released and deployed 2026-09-01
 
-- Nothing outstanding: both issues are closed with evidence comments; see `docs/handoff/deployed.md` and `docs/evidence/rexec-v0.6.0/`.
 - Worker hygiene: golangci-lint's shared cache can replay another workspace's findings into a rexec Go gate; `cache clean` on the worker clears it.
 
 ## Post-review hardening (code review 2026-08-09)

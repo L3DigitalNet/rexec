@@ -14,3 +14,4 @@
 | 010 | tmp-tmpfs-scratch-oom-killed-worker | `/tmp` tmpfs scratch OOM-killed worker; scratch moved to the workspace volume (#12) |
 | 011 | exec-redirection-kills-dash-uncatchably | Bare `exec N>file` kills dash before `\|\| exit N` runs; fixed with `command exec` + brace group (#17) |
 | 012 | inode-reuse-falsified-repair-oracle | ext4 inode reuse made a bare before/after inode compare a false failure; fixed with a witness hardlink (#16) |
+| 013 | shared-scratch-fixture-blocked-release | Shared `/tmp/rexec-s` fixtures interfered on the release runner; fixed with isolated paths (#20) |

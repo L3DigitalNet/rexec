@@ -2,6 +2,20 @@
 
 ## Current environments
 
+- `laptop`: `rexec` v0.7.0, installed 2026-09-02; `bin/rexec` is the published linux-amd64 asset, sha256 `da5185aeb27273aee4061fd5de29004bd6f552942145c6f8737bf7b99707786d`.
+- `~/.local/bin/rexec` symlink target is unchanged; `rexec --version` reports v0.7.0 and published `SHA256SUMS` verification passed.
+- Signed tag v0.7.0 object `04253b16` targets `rev-002`; self-hosted Release run 33590754032 succeeded.
+  - The initial asset-less run 33590119263 exposed shared `/tmp/rexec-s` test state; rev-101 isolated the fixtures before the successful release.
+- Release also published `rexec-v0.7.0-darwin-arm64`, sha256 `113b228c2035f555e60302de3f78f4816c24f14a6b3936e9385f564aa8a0e0c9`.
+- The worker now runs the v2 manifest, store/layout, and `/srv/rexec/s` compact scratch root; `rexec doctor` is ready.
+- Live acceptance passed for #18's contained dotnet 10.0.111 contribution and escaped warm-link repair.
+- Live acceptance passed for #19's absent-parent preserve, deletion, negative validation, clean, and reclaim outcomes.
+- Live acceptance passed for #20's unmodified example-app check: 530 tests in 58.43 s, 92% coverage, and no known vulnerabilities.
+- Scratch acceptance proved a 32-byte `TMPDIR`, 107-byte socket path, leaf cleanup, ZFS placement, and owner-mismatch refusal.
+- Paired v0.6.0/v1 rollback and v0.7.0/v2 roll-forward both passed; verified rollback bytes are in `bin/rexec-v0.7.0-rollback`.
+
+## Prior release history
+
 - `laptop`: `rexec` v0.6.0, installed 2026-09-01; `bin/rexec` is the published linux-amd64 asset, sha256 `b77bfc9fa4c5aff560f39d5ff5ba08198b59046626bf3f59c9281543cefcdaa3`.
 - `~/.local/bin/rexec` symlink target unchanged; `rexec --version` reports v0.6.0; the published `SHA256SUMS` passed (`sha256sum -c`, both OK).
 - Tag v0.6.0 = `rev-019`, PGP-signed; release run 33466917559 (self-hosted, success).
