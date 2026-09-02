@@ -5,13 +5,15 @@ status: review
 owner: Chris Purcell
 implementer: Coding agent
 created: 2026-08-09
-last_reviewed: 2026-08-10
+last_reviewed: 2026-09-01
 supersedes: null
 superseded_by: null
 related:
   adrs: []
   tickets:
     - https://github.com/L3DigitalNet/remote-execution/issues/4
+    - https://github.com/L3DigitalNet/remote-execution/issues/18
+    - https://github.com/L3DigitalNet/remote-execution/issues/20
   repositories:
     - https://github.com/L3DigitalNet/remote-execution
   prior_specs: []
@@ -23,6 +25,7 @@ related:
 
 | Version | Date | Author | Change |
 | --- | --- | --- | --- |
+| 0.6 | 2026-09-01 | Codex | Define the coordinated v0.7.0 worker contract: durable final tool contributions in `store-v2`/`client-protocol-v2` (GitHub #18), compact command scratch under `worker-compatibility-v2`/`worker-layout-v2`/`worker-baseline-v2` (GitHub #20), fail-closed mixed-schema behavior, coupled rollback, and explicit boundaries against adjacent redesign. |
 | 0.1 | 2026-08-09 | Codex | Initial formal worker specification derived from the approved LXC toolchain design and live worker inventory. |
 | 0.2 | 2026-08-10 | Codex | Pin mise v2026.8.3, align the client/worker tool declaration grammar, and close the worker-owned compatibility decision. |
 | 0.3 | 2026-08-10 | Codex | Define the client-driven transaction executor, integrity tiers, lock liveness, baseline ownership, schema migration, capacity, and rollout compatibility. |
@@ -50,6 +53,7 @@ This specification owns the LXC baseline, shared tool installation transaction, 
 - Workspace layout and isolation for mutable project dependency state.
 - Explicit idempotent Debian package setup/check/upgrade support.
 - Worker health, capacity diagnostics, recovery, baseline upgrade, and coordinated rollback.
+- Stable physically contained tool contributions and compact disk-backed command scratch with lifecycle cleanup.
 
 ### 2.2 Out of Scope (Non-Goals — never)
 
@@ -61,6 +65,9 @@ This specification owns the LXC baseline, shared tool installation transaction, 
 | NG-004 | Own repository source or Git history. | The local checkout is authoritative and Git metadata is excluded. |
 | NG-005 | Execute arbitrary repository-authored installer or bootstrap scripts. | Shared mutation requires typed and validated acquisition. |
 | NG-006 | Guarantee cross-platform artifact equivalence with the local workstation. | The worker is a defined Linux execution environment. |
+| NG-007 | Retain transaction scratch, repair `store-v1`, place command scratch under a store or workspace, or make v0.6.0 clean v2 residue. | v0.7.0 uses additive versioned roots so rollback never reinterprets or mutates prior state. |
+| NG-008 | Shorten whole workspace paths, honor caller `TMPDIR`, use `/tmp`, rewrite pytest arguments, or guarantee arbitrary AF_UNIX suffixes. | The worker owns only the compact base and cannot control downstream pathname choices. |
+| NG-009 | Add a rexec daemon, redesign every acquisition backend, or negotiate hypothetical non-Linux socket limits. | The observed failures have bounded filesystem-contract corrections. |
 
 ### 2.3 Won't Have in v1 (deferred — not never)
 
@@ -84,11 +91,11 @@ This specification owns the LXC baseline, shared tool installation transaction, 
 
 ### 3.1 Current State
 
-The reference worker is an unprivileged Proxmox LXC on the reference host. Live inspection on 2026-08-09 found Debian 13, 40 visible logical CPUs, 32 GiB RAM, 2 GiB swap, a 100 GiB ZFS root volume with roughly 5 GiB used, negligible CPU/memory pressure, and no rexec service or daemon. SSH, rsync, Git, compilers, build tools, multiple language runtimes, and user caches are present. Tool versions are global rather than repository-selected. Disk capacity can be expanded.
+The reference worker is an unprivileged Proxmox LXC on the reference host. It runs Debian 13 with the agentless v1 manifest used by released rexec v0.6.0: `worker-compatibility-v1`, `worker-layout-v1`, `worker-baseline-v1`, `store-v1`, and `client-protocol-v1`. SSH, rsync, Git, compilers, build tools, pinned mise, warm tool state, and user caches are present; no rexec service or daemon runs.
 
 ### 3.2 Target State
 
-The worker remains a long-lived, warm, agentless worker. Its maintained baseline exposes a pinned mise version and stable storage contract. Exact tool versions install automatically into shared immutable identities and validate through receipts. Mutable project dependencies remain under the calling repository's workspace. Debian packages change only through explicit setup operations. Health checks report baseline, tool, lock, workspace, cache, and storage state without automatically pruning assets.
+The worker remains a long-lived, warm, agentless worker. v0.7.0 advances compatibility, layout, baseline, store, and client protocol to v2 as one coordinated contract while receipt, exact-tool identity, convergence-request, and convergence-result schemas remain v1. Exact tools publish a fixed final contribution physically contained within the immutable identity. The required baseline-owned `/srv/rexec/s` root provides compact command scratch outside stores and workspaces. Mixed v1/v2 clients and manifests fail closed before commands.
 
 ### 3.3 Assumptions
 
@@ -119,6 +126,7 @@ The worker remains a long-lived, warm, agentless worker. Its maintained baseline
 | G-002 | Keep worker mutation correct under concurrency and interruption. | Cold installs serialize, incomplete state never activates, and retries converge idempotently. | FR-006, FR-007, NFR-002 |
 | G-003 | Preserve explicit privilege and state ownership boundaries. | Ordinary runs never install Debian packages or mutate another workspace/shared identity. | FR-003, FR-010, NFR-001 |
 | G-004 | Make the worker reproducible and diagnosable. | Setup/check, compatibility, storage, schema, and recovery evidence reconstruct the baseline. | FR-001, FR-011 through FR-016 |
+| G-005 | Keep tool activation and command scratch independent of deleted or path-heavy transient state. | HTTP archive tools remain executable after convergence cleanup, and command `TMPDIR` leaves the promised Linux AF_UNIX budget. | FR-018, FR-020 |
 
 > §5 is omitted at the Standard profile because the worker is operated by the same single owner and authorized agents represented at the trust boundary.
 
@@ -132,6 +140,8 @@ The worker remains a long-lived, warm, agentless worker. Its maintained baseline
 | Receipt | Validated metadata proving that one exact identity completed installation and post-install verification. | Temporary backend files are not receipts. |
 | Warm activation | Read-only selection of already validated exact tools for one command environment. | It may run concurrently across workspaces. |
 | Workspace state | Repository-specific mirror, virtual environments, dependency trees, and build output. | It is distinct from shared immutable tools and safe native content-addressed caches. |
+| Final contribution | The fixed `.rexec-contribution` address relative to one immutable tool identity whose physical resolution is contained by that identity. | The stable activation authority; never the transaction scratch path a backend happened to create. |
+| Scratch namespace | The compact `<root_scratch>/<workspace token>` directory containing `.owner` and transient invocation leaves. | Outside workspaces, stores, and caches; the full identity in `.owner` fences the truncated token. |
 
 ## 7. Requirements
 
@@ -140,7 +150,7 @@ The worker remains a long-lived, warm, agentless worker. Its maintained baseline
 | ID | Requirement | Rationale | Acceptance Criteria | Priority |
 | --- | --- | --- | --- | --- |
 | FR-001 | The worker shall expose non-interactive POSIX shell execution, SSH transport, rsync, Git, filesystem utilities, and CPU discovery on the configured account PATH. | The agentless client depends on ordinary commands. | A non-interactive baseline probe verifies every required command and writable owned directory. | Must |
-| FR-002 | The worker shall expose maintained mise v2026.8.3 and a machine-readable compatibility result to the client, and compatibility shall require the exact release plus exact baseline/store/protocol schema values. Pin changes require a worker-spec revision, coupled client/baseline acceptance, and owner deployment approval; an upstream security advisory triggers immediate pin review. | Client/backend semantics must not drift silently under mise's frequent release cadence. | A client requiring the exact release and schemas passes; any mismatch fails before shared mutation or command start with expected/observed facts. | Must |
+| FR-002 | The worker shall expose maintained mise v2026.8.3 and a machine-readable compatibility result to the client, and compatibility shall require exact equality for `worker-compatibility-v2`, `worker-layout-v2`, `worker-baseline-v2`, `store-v2`, and `client-protocol-v2` together with the retained v1 receipt, exact-tool identity, request, and result schemas. Pin changes require a worker-spec revision, coupled client/baseline acceptance, and owner deployment approval; an upstream security advisory triggers immediate pin review. | Client/backend semantics must not drift silently, and a partial v1/v2 deployment must not execute against mismatched state. | The coordinated v2 client/manifest passes; every mixed v1/v2 combination fails before shared mutation or command start with expected/observed facts. | Must |
 | FR-003 | The worker shall permit Debian package mutation only through explicit `setup` or `setup --upgrade`; check and ordinary execution paths shall remain non-privileged and non-mutating for system packages. | Privileged changes require explicit intent. | Audit/fake-provider tests prove which subcommands invoke apt/sudo and that ordinary commands do not. | Must |
 | FR-004 | The worker shall support controlled fixture installation for every v2026.8.3 core name and every explicit Aqua, GitHub, Cargo, npm, pipx, Go-module, gem, and HTTP backend identity accepted by SPEC-IUFN; `core:` qualification, non-core registry shorthand, arbitrary installers, and any backend not reported by compatibility are rejected before mutation. | Common and niche tools need a mandatory, discoverable typed-acquisition set. | Every named core/backend class completes a controlled fixture install and appears in compatibility capabilities; each prohibited form fails before convergence. | Must |
 | FR-005 | The worker shall record the verification mechanism that actually ran for every acquisition. Aqua/GitHub declarations that expect native verification fail closed if it is unavailable unless an explicit checksum is declared; HTTP requires a declared checksum; core and Cargo/npm/pipx/Go-module/gem rely on their pinned mise/backend/package-registry integrity and authenticated transport, which is an explicitly accepted residual supply-chain risk. | Integrity guarantees must be accurate and testable per backend. | Tampered HTTP or applicable native-verification fixtures never activate; receipts name `native`, `declared_checksum`, or the accepted `backend_registry` mechanism, and no stronger mechanism is claimed than observed. | Must |
@@ -154,9 +164,10 @@ The worker remains a long-lived, warm, agentless worker. Its maintained baseline
 | FR-013 | The worker shall report total/free storage and sizes for workspaces, exact tools, material caches, and inactive residue. Shared-store mutation requires at least 5 GiB free before acquisition begins; falling below that threshold aborts before receipt publication and leaves reclaimable inactive state. | Capacity decisions and future cleanup triggers require a deterministic rule. | Doctor/setup-check reports each category/threshold; below-threshold and mid-install exhaustion publish no receipt and report operator action. | Must |
 | FR-014 | The worker baseline shall be reconstructable from maintained owning documentation and pinned inputs without relying on undocumented manual version choices. | Rebuilds must not drift. | A recovery rehearsal on a clean compatible LXC reaches the baseline and passes the same health checks. | Must |
 | FR-015 | Explicit setup shall reclaim inactive install residue only after the kernel mutation lock is acquired and metadata plus process-start checks prove no live owner; doctor/check report residue without removing it. | Failed installs must not grow without ownership while automatic tool/cache GC remains deferred. | Orphan residue is removed during setup, live-owner state is preserved, and ordinary execution/check/doctor never deletes residue. | Must |
-| FR-016 | Store/receipt schema changes shall use a new schema-versioned root. Prior-schema receipts are never interpreted as current: an incompatible client rejects them and a target client reinstalls into the new root. Candidate writes never mutate the prior root; rollback restores the prior baseline and ignores the candidate root, which remains until separately approved cleanup. | Schema evolution and rollback must not corrupt reusable state. | Golden old/new fixtures reject cross-schema reuse; candidate apply/rollback leaves prior receipts byte-identical and functional. | Must |
+| FR-016 | Store or protocol changes that alter activation shall use a new schema-versioned root. v0.7.0 writes only `store-v2` through `client-protocol-v2`; prior-schema receipts are never interpreted as current, `store-v1` remains byte-identical and isolated, and rollback restores the v0.6.0 binary plus v1 manifest together while ignoring v2 roots and scratch residue. | Schema evolution and rollback must not corrupt reusable state or create a mixed-contract command window. | Golden v1/v2 fixtures reject cross-schema reuse; candidate apply/rollback leaves `store-v1` byte-identical and functional, and no v1/v2 mismatch reaches command start. | Must |
 | FR-017 | `rexec doctor` shall emit an advisory `[warn]` line when reported free space on the worker volume falls below four times the FR-013 5 GiB shared-mutation floor (20 GiB), or when workspaces hold more than half of the volume's total size. Each line names the number that triggered it and the reclaiming remedies (`rexec clean --all` per repository; `rexec reclaim` for workspaces no repository still claims). A `[warn]` line is advisory only: it never changes the verdict or the exit status. | Operators need a signal before free space reaches the FR-013 abort floor, without turning capacity guidance into a second verdict. | A worker below the headroom threshold, and a worker whose workspaces exceed the share threshold, each print `[warn]` naming the triggering number and both remedies; a run that trips either or both still ends `ready` with exit `0`; a worker comfortable on both measures emits neither line. | Should |
-| FR-018 | Invocation scratch (`TMPDIR` for the remote command) shall live at `<workspace>/scratch/rexec-<invocation-id>`, a sibling of the mirror on the worker-reported workspace volume, and never on `/tmp` or another tmpfs. The wrapper refuses the `scratch` parent outright when it is a symlink or an existing non-directory, otherwise creates it with `mkdir -p`; the invocation directory itself is then created without `-p`, so a pre-existing leaf fails closed instead of being adopted. Its existing EXIT/signal traps remove the invocation directory only when it is still a real directory whose resolved path lies under the resolved parent, which is what stops a symlink planted mid-run from redirecting the removal; a directory a trap could not remove is workspace state reclaimed by `clean --cache` or `clean --all`, while the default `clean` variant leaves it. | Worker-provisioned `/tmp` is a tmpfs backed by container memory, so command scratch charged against it competes with the container's memory cgroup rather than disk capacity; a runaway command's temporary output can OOM-kill the worker container instead of hitting ENOSPC. Scratch creation and removal both run through ancestors the command itself can write, so the paths must fail closed against a symlink the command plants rather than follow it. | A command's `TMPDIR` resolves under the workspace volume, not `/tmp`; the directory exists for the command's duration and is removed on normal exit and on a caught signal; a symlinked or non-directory scratch parent is refused before creation; a pre-existing invocation leaf is refused rather than adopted; cleanup never follows a symlink swapped in for the invocation directory; a directory a trap missed survives default `clean` and is removed by `clean --cache` and `clean --all`. | Must |
+| FR-018 | Invocation scratch (`TMPDIR` for the remote command) shall be `<root_scratch>/<10-hex-workspace-token>/<8-hex-invocation-token>` under baseline-owned `/srv/rexec/s`, outside workspaces, stores, caches, and `/tmp`. The complete base shall be at most 32 bytes on supported Linux, leaving 75 pathname bytes under Linux's portable 107-byte AF_UNIX pathname budget; the promise covers only that base. The workspace-token namespace carries a regular non-symlink `.owner` file containing the full workspace identity, and any conflicting owner, unsafe root/parent, or pre-existing invocation leaf fails closed. The wrapper removes only its leaf on normal or trapped exit. Default `clean` is mirror-only; `clean --cache`, `clean --all`, and `reclaim` remove the matching namespace under the same exclusion custody as the workspace cleanup and never remove a namespace whose owner differs. | Disk-backed scratch avoids the `/tmp` tmpfs OOM failure, while the compact independent root prevents workspace-length amplification from exhausting AF_UNIX paths. | The rendered path is at most 32 bytes; a representative Linux socket binds at 107 bytes and fails at 108; owner collision, symlink, non-directory, and pre-existing-leaf fixtures fail before command start; wrapper, clean, and reclaim tests prove the exact cleanup matrix. | Must |
+| FR-020 | Every published exact tool identity shall expose the fixed final relative address `.rexec-contribution`, and that address shall physically resolve within the identity's immutable `store-v2` directory. Receipt presence without that healthy contribution is broken rather than warm: doctor, check, run, and activation reject it, while setup may replace the identity under the existing worker-wide lock. Transaction scratch is never an activation target and is not retained after successful publication. | HTTP archive backends may install through a temporary directory whose removal otherwise leaves a dangling activation path. | Core and HTTP fixtures activate from the final contribution after transaction cleanup; missing, dangling, and escaped contribution cases are rejected by all read/activation paths; setup repairs each case without touching `store-v1`. | Must |
 | FR-019 | `rexec reclaim [--older-than D] [--dry-run] [--yes]` shall be an operator-invoked command that enumerates every workspace over a NUL-framed worker listing, reports each one's size, idle age strictly greater than the threshold, and the signal (`last-used` stamp or full-subtree scan) that dated it, skipping rather than defaulting to age zero any workspace the worker could not measure and any directory whose name is not a workspace identity, and removes only the candidates at or beyond the threshold after confirmation; a non-interactive invocation without `--yes`, including one redirected from `/dev/null`, is refused rather than treated as consent, and this invocation's own workspace is reported but never removed. Immediately before removing a candidate the worker takes an exclusive lock on its last-used marker and holds it while it rechecks the age and renames the workspace aside, so a run that starts mid-removal cannot adopt a partially deleted tree; one whose lease is held by a run in progress, or whose stamp moved since the listing, is kept and reported rather than removed, and the command still exits `0` for that outcome. Only a genuine lock conflict is reported as in use; a worker whose `flock` is missing or too old to support `-E` is a failure, so `reclaim` exits `20` rather than reporting every workspace as busy. Removal is a rename-then-delete, not an in-place `rm -rf`; a `.reclaim-*` entry left by an interrupted removal is a transient grave the next removal sweeps away. A removal the worker attempted and could not complete exits `20`. It does not take the worker's shared mutation lock (see NFR-003). | This is operator-invoked pruning, not the automatic garbage collection FR-012, OQ-003, and WH-002 defer: it runs only when an operator asks, prunes only workspaces, and never during an ordinary command, so it satisfies rather than contradicts the "no automatic GC" boundary. It skips the mutation lock because that lock serializes the shared tool store, and a workspace is per-client state unrelated to it; taking it would block an unrelated cold install on reclamation and vice versa for no containment benefit. A line-oriented listing lets a planted workspace name forge a field boundary and put an unrelated sibling on the removal list, so the worker frames records with NUL and the client validates every name against the workspace identity grammar before trusting it. Failing the invocation for a workspace the recheck correctly kept would turn every concurrent run into a red reclaim, which is how a scheduled reclamation gets disabled; a removal that was attempted and did not happen is a different, genuine failure. | `--older-than` rejects any value under one hour or outside the duration/`d`-suffix grammar before the worker is contacted; every enumerated workspace appears in the report before any removal; a workspace idle for exactly the threshold is kept; an unmeasurable workspace and a non-identity directory name are reported as skipped rather than as a candidate; the invocation's own workspace is never removed; a non-TTY invocation without `--yes`, including `</dev/null`, exits `2` without removing anything; a forged or duplicate name in the worker's listing is rejected rather than trusted; a workspace kept by the pre-removal recheck is printed and the command exits `0`; a removal the worker could not complete is printed and the command exits `20`; every removal name is validated as a single contained path component before the removal command is built; the recorded `argv` in `history.jsonl` reflects the reclaim invocation. | Should |
 
 ### 7.2 Non-Functional Requirements
@@ -175,9 +186,9 @@ The worker remains a long-lived, warm, agentless worker. Its maintained baseline
 | ID | Interface | Requirement | Contract / Format | Acceptance Criteria |
 | --- | --- | --- | --- | --- |
 | IR-001 | SSH account | The worker shall accept configured key-authenticated non-interactive SSH and provide a stable POSIX environment without a rexec daemon. | OpenSSH alias and account are owned outside `.rexec.toml`; stdout/stderr remain command channels. | Live probe passes from each supported client platform. |
-| IR-002 | Worker compatibility | Client-owned fixed probes shall return baseline schema, platform, exact mise release, store/receipt schema, client-driven protocol schema, supported backend capabilities, owned roots, and CPU-source results in a machine-parseable record. | Versioned rexec worker compatibility record; exact release/schema equality is required. | Golden contract tests reject missing/unknown required fields, any exact mismatch, and unsupported requested backends before mutation. |
+| IR-002 | Worker compatibility | Client-owned fixed probes shall return baseline schema, platform, exact mise release, store/receipt schema, client-driven protocol schema, supported backend capabilities, owned roots including required `root_scratch`, and CPU-source results in a machine-parseable record. The probe shall reject a missing, symlinked, non-directory, or overlong scratch root before commands. | `worker-compatibility-v2`; exact release/schema equality is required. | Golden contract tests reject missing/unknown required fields, unusable scratch roots, any exact mismatch, and unsupported requested backends before mutation. |
 | IR-003 | Convergence request | The Go client shall drive validated exact identities and runtime relationships through fixed client-owned argv/stdin operations over SSH and return per-declaration status and receipt identity. No repository-authored command, worker helper, uploaded executable, or interpolated shell JSON participates. | Versioned client protocol schema; standard worker `flock`, filesystem, checksum, timeout, and pinned-mise primitives. | Round-trip fixtures preserve special characters, malformed input fails before mutation, and process inspection confirms only fixed client protocol operations execute. |
-| IR-004 | Filesystem layout | The worker shall expose stable owned roots for workspaces, shared exact tools, shared safe caches, temporary installs, receipts, and the advisory lock. Schema 1 rejects legacy `remote_state_root`, `remote_cache_root`, or any repository worker-path override; compatibility reports roots and the client appends only its validated contained workspace identity. | Paths are baseline-owned and reported through compatibility, not inferred or selected by repositories. | Legacy path keys fail with migration guidance; containment, placeholder expansion, and permissions checks pass after setup and rebuild. |
+| IR-004 | Filesystem layout | The worker shall expose stable owned roots for workspaces, compact scratch, shared exact tools, shared safe caches, temporary installs, receipts, and the advisory lock. `root_scratch` is `/srv/rexec/s`, a real non-symlink operator-owned disk-backed directory no longer than 12 bytes and non-overlapping with every other root. Schema 1 rejects legacy `remote_state_root`, `remote_cache_root`, or any repository worker-path override; compatibility reports roots and the client appends only validated tokens/identities. | `worker-layout-v2`; paths are baseline-owned and reported through compatibility, not inferred or selected by repositories. | Legacy path keys fail with migration guidance; root overlap, length, containment, placeholder expansion, ownership, and permissions checks pass after setup and rebuild. |
 | IR-005 | Debian packages | The worker shall use non-interactive apt operations with typed package arrays and explicit check/install/upgrade modes. | No arbitrary root command string; package names remain separate argv values. | Provider tests cover missing, installed, upgrade, failure, and idempotency cases. |
 
 ### 7.4 Data Requirements
@@ -185,17 +196,18 @@ The worker remains a long-lived, warm, agentless worker. Its maintained baseline
 | ID | Data Entity | Requirement | Validation Rules | Ownership |
 | --- | --- | --- | --- | --- |
 | DR-001 | Exact tool identity | The worker shall key shared installations by backend, canonical tool name, exact version, platform, source options, and verification metadata. | Required fields are normalized; identity changes cannot alias existing bytes. | Worker shared store. |
-| DR-002 | Receipt | The worker shall persist versioned validated installation metadata only after successful post-install validation, including the actual verification mechanism and protocol/store schema. | Atomic publish, immutable after creation, and exact identity/schema match required for reuse. | Worker shared store. |
+| DR-002 | Receipt and final contribution | The worker shall persist versioned validated installation metadata only after successful post-install validation, including the actual verification mechanism, protocol/store schema, fixed `.rexec-contribution` relative address, and whether its resolved contribution contains `bin`. | Atomic publish, immutable after creation, exact identity/schema match, and physical contribution containment under the identity are required for reuse. | Worker `store-v2`; receipt document remains `receipt-v1`. |
 | DR-003 | Temporary install | The worker shall treat incomplete backend output as inactive and reclaimable after the owning process ends. | It cannot appear in activation resolution; age/owner diagnostics distinguish active work from residue. | Worker temporary area. |
 | DR-004 | Workspace | The worker shall key mutable repository state by the contained identity supplied by SPEC-IUFN. | One workspace cannot escape its root or delete shared storage. | Worker workspace root. |
 | DR-005 | Workspace last-used stamp | The worker shall carry one empty `last-used` marker file per workspace, beside rather than inside the synchronized mirror, refreshed on every run and sync and mandatorily written rather than best-effort. For the duration of a run, the wrapper additionally holds a shared `flock` on the marker and re-touches it on exit, so the mtime records when the command ended rather than when it started; `reclaim` takes an exclusive, non-blocking `flock` (`-E 75`) on the same file immediately before removing a workspace and holds it across the age recheck and the rename-aside, releasing it only once the workspace is no longer reachable under its live name. A conflict on the lock (exit `75`) is contention and keeps the workspace as in use; any other nonzero `flock` status, including one too old to support `-E`, is a failure rather than contention. | The marker's mtime is the idle-age signal FR-019 reads first; a workspace lacking it falls back to a full-subtree scan rather than failing. Its absence is a degradation, never an error, and it is never treated as mirror content subject to rsync deletion. A stamp refreshed only before synchronization would age throughout a long-running command and let `reclaim` delete the workspace underneath it, so the lease must be held and the mtime updated for the command's whole lifetime; a silently unrefreshed stamp is what makes a live workspace look idle, which is why the write is mandatory rather than best-effort. | Worker workspace root. |
 | DR-006 | Baseline manifest | Operations is authoritative for pinned inputs, commands/paths, compatible schema values, and recovery steps without secrets. This repository shall retain a minimal release record containing the pin, exact schemas, owned roots, operations document path/revision, and verified external commit; disagreement blocks release and operations wins operationally until reconciled. | Changes are reviewed with implementation and recovery evidence. | Operations documentation plus remote-execution release evidence. |
+| DR-007 | Scratch ownership marker | Each compact workspace-token namespace shall contain a regular `.owner` file whose bytes name the full workspace identity. | A matching owner may be reused; missing, symlinked, malformed, or conflicting ownership fails closed and cleanup preserves a conflicting namespace. | Worker scratch root. |
 
 ## 8. Architecture and Design
 
 ### 8.1 Architecture Summary
 
-The worker is one persistent unprivileged LXC with no rexec service or helper. The Go client owns a fixed versioned transaction protocol and uses ordinary OpenSSH processes plus standard baseline primitives to probe compatibility, hold `flock`, invoke pinned mise, validate inactive state, and publish by atomic filesystem operations. A maintained operator-owned baseline supplies those primitives, pinned mise, and owned filesystem roots. Successful validation atomically publishes an immutable receipt; activation resolves only exact-schema validated receipts. Repository mirrors and mutable dependencies live in separate workspace roots, while approved content-addressed package caches may be shared.
+The worker is one persistent unprivileged LXC with no rexec service or helper. The Go client owns a fixed versioned transaction protocol and uses ordinary OpenSSH processes plus standard baseline primitives to probe compatibility, hold `flock`, invoke pinned mise, validate inactive state, and publish by atomic filesystem operations. A maintained operator-owned baseline supplies those primitives, pinned mise, and owned filesystem roots. Successful validation atomically publishes an immutable receipt plus a stable contained final contribution; activation resolves only healthy exact-schema identities. Repository mirrors and mutable dependencies live in workspace roots, compact command scratch lives under the separate baseline-owned scratch root, and approved content-addressed package caches may be shared.
 
 Proxmox owns the LXC lifecycle and resource allocation. Debian owns system packages. The rexec client owns request validation and command sequencing. The worker contract owns safe realization and reporting of the environment.
 
@@ -210,6 +222,7 @@ flowchart TB
     Temp --> Validate[Integrity and post-install validation]
     Validate --> Store[Immutable exact tool store and receipts]
     LXC --> Workspaces[Isolated repository workspaces]
+    LXC --> Scratch[Compact command scratch root]
     LXC --> Caches[Approved shared package caches]
     Proxmox[Proxmox host] --> LXC
 ```
@@ -225,6 +238,8 @@ flowchart TB
 | D-005 | Keep mutable project state in workspaces and remedies diagnostic-only. | Dependency managers remain authoritative without version collision or hidden bootstrap. | Global project dependencies and arbitrary bootstrap were rejected. | None |
 | D-006 | Retain assets until measured pressure. | Capacity is ample and warm reuse is valuable. | Timer-based GC can delete active or useful state. | None |
 | D-007 | Keep convergence client-driven through a fixed protocol over SSH. | One Go release and baseline primitives are sufficient; a helper or daemon adds deployment/version skew without improving the single-worker trust model. | Installed helper and per-invocation uploaded helper. | None |
+| D-008 | Publish one fixed final contribution inside each `store-v2` identity and validate physical containment on every warm read. | Activation must survive deletion of backend transaction scratch and cannot trust a receipt whose path escapes the immutable identity. | Retaining transaction scratch and redesigning every backend were rejected as unnecessary lifecycle expansion. | None |
+| D-009 | Put command scratch in `/srv/rexec/s` with deterministic truncated tokens and a full-identity `.owner` fence. | The independent compact root preserves disk backing while leaving a measured Linux socket-path budget. | Workspace-relative scratch, `/tmp`, caller `TMPDIR`, whole-workspace shortening, pytest rewriting, and a universal suffix guarantee were rejected. | None |
 
 ### 8.5 Design Constraints
 
@@ -235,12 +250,16 @@ flowchart TB
 - Workspace cleanup cannot delete shared exact tools or shared baseline state.
 - Repository config cannot provide shell installer, root command, worker path, or LXC lifecycle instructions.
 - Capacity changes preserve filesystem/layout identity and must not silently trigger garbage collection.
+- The scratch root is operator-owned, disk-backed, real, non-symlink, no more than 12 bytes, and does not overlap any other owned root.
+- A complete command `TMPDIR` is at most 32 bytes; no requirement extends that guarantee to caller-selected suffixes.
 
 ## 9. Data Model
 
-The shared tool store is a filesystem-backed content namespace. Its natural key is the normalized exact tool identity in DR-001. Each completed identity has an immutable versioned receipt containing identity fields, installer/backend version, platform, verification result, and post-install probe result. Receipt publication is atomic with making the installation selectable. Temporary install directories are separate and never searched by activation.
+The shared tool store is a filesystem-backed content namespace. Its natural key is the normalized exact tool identity in DR-001. Each completed `store-v2` identity has an immutable versioned receipt containing identity fields, installer/backend version, platform, verification result, post-install probe result, and the fixed `.rexec-contribution` address. Receipt publication is atomic with making the physically contained contribution selectable. Temporary install directories are separate, deleted after successful publication, and never searched by activation.
 
 Workspace directories are keyed by the client-provided contained workspace identity and own all mutable repository state. Shared package caches are separate named roots owned by their package managers. The baseline manifest and compatibility record version their schemas independently so a client can reject incompatible behavior rather than infer it.
+
+Compact scratch namespaces are keyed by the first ten hexadecimal characters of the workspace-identity digest and fenced by the full identity in `.owner`; invocation leaves use eight hexadecimal digest characters. The root and tokens make the complete base at most 32 bytes. Scratch is disposable and external to the workspace rename, so matching cleanup is authorized only under the workspace's exclusion custody.
 
 ## 10. Behavior and Workflows
 
@@ -288,6 +307,9 @@ sequenceDiagram
 | EC-007 | Cold backend hangs or the client transport disappears. | The fixed 30-minute transaction deadline terminates the holder, kernel lock releases, no receipt publishes, and inactive residue remains diagnosable. |
 | EC-008 | Two explicit setup operations overlap. | The shared mutation lock serializes Debian/tool mutation; the waiter reports its wait and rechecks state. |
 | EC-009 | A candidate store schema is rolled back. | Prior-schema roots remain byte-identical and selectable by the restored baseline; candidate roots are ignored, not reinterpreted. |
+| EC-010 | A receipt exists but its final contribution is missing, dangling, or resolves outside the identity. | Treat the identity as broken, reject every warm/check/run activation, and allow setup to replace it under the mutation lock. |
+| EC-011 | Two full workspace identities collide on the same truncated scratch token. | The mismatched `.owner` prevents command start and every cleanup preserves the other workspace's namespace. |
+| EC-012 | v0.7.0 client meets a v1 manifest, or v0.6.0 client meets the v2 manifest. | Compatibility fails closed before mutation, synchronization, or command start. |
 
 ### 10.4 State Transitions
 
@@ -316,6 +338,8 @@ Not applicable: the worker exposes versioned machine-readable command results ov
 | ERR-005 | Debian package failure or mutation-lock contention | Stop explicit setup with provider/lock status; ordinary execution remains unaffected if its baseline is valid. | Package, apt, wait, and lock failure classes remain distinct. | Let mutation finish or repair repository/network/package declaration and rerun setup. |
 | ERR-006 | Capacity exhaustion | Publish no receipt; terminate acquisition and leave only inactive reclaimable bytes. | Free space, 5 GiB threshold, and ownership category reported. | Expand disk or perform owner-approved measured cleanup. |
 | ERR-007 | Store/receipt schema incompatible | Reject reuse and install only into the target schema root after compatibility succeeds. | Expected/observed schema and root class reported without interpreting prior receipt bytes. | Use matching client/baseline, reinstall target identities, or roll back to prior inputs. |
+| ERR-008 | Final contribution unhealthy | Treat the receipt as broken and refuse activation. | Report the safe identity and contribution-health class. | Run setup to replace the identity under the existing lock. |
+| ERR-009 | Scratch root, owner, or invocation leaf unsafe | Refuse before requested command start and remove nothing through the suspect path. | Report the safe path class without following symlinks. | Repair the operator baseline or remove stale matching residue under authorized cleanup. |
 
 ### 12.2 Retry and Idempotency
 
@@ -323,7 +347,7 @@ Cold convergence may be retried after interruption, transient download failure, 
 
 ### 12.3 Rollback / Recovery
 
-Baseline upgrades preserve the prior pin, manifest, restorable LXC configuration, and schema-versioned store roots before mutation. A failed upgrade restores those inputs, ignores candidate roots, and verifies the prior compatibility result and receipts. Individual failed tool installs require no rollback because inactive state is never published. Total worker loss is recovered by recreating the LXC baseline; source and Git data are restored from local repositories, while tools, caches, and workspaces rebuild on demand.
+Baseline upgrades preserve the prior pin, manifest, binary, restorable LXC configuration, and schema-versioned store roots before mutation. v0.7.0 rollout switches the v2 manifest and client as one maintenance transaction. A failed upgrade restores the v0.6.0 binary and v1 manifest together, verifies `store-v1` receipts, and ignores `store-v2` plus compact scratch residue. Individual failed tool installs require no rollback because inactive state is never published. Total worker loss is recovered by recreating the LXC baseline; source and Git data are restored from local repositories, while tools, caches, workspaces, and scratch rebuild on demand.
 
 ## 13. Security and Privacy
 
@@ -412,7 +436,8 @@ SSH credential material remains in OpenSSH-owned locations and is never stored i
 | FR-015 | Live-owner versus orphan residue reporting/reclamation | Not Started |
 | FR-016 | Old/new store schema isolation and rollback | Not Started |
 | FR-017 | Headroom and workspace-share threshold cases, and the warn-does-not-change-verdict case: `TestCapacityWarnings` and `TestChecklistWarnKeepsVerdictReady` (`cmd/rexec/doctor_storage_test.go`) | Recorded |
-| FR-018 | Scratch placement, creation/removal, clean-variant residue, run-duration leasing, and symlink-refusal cases: `TestWorkerPathsPlacesScratchBesideTheMirror`, `TestRunWrapperCreatesTheScratchParentAndRemovesTheInvocationDirectory`, `TestRunWrapperLeasesTheWorkspaceWhileTheCommandRuns`, `TestRunWrapperRefusesSymlinkedScratchPaths`, `TestRunWrapperCleanupDoesNotRemoveThroughASwappedSymlink`, and `TestCleanVariantsTreatLeakedScratchAsWorkspaceState` (`cmd/rexec/run_test.go`); the workspace-directory removal `--all` relies on is pinned by `TestCleanAllRemovesTheWorkspaceDirectoryItself` (`cmd/rexec/clean_test.go`) | Recorded |
+| FR-018 | Compact placement, 32-byte bound, Linux 107/108-byte AF_UNIX bind, owner collision, leaf cleanup, unsafe-path refusal, and clean/reclaim custody: `TestWorkerPathsPlacesScratchInCompactNamespace`, `TestCompactTMPDIRLeavesTheLinuxUnixSocketBudget`, `TestRunWrapperRefusesWorkspaceTokenOwnershipCollision`, `TestCleanVariantsTreatLeakedScratchAsWorkspaceState` (`cmd/rexec/run_test.go`), plus matching `manage_test.go` and `reclaim_test.go` cases | Recorded |
+| FR-020 | Final contribution publication, physical containment, broken warm-result rejection, and locked repair in `internal/worker/converge_test.go`, `fault_test.go`, `receipt_test.go`, `golden_test.go`, and `cmd/rexec/run_test.go` | Recorded; live HTTP archive acceptance pending |
 | FR-019 | Threshold grammar and floor, NUL-framed listing parse with the forged-row and duplicate-name rejections and the clock/framing requirement, oldest-first selection with the current-workspace exclusion, report annotation, the unattended-confirmation refusal (including `</dev/null`), both scripts' containment guards, the pre-removal recheck that keeps a leased or recently-touched workspace at exit `0`, the removal-failure exit `20`, and the recorded `history.jsonl` argv: `TestParseReclaimAge`, `TestParseWorkspaceListing`, `TestParseWorkspaceListingRefusesForgedRows`, `TestParseWorkspaceListingDropsDuplicateNames`, `TestParseWorkspaceListingClockAndFramingRequirements`, `TestSelectReclaimCandidates`, `TestWriteReclaimReportAnnotatesTheCurrentWorkspace`, `TestConfirmReclaim`, `TestReclaimScriptsPinTheirGuards`, `TestReclaimOutcomeClassification`, `TestMatchReclaimOutcomes`, `TestReclaimCutoffMatchesSelection`, `TestReclaimWorkspacesRejectsUncontainedNames`, `TestReclaimRecordsArgv`, `TestReclaimTargetRefusesUnattendedRemovalWithoutYes`, `TestReclaimTargetDryRunSkipsRemoval`, `TestReclaimTargetIgnoresForgedRowsFromAHostileWorkspaceName`, `TestReclaimTargetKeepsALeasedWorkspace`, and `TestReclaimTargetFailsWhenARemovalDoesNot` (`cmd/rexec/reclaim_test.go`) | Recorded |
 | NFR-001 | Cross-owner containment, traversal, and symlink cases | Not Started |
 | NFR-002 | Interruption/timeout idempotency matrix | Not Started |
@@ -431,6 +456,7 @@ SSH credential material remains in OpenSSH-owned locations and is never stored i
 | DR-004 | Workspace identity/root containment tests | Not Started |
 | DR-005 | Stamp read and fallback-signal cases: `TestParseWorkspaceListing` (stamp versus subtree signal) and `TestReclaimScriptsPinTheirGuards` (the listing script reads the name `internal/remote` writes) in `cmd/rexec/reclaim_test.go`. The mandatory write path is pinned by `TestEnsureWorkspaceFailsWhenTheStampCannotBeWritten` (`internal/remote/stamp_test.go`); the run-duration lease and its exit-on-close release are pinned by `TestRunWrapperLeasesTheWorkspaceWhileTheCommandRuns` (`cmd/rexec/run_test.go`), and the reclaim-side exclusive probe that keeps a leased workspace is pinned by `TestReclaimTargetKeepsALeasedWorkspace` (`cmd/rexec/reclaim_test.go`). | Recorded |
 | DR-006 | Operations authority and in-repo release-record reconciliation | Not Started |
+| DR-007 | Scratch owner creation, matching reuse, collision refusal, and conflicting-owner cleanup preservation in `cmd/rexec/run_test.go`, `manage_test.go`, and `reclaim_test.go` | Recorded |
 
 Legacy acceptance criteria are retained as historical traceability or explicitly adapted by this worker contract.
 
@@ -465,9 +491,10 @@ The exact live allocation is operational configuration, not a repository schema 
 
 | Setting | Required? | Default | Description |
 | --- | --- | --- | --- |
-| Baseline schema | Yes | None | Machine-readable worker compatibility version. |
+| Compatibility/baseline/layout schemas | Yes | v2 set | Exact `worker-compatibility-v2`, `worker-baseline-v2`, and `worker-layout-v2`; mixed generations fail closed. |
 | Mise release pin | Yes | v2026.8.3 | Exact compatible release reported to the client; changes use spec revision and coupled acceptance. |
-| Store schema/roots | Yes | None | Versioned owned layout reported to the client. |
+| Store/protocol schemas | Yes | v2 set | Exact `store-v2` and `client-protocol-v2`; receipt, identity, request, and result documents remain v1. |
+| `root_scratch` | Yes | `/srv/rexec/s` | Real non-symlink operator-owned disk-backed root, no more than 12 bytes and non-overlapping with other roots. |
 | Cold-install lock | Yes | Wait visibly | One worker-wide advisory mutation lock. |
 | Cold transaction deadline | Yes | 30 minutes | Bound from lock acquisition; TERM then forced termination after 30 seconds. |
 | Minimum free space | Yes | 5 GiB | Required before shared-store mutation; no automatic cleanup. |
@@ -475,13 +502,13 @@ The exact live allocation is operational configuration, not a repository schema 
 
 ### 18.3 Deployment Flow
 
-1. Capture current LXC configuration, baseline manifest, prior schema roots, and rollback inputs.
-2. Stage additive owned roots, standard protocol primitives, and mise v2026.8.3 while preserving the complete v0.1.3 baseline and paths; this staging window remains compatible with the deployed client.
-3. Validate exact compatibility/store/protocol schemas, client-driven transaction operations, directories, permissions, package prerequisites, and the in-repo external-baseline record.
-4. Exercise every mandatory backend plus cold/warm, integrity, timeout, residue, package serialization, schema rollback, and interruption cases.
-5. Validate workspace isolation, legacy worker-path-key rejection/migration, explicit Debian setup, effective CPU discovery, capacity reporting, and cleanup boundaries.
-6. Run the SPEC-IUFN candidate and coordinated fleet acceptance, then switch binary/configs as one maintenance transaction; only after success may a later authorized change remove the preserved legacy baseline.
-7. On failure, restore prior baseline inputs and binary/config bytes, ignore candidate schema roots, and verify the prior combination and receipts.
+1. Capture the v0.6.0 binary, v1 manifest, LXC configuration, `store-v1`, and exact rollback inputs.
+2. Stage additive `store-v2` and `/srv/rexec/s` roots without altering `store-v1`; validate root ownership, non-symlink state, overlap, and length.
+3. Exercise durable final contributions for cold/warm HTTP and core tools, broken-contribution rejection/repair, compact scratch socket binding, owner collisions, cleanup/reclaim, schema mismatch, and rollback fixtures.
+4. Build and verify the SPEC-IUFN candidate and synchronize help, usage, release evidence, and operations baseline records.
+5. Drain active invocations, then switch the v0.7.0 binary and v2 manifest as one maintenance transaction; mixed v1/v2 operation is not supported.
+6. Run live doctor, cold/warm activation, scratch, cleanup, and representative repository acceptance.
+7. On failure, restore the v0.6.0 binary and v1 manifest together, verify preserved `store-v1`, and leave v2 roots/residue ignored pending separately approved cleanup.
 
 ### 18.5 Observability
 
@@ -537,6 +564,12 @@ The worker owns no authoritative source or Git data, so tool stores, caches, and
 
 Not applicable: integrated fleet acceptance in MS-4 includes the required operational readiness; no resident service is introduced.
 
+### MS-6 — v0.7.0 worker contract correction
+
+1. Advance compatibility/layout/baseline/store/protocol together while retaining the v1 document schemas.
+2. Prove durable final contributions and compact scratch, including negative controls and coordinated rollback.
+3. Update and deploy the owning operations baseline, then record live acceptance.
+
 ### Milestone Summary
 
 | Milestone | Deliverable | Exit Criteria |
@@ -546,6 +579,7 @@ Not applicable: integrated fleet acceptance in MS-4 includes the required operat
 | MS-2 | Ownership-safe worker | Workspace, cache, package, cleanup, and diagnostics tests pass. |
 | MS-3 | Reproducible operations | Upgrade rollback and clean recovery are demonstrated. |
 | MS-4 | Accepted worker release | SPEC-IUFN integration and coordinated fleet gates pass. |
+| MS-6 | v0.7.0 corrected worker contract | Durable contributions and compact scratch pass automated/live acceptance; v1 rollback remains proven. |
 
 ## 21. Open Questions and Decisions
 
