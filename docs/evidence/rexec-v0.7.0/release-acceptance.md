@@ -10,7 +10,7 @@ Rollback is likewise coupled: restore the released v0.6.0 binary **and** the v1 
 
 ## Scope audit — release-blocking
 
-Before tag creation, the release owner must compare the candidate's production diff with this table. Every changed production path must map to one of the three issue boundaries. An unmapped production change blocks the release until it is removed or this record is amended with a reviewed issue mapping and fresh acceptance evidence.
+Before tag creation, the release owner must compare the candidate production diffs in both `remote-execution` and the operations-owned worker baseline with this table. Every changed production path must map to one of the three issue boundaries. An unmapped production change blocks the release until it is removed or this record is amended with a reviewed issue mapping and fresh acceptance evidence.
 
 | Changed production path or group | Issue | Bounded purpose |
 | --- | --- | --- |
@@ -19,6 +19,8 @@ Before tag creation, the release owner must compare the candidate's production d
 | `internal/sync/filter.go`, `internal/sync/preserve.go`, `internal/sync/sync.go` | #19 | Build ordered hide/protect and ancestor cleanup rules so a preserved receiver path survives a local absence without retaining unrelated siblings. |
 | `cmd/rexec/run.go`, `cmd/rexec/manage.go`, `cmd/rexec/reclaim.go` | #20 | Create, remove, clean, and reclaim only the matching compact scratch leaf or owner-fenced namespace. |
 | `internal/worker/compat.go`, `internal/worker/layout.go`, `internal/worker/protocol.go`, `internal/worker/worker.go` | #20 | Require the scratch root in the v2 layout, bound rexec-created `TMPDIR` paths to 32 bytes, and make the v2 contract fail closed. |
+| Operations `infrastructure/servers/build-host/rexec/worker-baseline.sh` | #18, #20 | Publish the paired v2 protocol/store/layout manifest additively, create the disjoint compact scratch root, and preserve the v1 rollback generation. |
+| Operations `infrastructure/servers/build-host/rexec/worker-compatibility-check.sh` | #18, #20 | Mirror the client's closed v2 compatibility probe so the coupled worker contract can be checked before client use. |
 
 Tests and contract fixtures accompanying those paths prove the same three boundaries; they introduce no runtime surface of their own. Documentation and release evidence are reviewed separately and do not authorize additional production behavior.
 
