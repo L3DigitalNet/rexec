@@ -160,9 +160,10 @@ DESCRIPTION
   locally, run it directly; rexec is not in that path at all.
 
   The local checkout stays authoritative. Synchronization is one-way, .git is never
-  transferred, local deletions are mirrored, and nothing is copied back except the paths
-  you name with --pull — which always refuses .git, so nothing can overwrite your local
-  history. Unless [sync] git_context is enabled the mirror carries no git metadata, so a
+  transferred, and local deletions are mirrored except at exact worker-owned paths named
+  by [sync].preserve. Nothing is copied back except the paths you name with
+  --pull — which always refuses .git, so nothing can overwrite your local history. Unless
+  [sync].git_context is enabled the mirror carries no git metadata, so a
   command that reads history, branches or the index fails on the worker and you should
   run git locally instead; see rexec help git-context.
 
@@ -188,10 +189,10 @@ SUBCOMMANDS
         worker, so this contacts it.
   clean [--cache|--all] [--no-wait]
         Remove the synchronized mirror. --cache removes the workspace's other state
-        beside the mirror, such as a project environment; --all removes the whole
-        workspace. Shared tools, receipts and the shared cache are never removed. Every
-        path is printed before removal, and declared project requirements a removal
-        destroys are named with their remedy first.
+        beside the mirror and its compact command-scratch namespace; --all removes both
+        of those and the mirror. Shared tools, receipts and the shared cache are never
+        removed. Every path is printed before removal, and declared project requirements
+        a removal destroys are named with their remedy first.
   reclaim [--older-than D] [--dry-run] [--yes]
         Report every workspace on the worker that has been idle longer than D (default
         14d, minimum 1h) with its size and idle age, then remove them after confirmation.
@@ -313,13 +314,16 @@ a shell. Doing so runs sudo on the worker and may prompt for a password on your 
 no other package manager is driven, and upgrading mise, the baseline commands or the
 container itself is an operator procedure rather than a rexec one.
 
-Declared tools are converged, not probed. Each exact identity is installed once into the
-worker's shared immutable store under a worker-wide lock, validated, and published with a
-receipt; later invocations reuse it without taking that lock. Declared project requirements
-are probed only: setup never applies a remedy. Any declared project requirement absent on
-the worker is drift: --check reports it and exits %d without mutating, the same as a
-missing package or tool. If packages converge but a declared tool cannot be resolved, or a
-declared project requirement is still missing, setup exits %d and names it.
+Declared tools are converged, not merely probed. Each exact identity is installed once
+into the worker's shared immutable store under a worker-wide lock, validated, and
+published with a receipt. A receipt is usable only while its self-contained contribution
+is still healthy inside that immutable identity; a broken contribution is reported as
+drift rather than activated. --check reports that drift without mutation, while ordinary
+setup repairs it under the same lock. Declared project requirements are probed only:
+setup never applies a remedy. Any declared project requirement absent on the worker is
+drift: --check reports it and exits %d without mutating, the same as a missing package or
+tool. If packages converge but a declared tool cannot be resolved, or a declared project
+requirement is still missing, setup exits %d and names it.
 
 Setup is also the only mode that reclaims proven-orphan install residue, and it refuses to
 mutate the shared store when the worker reports less than the required free space.
@@ -330,13 +334,14 @@ Declare the baseline with rexec config init, and read it with rexec help config.
 
 const helpDoctor = `usage: rexec doctor [-v|-vv]
 
-Run the environment checklist and print one [ok], [warn], [fail] or [skip] line per check: local
-git, rsync and ssh; the root configuration; connectivity and noninteractive authentication
-to the worker; the worker's baseline, store and layout schemas, its mise release and
-platform; the worker roots it reports; storage categories and free space; declared tools;
-the executables [project] requires; the effective Debian package list; declared project
-requirements; and whether the mirror carries git metadata, which it does only when
-[sync] git_context is enabled.
+Run the environment checklist and print one [ok], [warn], [fail] or [skip] line per check:
+local git, rsync and ssh; the root configuration; connectivity and noninteractive
+authentication to the worker; worker-compatibility-v2, worker-baseline-v2,
+client-protocol-v2, store-v2 and worker-layout-v2; its mise release and platform; the
+worker roots it reports, including a disk-backed, non-symlink compact scratch root;
+storage categories and free space; declared tools; the executables [project] requires;
+the effective Debian package list; declared project requirements; and whether the mirror
+carries git metadata, which it does only when [sync] git_context is enabled.
 
   -v, -vv     Diagnostics on stderr at info and debug level.
 
@@ -350,6 +355,10 @@ Each name in [project] executables is resolved with "command -v" on the worker, 
 same PATH a command would run with. rexec never installs one: the list states what the
 worker must already provide, so a missing name is reported with the places that could
 provide it. That check is what turns a mid-run exit 127 into a "not ready" verdict.
+
+A declared tool is [ok] only when its receipt and self-contained contribution are both
+healthy. A broken contribution is [fail], never active, and makes the report "not ready";
+doctor is read-only and leaves repair to rexec setup.
 
 When [provision.debian] packages is left at the compiled worker baseline and the worker is
 not Debian, the package check is skipped rather than failed: the baseline is rexec's own
@@ -377,8 +386,11 @@ held for the transfer, exactly as it is during a run.
   -v, -vv     Diagnostics on stderr at info and debug level.
 
 Prints the mirror path on the worker and the number of rsync passes it took to reach a
-quiescent tree. With [sync].git_context enabled, sync also materializes and proves the
-Git context, exiting 22 if the proof fails, so a later rexec run pays no extra cost for it.
+quiescent tree. Exact paths in the ordered [sync].preserve list are hidden from upload and
+protected from receiver deletion, so worker-generated state remains even when absent
+locally; ordinary [sync].exclude patterns remain perishable. With [sync].git_context
+enabled, sync also materializes and proves the Git context, exiting 22 if the proof fails,
+so a later rexec run pays no extra cost for it.
 `
 
 const helpPath = `usage: rexec path [-v|-vv]
@@ -398,9 +410,9 @@ const helpClean = `usage: rexec clean [--cache | --all] [--no-wait] [-v|-vv]
 Remove this workspace's state on the worker. With no flag it removes the synchronized
 mirror, which the next run or rexec sync recreates from the local tree.
 
-  --cache     Remove the workspace's state beside the mirror instead, such as a project
-              environment created there by your own commands.
-  --all       Remove the whole workspace directory: the mirror and that state together.
+  --cache     Remove the workspace's state beside the mirror, such as a project
+              environment, and its matching compact command-scratch namespace.
+  --all       Remove the mirror, that workspace state and its compact scratch namespace.
   --no-wait   Fail immediately when another rexec invocation holds this workspace.
   -v, -vv     Diagnostics on stderr at info and debug level.
 
@@ -413,6 +425,11 @@ Removing workspace state discards project dependencies and build state, such as 
 environment placed there through [env], so the next run is slower but no less correct. A
 declared [project.requirements] path that a removal would destroy is named first, with the
 remedy that recreates it. The remedy is printed and never executed.
+
+Plain clean removes every [sync].preserve path because those paths live inside the mirror;
+--cache retains the mirror and therefore retains them. --all removes both the mirror and
+its matching scratch namespace. A scratch ownership mismatch is refused rather than
+deleting a namespace that a truncated token collision may belong to.
 
 With --all, a workspace held by a live invocation is not removed: it is reported as in use
 on the worker and was kept, retry when that run has finished, and the command still exits 0,
@@ -454,10 +471,10 @@ status clean uses when a removal fails, so a partial reclamation is never report
 success.
 
 This repository's own workspace is listed like any other but is never removed, because
-this invocation is using it. Nothing outside the worker's workspaces root is reachable:
-the shared tool store, its receipts, the shared download cache and the install-residue
-root are never touched, and every name is checked to be a single component inside that
-root before any removal command is built.
+this invocation is using it. The shared tool store, its receipts, the shared download
+cache and the install-residue root are never touched. Reclaim also removes the compact
+scratch namespace paired with a reclaimed workspace, but only when its full-identity
+owner marker agrees; a token collision is refused without removing either workspace.
 
 Synchronization is now covered by the FR-031 exclusion object rather than by the lease
 alone: from before synchronization begins through execution and any --pull, a current
@@ -633,6 +650,7 @@ COMPILED DEFAULTS
   sync.max_passes                   %-6d at least 1
   sync.lock_wait                    %t
   sync.git_context                  %-6t opt-in; see rexec help git-context
+  sync.preserve                     []     ordered exact worker-owned paths; see exclusions
   execution.auto_parallel           %t
   execution.jobs                    %-6d 0 detects the worker's effective CPU count
   logging.enabled                   %t
@@ -653,9 +671,9 @@ ROOT CONFIG: <repository-root>/.rexec.toml
 only, printed by rexec routing, and enforces nothing. See rexec routing --help.
 
 Related topics: rexec help tools for the [tools] grammar, rexec help exclusions for
-[sync].exclude, rexec help git-context for [sync].git_context, rexec help caches for the
-[env] placeholders, rexec help parallel for [execution], rexec help migrate for moving a
-v0.1 configuration here.
+[sync].preserve and [sync].exclude, rexec help git-context for [sync].git_context, rexec
+help caches for the [env] placeholders, rexec help parallel for [execution], rexec help
+migrate for moving a v0.1 configuration here.
 `,
 		d.SSH.BatchMode,
 		d.SSH.ConnectTimeoutSeconds, config.MinConnectTimeoutSeconds, config.MaxConnectTimeoutSeconds,
@@ -754,13 +772,16 @@ QUALIFIED BACKENDS
 WHAT CONVERGENCE DOES
 
 Each exact identity is installed once into the worker's shared immutable store, validated,
-and published with a receipt; the receipt's existence is what makes it usable. Any later
-invocation on any repository that declares the same identity reuses those bytes without
-taking the worker's mutation lock. Changing any field of a declaration is a different
-identity and therefore different bytes: nothing is ever installed over anything.
+and published with a receipt. Reuse requires both that receipt and a healthy,
+self-contained contribution that physically remains inside the same immutable identity;
+a receipt pointing through missing or foreign state is broken, never active. Any later
+invocation on any repository that declares the same healthy identity reuses those bytes
+without taking the worker's mutation lock. Changing any field of a declaration is a
+different identity and therefore different bytes: nothing is ever installed over anything.
 
-rexec setup converges the same environment ahead of time, and rexec doctor reports which
-declared tools are already active.
+rexec setup converges the same environment ahead of time. setup --check and rexec doctor
+perform the same health decision without mutation and report a broken contribution as
+drift or not ready; ordinary setup repairs it under the worker-wide lock.
 `, config.MiseVersion, strings.Join(config.CoreTools(), ", "), strings.Join(qualifiedBackendNames, ", "))
 }
 
@@ -804,17 +825,21 @@ Keep the previous configuration bytes. Worker preparation is additive and stays 
 with the deployed v0.1 client, but the client and the configurations cut over together:
 one generation is supported at a time. To roll back, restore the previous binary and every
 previous configuration file together, and verify that combination before relying on it.
+
+The current client applies the same exact-equality rule to worker-compatibility-v2,
+worker-baseline-v2, client-protocol-v2, store-v2 and worker-layout-v2. A different
+generation is refused before synchronization or installation. A rollback across that
+boundary therefore restores the previous client binary and its matching worker manifest
+together; existing store-v2 and compact-scratch residue may remain inert.
 `
 
-// topicExclusions renders the exclusion topic from the exact lists
-// internal/sync applies, in the order it applies them. It is a drift guard in
-// prose form: the static mandatory rules and the built-in defaults are printed
-// from sync.MandatoryExcludes and sync.DefaultExcludes rather than retyped, so
-// a rule added there cannot go undocumented. The mandatory group also carries
-// a per-repository rule — every nested linked worktree, discovered fresh each
-// run — that has no fixed pattern to print here and is described in prose
-// instead; see sync.MandatoryExcludes' own doc comment for why it is excluded
-// from that list.
+// topicExclusions renders the synchronization filter contract. The static
+// mandatory rules and built-in defaults are printed from sync.MandatoryExcludes
+// and sync.DefaultExcludes rather than retyped, so a rule added there cannot go
+// undocumented. The mandatory group also carries a per-repository rule — every
+// nested linked worktree, discovered fresh each run — that has no fixed pattern
+// to print here and is described in prose instead; see sync.MandatoryExcludes'
+// own doc comment for why it is excluded from that list.
 //
 // The prose after the lists describes what withholding does to content already
 // on the worker, which is not derivable from the patterns: exclusions are
@@ -826,12 +851,35 @@ func topicExclusions() string {
 	var b strings.Builder
 	b.WriteString(`WHAT IS WITHHELD FROM THE WORKER
 
-Synchronization mirrors the saved working tree. The exclusion list is ordered, because
-rsync applies the first matching rule, and rexec assembles it in exactly this order:
+Synchronization mirrors the saved working tree. The policy is ordered because rsync
+applies the first matching rule, and rexec assembles it in exactly this order:
 
-  1. the mandatory rules, which no configuration can drop
-  2. the built-in defaults: local machine state and regenerable caches
-  3. [sync].exclude from .rexec.toml, in the order written
+  1. exact [sync].preserve paths, in declaration order, then their ancestor guards
+  2. the mandatory rules, which no configuration can drop
+  3. the built-in defaults: local machine state and regenerable caches
+  4. [sync].exclude from .rexec.toml, in the order written
+
+[sync].preserve
+
+  An optional ordered list of exact repository-root-relative paths generated on the
+  worker and intentionally retained across synchronization:
+
+    [sync]
+    preserve = ["build/go-verify.stamp", "reports/cache"]
+
+  Each exact path is hidden from the sender and protected on the receiver. A local path
+  at that name is never uploaded, and local absence does not delete worker state already
+  there. Ancestor guards still let rsync delete ordinary siblings beneath a live parent;
+  if the parent is absent locally, rexec removes those non-preserved siblings explicitly.
+  These are exact paths, not patterns: absolute, non-canonical, whitespace-padded,
+  backslash-containing and glob-shaped entries are rejected, as are .git or .rexec path
+  components, duplicates, and ancestor/descendant overlaps. A discovered nested linked
+  worktree is still purged; preserve cannot turn another checkout into worker state.
+
+  Preserve is not durable storage outside workspace lifecycle. Plain rexec clean removes
+  the mirror and every preserved path in it; clean --cache retains the mirror, while
+  clean --all and reclaim remove it with the workspace. Use preserve only for bounded
+  worker-generated state whose loss has the same consequence as rebuilding the mirror.
 
 MANDATORY
 `)
@@ -871,8 +919,8 @@ BUILT-IN DEFAULTS
 
 [sync].exclude
 
-  The only configured exclusion authority. Patterns are rsync's own syntax, one per array
-  entry, applied in the order written:
+  The configured perishable withholding authority. Patterns are rsync's own syntax, one
+  per array entry, applied in the order written:
 
     [sync]
     exclude = [".env", ".env.*", "secrets/", "data/fixtures-large/"]
@@ -888,13 +936,13 @@ BUILT-IN DEFAULTS
   during migration. .gitignore is not reused either: a file can be untracked and still
   needed on the worker, and rexec will not guess.
 
-EXCLUSION IS PERISHABLE
+EXCLUSION IS PERISHABLE; PRESERVE IS NOT AN EXCLUSION
 
-  An exclusion stops a file from being sent. It does not protect the copy already on the
-  worker: when you delete a directory locally, the whole of it is removed from the mirror,
-  including any excluded content sitting inside it. A local build cache under a
-  package you deleted leaves with the package rather than pinning an undeletable
-  directory on the worker forever.
+  An ordinary [sync].exclude stops a file from being sent. It does not give the copy on
+  the worker [sync].preserve semantics: when you delete a directory locally, the whole of
+  it is removed from the mirror, including any excluded content sitting inside it. A
+  local build cache under a package you deleted leaves with the package rather than
+  pinning an undeletable directory on the worker forever.
 
 MIRROR RECOVERY
 
@@ -1118,6 +1166,8 @@ rexec validates the reported roots and appends only its own workspace identity.
   <tools>/<identity-digest>/             shared immutable installations
   <receipts>/<identity-digest>.json      the receipt that makes one installation usable
   <cache>/                               the shared download cache, used by every workspace
+  /srv/rexec/s/<workspace-token>/<invocation-token>
+                                         one command's compact private TMPDIR
 
 The workspace id is derived from your hostname and the canonical path of the repository
 root, so two clones of the same repository, or the same path on two machines, never
@@ -1164,8 +1214,23 @@ decision, so keep them opt-in per repository.
 
 [env] values reach the remote command only. Nothing from your local environment is
 forwarded implicitly; use --env NAME=value for a one-off, and never put a secret in a
-committed .rexec.toml. TMPDIR is reserved: rexec gives each command a private directory
-under this workspace's scratch/ on the worker's disk and removes it when the command exits.
+committed .rexec.toml. TMPDIR is reserved and cannot be supplied by [env] or --env.
+
+The v2 worker layout gives each command a private compact TMPDIR at
+/srv/rexec/s/<workspace-token>/<invocation-token>. Its rexec-owned base is at most 32
+bytes, leaving 75 bytes in Linux's AF_UNIX pathname limit for a tool's socket suffix. The
+scratch root is worker-owned, disk-backed state outside both the store and workspaces; the
+compatibility probe requires the reported root to be a real directory, not a symbolic
+link. Tokens are deterministic and deliberately short. A full workspace-identity owner
+marker fences a token collision: rexec refuses the namespace instead of sharing or
+deleting another workspace's scratch.
+
+The wrapper creates the invocation directory with mode 0700, exports it only to that
+command, and removes that leaf when the wrapper exits. A leaf can remain after an
+untrappable termination. Plain rexec clean leaves that compact workspace namespace;
+clean --cache and clean --all remove it only when the owner marker matches, and reclaim
+removes the matching namespace with an eligible workspace. None of those operations can
+reach another workspace's namespace through a collision.
 
   rexec path           print this workspace's mirror path
   rexec clean          remove the mirror (rebuilt on the next run)

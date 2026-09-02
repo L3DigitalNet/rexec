@@ -14,6 +14,7 @@ import (
 	"github.com/L3DigitalNet/remote-execution/internal/config"
 	"github.com/L3DigitalNet/remote-execution/internal/runlog"
 	"github.com/L3DigitalNet/remote-execution/internal/sync"
+	"github.com/L3DigitalNet/remote-execution/internal/worker"
 )
 
 // TestHelpMentionsEveryFlag is the drift guard: a flag that exists but is not
@@ -295,6 +296,113 @@ func TestHelpDocumentsSafetySemantics(t *testing.T) {
 	}
 	if !strings.Contains(helpSetup(), "--check never mutates") {
 		t.Error("setup help does not preserve that --check cannot change the worker")
+	}
+}
+
+// These clauses are the user-visible boundary between retained worker output
+// and ordinary exclusion. A shorter "not synchronized" description would lose
+// which side is hidden, which side is protected, and when cleanup is allowed.
+func TestHelpDocumentsPreserveSemantics(t *testing.T) {
+	t.Parallel()
+
+	topic := topicExclusions()
+	for claim, want := range map[string]string{
+		"ordered exact paths":          "exact [sync].preserve paths, in declaration order",
+		"sender and receiver behavior": "Each exact path is hidden from the sender and protected on the receiver.",
+		"local absence":                "local absence does not delete worker state already\n  there",
+		"validation boundary":          "absolute, non-canonical, whitespace-padded",
+		"reserved metadata":            ".git or .rexec path\n  components",
+		"overlap rejection":            "duplicates, and ancestor/descendant overlaps",
+		"ordinary exclude distinction": "does not give the copy on\n  the worker [sync].preserve semantics",
+		"workspace lifecycle":          "clean --all and reclaim remove it with the workspace",
+	} {
+		if !strings.Contains(topic, want) {
+			t.Errorf("exclusions help does not state %s: got topic without %q", claim, want)
+		}
+	}
+	for label, text := range map[string]string{"sync": helpSync, "clean": helpClean} {
+		if !strings.Contains(text, "[sync].preserve") {
+			t.Errorf("%s help does not connect synchronization or cleanup to [sync].preserve", label)
+		}
+	}
+}
+
+// Receipt bytes alone are insufficient after an archive backend has lost the
+// tree they name. Keep check, diagnosis, activation, and repair descriptions on
+// the same health predicate so help never claims a broken tool is ready.
+func TestHelpDocumentsDurableToolHealth(t *testing.T) {
+	t.Parallel()
+
+	setup := helpSetup()
+	for _, want := range []string{
+		"self-contained contribution",
+		"broken contribution is reported as\ndrift rather than activated",
+		"--check reports that drift without mutation",
+		"ordinary\nsetup repairs it under the same lock",
+	} {
+		if !strings.Contains(setup, want) {
+			t.Errorf("setup help does not preserve tool-health claim %q", want)
+		}
+	}
+	tools := topicTools()
+	if !strings.Contains(tools, "requires both that receipt and a healthy,\nself-contained contribution") {
+		t.Error("tools help makes receipt presence sufficient without contribution health")
+	}
+	if !strings.Contains(helpDoctor, "A broken contribution is [fail], never active") ||
+		!strings.Contains(helpDoctor, "doctor is read-only") {
+		t.Error("doctor help does not fail broken contributions without promising repair")
+	}
+}
+
+// The compact pathname is a compatibility guarantee, not a configurable
+// optimization: socket-using tools depend on its byte budget, while collision
+// fencing and cleanup depend on the full-identity owner marker.
+func TestHelpDocumentsCompactScratchContract(t *testing.T) {
+	t.Parallel()
+
+	topic := topicCaches
+	for claim, want := range map[string]string{
+		"fixed namespace":   "/srv/rexec/s/<workspace-token>/<invocation-token>",
+		"base bound":        "base is at most 32\nbytes",
+		"AF_UNIX budget":    "leaving 75 bytes in Linux's AF_UNIX pathname limit",
+		"worker root":       "disk-backed state outside both the store and workspaces",
+		"symlink refusal":   "real directory, not a symbolic\nlink",
+		"collision fence":   "full workspace-identity owner\nmarker fences a token collision",
+		"leaf lifecycle":    "removes that leaf when the wrapper exits",
+		"cleanup lifecycle": "clean --cache and clean --all remove it only when the owner marker matches",
+	} {
+		if !strings.Contains(topic, want) {
+			t.Errorf("caches help does not state %s: got topic without %q", claim, want)
+		}
+	}
+	for _, schema := range []string{
+		worker.CompatibilityRecord,
+		worker.BaselineSchema,
+		worker.ProtocolSchema,
+		worker.StoreSchema,
+		worker.LayoutSchema,
+	} {
+		if !strings.Contains(helpDoctor, schema) || !strings.Contains(topicMigrate, schema) {
+			t.Errorf("v2 help does not bind doctor and rollback to schema %q", schema)
+		}
+	}
+	if !strings.Contains(helpClean, "scratch ownership mismatch is refused") ||
+		!strings.Contains(helpReclaim, "token collision is refused") {
+		t.Error("clean and reclaim help do not preserve scratch collision custody")
+	}
+}
+
+// Preserve and scratch are configuration and worker contracts. Advertising a
+// flag for either would invent a second authority that the parser cannot honor.
+func TestHelpDoesNotInventPreserveOrScratchFlags(t *testing.T) {
+	t.Parallel()
+
+	for label, text := range helpPages() {
+		for _, flag := range []string{"--preserve", "--tmpdir", "--scratch-root", "--store-root"} {
+			if strings.Contains(text, flag) {
+				t.Errorf("%s advertises out-of-scope flag %q", label, flag)
+			}
+		}
 	}
 }
 
