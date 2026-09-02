@@ -1,7 +1,10 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	osexec "os/exec"
 	"path/filepath"
@@ -11,6 +14,10 @@ import (
 
 // rexecBinary is the path to the binary built once for the whole package.
 var rexecBinary string
+
+// testScratchRoot is process-private but retains the production 12-byte path
+// bound, so parallel packages and stale runner state cannot share `/tmp/rexec-s`.
+var testScratchRoot string
 
 // unreachableHost is a name that cannot resolve. Every test that exercises the
 // unavailable-host paths points the configuration at it, so no test ever
@@ -25,7 +32,15 @@ func TestMain(m *testing.M) {
 	// Cleanup is explicit on every path out of this function rather than
 	// deferred: os.Exit does not run deferred functions, so a defer here would
 	// leak the ~5 MB build directory on every `go test` invocation forever.
-	cleanup := func() { _ = os.RemoveAll(dir) }
+	testScratchRoot, err = newCompactTestScratchRoot()
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		panic(err)
+	}
+	cleanup := func() {
+		_ = os.RemoveAll(dir)
+		_ = os.RemoveAll(testScratchRoot)
+	}
 
 	rexecBinary = filepath.Join(dir, "rexec")
 	build := osexec.Command("go", "build", "-o", rexecBinary, ".") // #nosec G204 -- the test builds the package under test into its own temporary directory.
@@ -39,6 +54,22 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	cleanup()
 	os.Exit(code)
+}
+
+func newCompactTestScratchRoot() (string, error) {
+	var token [3]byte
+	for range 100 {
+		if _, err := rand.Read(token[:]); err != nil {
+			return "", fmt.Errorf("generate compact test scratch token: %w", err)
+		}
+		root := "/tmp/r" + hex.EncodeToString(token[:])
+		if err := os.Mkdir(root, 0o700); err == nil {
+			return root, nil
+		} else if !errors.Is(err, os.ErrExist) {
+			return "", fmt.Errorf("create compact test scratch root: %w", err)
+		}
+	}
+	return "", errors.New("create compact test scratch root: exhausted collision retries")
 }
 
 // sandbox is one hermetic invocation environment: a Git repository plus private

@@ -2,6 +2,8 @@ package worker
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -62,13 +64,14 @@ func newFakeWorker(t *testing.T) *fakeWorker {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 
+	scratch := newCompactFixtureScratchRoot(t)
 	w := &fakeWorker{
 		t:      t,
 		root:   root,
 		binDir: filepath.Join(root, "bin"),
 		layout: Layout{
 			Workspaces: filepath.Join(root, "workspaces"),
-			Scratch:    "/tmp/rexec-s",
+			Scratch:    scratch,
 			Tools:      filepath.Join(root, StoreSchema, "tools"),
 			Receipts:   filepath.Join(root, StoreSchema, "receipts"),
 			Cache:      filepath.Join(root, "cache"),
@@ -84,6 +87,25 @@ func newFakeWorker(t *testing.T) *fakeWorker {
 	w.writeFakeMise()
 	w.configureMise(nil)
 	return w
+}
+
+func newCompactFixtureScratchRoot(t *testing.T) string {
+	t.Helper()
+	var token [3]byte
+	for range 100 {
+		if _, err := rand.Read(token[:]); err != nil {
+			t.Fatalf("generate compact fixture scratch token: %v", err)
+		}
+		root := "/tmp/w" + hex.EncodeToString(token[:])
+		if err := os.Mkdir(root, 0o700); err == nil {
+			t.Cleanup(func() { _ = os.RemoveAll(root) })
+			return root
+		} else if !errors.Is(err, os.ErrExist) {
+			t.Fatalf("create compact fixture scratch root: %v", err)
+		}
+	}
+	t.Fatal("create compact fixture scratch root: exhausted collision retries")
+	return ""
 }
 
 // fakeMiseScript emulates only the three mise behaviors the transaction depends

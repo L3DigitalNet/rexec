@@ -97,7 +97,7 @@ func installFakeWorker(t *testing.T) *fakeWorker {
 		receipts: map[string]string{},
 		layout: worker.Layout{
 			Workspaces: filepath.Join(root, "workspaces"),
-			Scratch:    "/tmp/rexec-s",
+			Scratch:    testScratchRoot,
 			Tools:      filepath.Join(root, worker.StoreSchema, "tools"),
 			Receipts:   filepath.Join(root, worker.StoreSchema, "receipts"),
 			Cache:      filepath.Join(root, "cache"),
@@ -2011,7 +2011,7 @@ func TestCompactTMPDIRLeavesTheLinuxUnixSocketBudget(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skipf("Linux AF_UNIX pathname semantics required; GOOS=%s", runtime.GOOS)
 	}
-	l := worker.Layout{Scratch: "/tmp/rexec-s"}
+	l := worker.Layout{Scratch: testScratchRoot}
 	tmpdir, err := l.ScratchPath("repo-socket-budget.pc", "invocation-socket-budget")
 	if err != nil {
 		t.Fatalf("ScratchPath(): %v", err)
