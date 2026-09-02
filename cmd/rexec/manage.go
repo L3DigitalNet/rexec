@@ -35,10 +35,10 @@ import (
 //     read-only: nothing outside [setupApply] builds a privileged command, and
 //     nothing outside it creates, removes or installs anything.
 //  2. The worker owns its roots. Every worker path here comes from the
-//     compatibility record; the client contributes only its validated
-//     workspace segment. That is what keeps cleanup inside one workspace and
-//     structurally unable to reach the shared tool store, the receipts, the
-//     shared cache or another store-schema generation.
+//     compatibility record; the client contributes validated workspace and
+//     invocation identities, rendered only as contained fixed-alphabet
+//     segments. That keeps cleanup inside one workspace or its matching compact
+//     scratch namespace and unable to reach shared stores or caches.
 //  3. One worker-wide mutation lock serializes shared mutation. Privileged
 //     package commands are wrapped by [lockedRunner] and residue reclamation
 //     takes the same lock; the tool transaction in internal/worker takes it
@@ -153,6 +153,8 @@ type workerView struct {
 	// mirror inside it.
 	workspace string
 	worktree  string
+	// scratch is this workspace identity's compact external namespace.
+	scratch string
 }
 
 // openWorker validates the worker and resolves this workspace's paths.
@@ -171,11 +173,16 @@ func (rc *runContext) openWorker(ctx context.Context) (workerView, error) {
 	if err != nil {
 		return workerView{}, err
 	}
+	scratch, err := compat.Layout.ScratchWorkspacePath(rc.workspaceID)
+	if err != nil {
+		return workerView{}, err
+	}
 	return workerView{
 		transport: transport,
 		compat:    compat,
 		workspace: workspace,
 		worktree:  path.Join(workspace, worktreeDirName),
+		scratch:   scratch,
 	}, nil
 }
 
@@ -601,6 +608,15 @@ func cmdCleanTarget(ctx context.Context, inv targetInvocation) (int, error) {
 				return rc.fail(rec, reasonWorkerUnavailable, err)
 			}
 		}
+		if inv.opts.cleanCache {
+			if loss := observeSpanLoss(span); loss.lost {
+				return failExclusionLost(rec, phaseLayout, spanLostError(phaseLayout, loss))
+			}
+			fmt.Printf("removing %s:%s\n", rc.root.Remote.Host, view.scratch)
+			if err := rc.removeScratchNamespace(ctx, view, rc.workspaceID); err != nil {
+				return rc.fail(rec, reasonWorkerUnavailable, err)
+			}
+		}
 		// One last drain, so success is never REPORTED across a loss this client
 		// could already see: the removals above are complete, but a hold lost
 		// during the last of them leaves the caller believing a workspace it no
@@ -610,6 +626,42 @@ func cmdCleanTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		}
 		return 0, nil
 	})
+}
+
+const cleanScratchScript = `set -u
+root="$1"
+token="$2"
+identity="$3"
+owner="$root/$token/` + worker.ScratchOwnerFileName + `"
+case "$token" in ??????????) ;; *) printf 'failed\n'; exit 0 ;; esac
+case "$token" in *[!0-9a-f]*) printf 'failed\n'; exit 0 ;; esac
+[ -d "$root" ] && [ ! -L "$root" ] || { printf 'failed\n'; exit 0; }
+target="$root/$token"
+if [ ! -e "$target" ] && [ ! -L "$target" ]; then printf 'absent\n'; exit 0; fi
+[ -d "$target" ] && [ ! -L "$target" ] || { printf 'failed\n'; exit 0; }
+[ -f "$owner" ] && [ ! -L "$owner" ] || { printf 'failed\n'; exit 0; }
+[ "$(cat -- "$owner" 2>/dev/null)" = "$identity" ] || { printf 'failed\n'; exit 0; }
+rm -rf -- "$target" || :
+if [ ! -e "$target" ] && [ ! -L "$target" ]; then printf 'removed\n'; else printf 'failed\n'; fi`
+
+// removeScratchNamespace removes only the compact namespace whose full owner
+// marker matches identity. Its caller retains the workspace exclusion custody
+// across this control operation, so scratch and workspace cleanup cannot split
+// into independently authorized removals.
+func (rc *runContext) removeScratchNamespace(ctx context.Context, view workerView, identity string) error {
+	token := path.Base(view.scratch)
+	out, err := rc.control(ctx, "clean-scratch", []string{
+		"sh", "-c", cleanScratchScript, "rexec-clean-scratch", view.compat.Layout.Scratch, token, identity,
+	})
+	if err != nil {
+		return err
+	}
+	switch strings.TrimSpace(out) {
+	case outcomeRemoved, outcomeAbsent:
+		return nil
+	default:
+		return fmt.Errorf("the worker could not remove compact scratch namespace %s", view.scratch)
+	}
 }
 
 // cleanWorkspaceScript removes this repository's own workspace as an exclusive
@@ -699,8 +751,11 @@ func cmdCleanTarget(ctx context.Context, inv targetInvocation) (int, error) {
 var cleanWorkspaceScript = `set -u
 root="$1"
 base="$2"
+scratchroot="${3:-$root}"
+scratchtoken="${4:-0000000000}"
 deadline='` + strconv.Itoa(int(remote.ExclusionOpenVerifyDeadline.Seconds())) + `'
 object_name='` + remote.ExclusionObjectName + `'
+scratchowner='` + worker.ScratchOwnerFileName + `'
 
 ` + remote.ExclusionShellFunctions + `
 
@@ -776,6 +831,11 @@ remove_unprotected() {
 # "object" releases nothing here, the object hold being one indivisible custody
 # that must span the deletion too.
 remove_workspace() {
+  if ! remove_scratch; then
+    [ "$1" != root ] || exec 6<&-
+    printf 'failed\n'
+    return
+  fi
   grave="$root/.reclaim-$base.$$"
   if mv -- "$target" "$grave"; then
     [ "$1" != root ] || exec 6<&-
@@ -791,6 +851,19 @@ remove_workspace() {
   fi
 }
 
+# The compact namespace is outside the workspace tree, so it must be removed
+# while this remover still owns the same custody. A mismatched full-identity
+# marker is a truncated-token collision and is retained, never adopted.
+remove_scratch() {
+  scratch="$scratchroot/$scratchtoken"
+  [ ! -e "$scratch" ] && [ ! -L "$scratch" ] && return 0
+  [ -d "$scratch" ] && [ ! -L "$scratch" ] || return 1
+  [ -f "$scratch/$scratchowner" ] && [ ! -L "$scratch/$scratchowner" ] || return 1
+  [ "$(cat -- "$scratch/$scratchowner" 2>/dev/null)" = "$base" ] || return 1
+  rm -rf -- "$scratch" || return 1
+  [ ! -e "$scratch" ] && [ ! -L "$scratch" ]
+}
+
 # Structural containment, as in reclaim: the root never comes from the client,
 # and a base name that is not a single contained component is refused here even
 # though the client validated it, so a tampered response cannot make the removal
@@ -801,9 +874,23 @@ case "$base" in
     exit 0
     ;;
 esac
+case "$scratchtoken" in
+  ??????????) ;;
+  *) printf 'failed\n'; exit 0 ;;
+esac
+case "$scratchtoken" in *[!0-9a-f]*) printf 'failed\n'; exit 0 ;; esac
+[ -d "$scratchroot" ] && [ ! -L "$scratchroot" ] || { printf 'failed\n'; exit 0; }
 target="$root/$base"
 if [ ! -d "$target" ]; then
-  printf 'absent\n'
+  if [ ! -e "$scratchroot/$scratchtoken" ] && [ ! -L "$scratchroot/$scratchtoken" ]; then
+    printf 'absent\n'
+    exit 0
+  fi
+  if { command exec 6<"$root"; } 2>/dev/null && flock -x 6 && remove_scratch; then
+    printf 'absent\n'
+  else
+    printf 'failed\n'
+  fi
   exit 0
 fi
 object="$target/$object_name"
@@ -856,8 +943,10 @@ func (rc *runContext) removeOwnWorkspace(ctx context.Context, rec *runRecorder, 
 	}
 
 	fmt.Printf("removing %s:%s\n", rc.root.Remote.Host, view.workspace)
+	scratchToken := path.Base(view.scratch)
 	out, err := rc.control(ctx, "clean-workspace",
-		[]string{"sh", "-c", cleanWorkspaceScript, "rexec-clean-workspace", root, base})
+		[]string{"sh", "-c", cleanWorkspaceScript, "rexec-clean-workspace", root, base,
+			view.compat.Layout.Scratch, scratchToken})
 	if err != nil {
 		return rc.fail(rec, reasonWorkerUnavailable, err)
 	}
@@ -881,11 +970,11 @@ func (rc *runContext) removeOwnWorkspace(ctx context.Context, rec *runRecorder, 
 
 // cleanTargets resolves which workspace paths a clean variant removes.
 //
-// The three variants divide one workspace directory and nothing else: the
-// mirror alone, the mutable project state beside the mirror, or the whole
-// workspace. The shared caches the worker reports are deliberately absent from
-// every variant — they are shared safe state that survives cleanup by
-// requirement (SPEC-8T82 FR-012).
+// The three variants divide workspace-owned state: the mirror alone, mutable
+// project state plus its compact scratch namespace, or both whole namespaces.
+// The shared caches the worker reports are deliberately absent from every
+// variant — they are shared safe state that survives cleanup by requirement
+// (SPEC-8T82 FR-012).
 func (rc *runContext) cleanTargets(ctx context.Context, inv targetInvocation, view workerView) ([]string, error) {
 	switch {
 	case inv.opts.cleanAll:

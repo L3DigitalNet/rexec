@@ -68,6 +68,7 @@ func newFakeWorker(t *testing.T) *fakeWorker {
 		binDir: filepath.Join(root, "bin"),
 		layout: Layout{
 			Workspaces: filepath.Join(root, "workspaces"),
+			Scratch:    "/tmp/rexec-s",
 			Tools:      filepath.Join(root, StoreSchema, "tools"),
 			Receipts:   filepath.Join(root, StoreSchema, "receipts"),
 			Cache:      filepath.Join(root, "cache"),
@@ -75,7 +76,7 @@ func newFakeWorker(t *testing.T) *fakeWorker {
 			LockPath:   filepath.Join(root, "locks", "cold-install.lock"),
 		},
 	}
-	for _, dir := range []string{w.binDir, w.layout.Workspaces, w.layout.Tools, w.layout.Receipts, w.layout.Cache, w.layout.Temp, filepath.Dir(w.layout.LockPath)} {
+	for _, dir := range []string{w.binDir, w.layout.Workspaces, w.layout.Scratch, w.layout.Tools, w.layout.Receipts, w.layout.Cache, w.layout.Temp, filepath.Dir(w.layout.LockPath)} {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
 			t.Fatalf("create %s: %v", dir, err)
 		}
@@ -191,6 +192,7 @@ func (w *fakeWorker) writeManifest(overrides map[string]string) string {
 		"layout_schema":   LayoutSchema,
 		"backends":        "aqua,cargo,core,gem,github,go,http,npm,pipx",
 		"root_workspaces": w.layout.Workspaces,
+		"root_scratch":    w.layout.Scratch,
 		"root_tools":      w.layout.Tools,
 		"root_receipts":   w.layout.Receipts,
 		"root_cache":      w.layout.Cache,
@@ -201,7 +203,7 @@ func (w *fakeWorker) writeManifest(overrides map[string]string) string {
 	var b strings.Builder
 	for _, key := range []string{
 		"record", "baseline_schema", "protocol_schema", "store_schema", "receipt_schema",
-		"layout_schema", "backends", "root_workspaces", "root_tools", "root_receipts",
+		"layout_schema", "backends", "root_workspaces", "root_scratch", "root_tools", "root_receipts",
 		"root_cache", "root_temp", "lock_path",
 	} {
 		fmt.Fprintf(&b, "%s=%s\n", key, fields[key])

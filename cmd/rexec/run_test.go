@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -95,6 +97,7 @@ func installFakeWorker(t *testing.T) *fakeWorker {
 		receipts: map[string]string{},
 		layout: worker.Layout{
 			Workspaces: filepath.Join(root, "workspaces"),
+			Scratch:    "/tmp/rexec-s",
 			Tools:      filepath.Join(root, worker.StoreSchema, "tools"),
 			Receipts:   filepath.Join(root, worker.StoreSchema, "receipts"),
 			Cache:      filepath.Join(root, "cache"),
@@ -106,8 +109,10 @@ func installFakeWorker(t *testing.T) *fakeWorker {
 	// provisioned worker: FR-031's arbitration lock is a flock on that
 	// directory's own inode, so the holder's bootstrap path fails closed rather
 	// than creating a root it was supposed to arbitrate under.
-	if err := os.MkdirAll(w.layout.Workspaces, 0o700); err != nil {
-		t.Fatalf("create the fake worker's workspaces root: %v", err)
+	for _, dir := range []string{w.layout.Workspaces, w.layout.Scratch} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("create the fake worker root %s: %v", dir, err)
+		}
 	}
 
 	previous := newWorkerTransport
@@ -128,6 +133,7 @@ func (w *fakeWorker) compatRecord() string {
 		"platform":        "linux-x86_64",
 		"backends":        "aqua,cargo,core,gem,github,go,http,npm,pipx",
 		"root_workspaces": w.layout.Workspaces,
+		"root_scratch":    w.layout.Scratch,
 		"root_tools":      w.layout.Tools,
 		"root_receipts":   w.layout.Receipts,
 		"root_cache":      w.layout.Cache,
@@ -263,8 +269,23 @@ func (w *fakeWorker) converge(op worker.Op) (int, error) {
 	if _, err := reader.line(); err != nil {
 		return 7, nil // statusProtocol
 	}
-	entry := w.materialize(digest, layout)
-	rel := base64.StdEncoding.EncodeToString([]byte(layout.rel))
+	w.materialize(digest, layout)
+	toolRoot, err := w.layout.ToolPath(digest)
+	if err != nil {
+		w.t.Fatalf("tool path for contribution %s: %v", digest, err)
+	}
+	// The fake publishes the same fixed final address as protocol v2. Reporting
+	// mise's resolved install path here would mint a receipt production refuses
+	// and make lifecycle tests fail before reaching the behavior they exercise.
+	const contribution = ".rexec-contribution"
+	if err := os.Symlink(filepath.FromSlash(layout.rel), filepath.Join(toolRoot, contribution)); err != nil {
+		w.t.Fatalf("publish fake contribution for %s: %v", digest, err)
+	}
+	entry := filepath.Join(toolRoot, contribution)
+	if layout.hasBin {
+		entry = filepath.Join(entry, "bin")
+	}
+	rel := base64.StdEncoding.EncodeToString([]byte(contribution))
 	writef(op.Stdout, "rexec-install %s %t\n", rel, layout.hasBin)
 	writef(op.Stdout, "rexec-ready %s\n", digest)
 
@@ -1968,18 +1989,83 @@ func TestReportMissingToolShapes(t *testing.T) {
 // charged to container memory and a runaway test suite OOM-killed the whole
 // worker container on 2026-08-27 (GitHub #12). This pins the placement that
 // makes the same runaway produce ENOSPC instead.
-func TestWorkerPathsPlacesScratchBesideTheMirror(t *testing.T) {
+func TestWorkerPathsPlacesScratchInCompactNamespace(t *testing.T) {
 	t.Parallel()
 
-	paths, err := workerPaths(worker.Activation{WorkspaceDir: "/srv/rexec/workspaces/repo-abc", CacheDir: "/srv/rexec/cache"}, "sub")
+	paths, err := workerPaths(worker.Activation{WorkspaceDir: "/srv/rexec/workspaces/repo-abc", CacheDir: "/srv/rexec/cache"}, "sub", "/srv/rexec/s/0123456789/abcdef01")
 	if err != nil {
 		t.Fatalf("workerPaths: %v", err)
 	}
-	if want := "/srv/rexec/workspaces/repo-abc/scratch"; paths.scratch != want {
+	if want := "/srv/rexec/s/0123456789"; paths.scratch != want {
 		t.Errorf("scratch = %q, want %q", paths.scratch, want)
 	}
-	if filepath.Dir(paths.scratch) != paths.workspace {
-		t.Errorf("scratch %q is not a child of the workspace %q", paths.scratch, paths.workspace)
+	if want := "abcdef01"; paths.scratchLeaf != want {
+		t.Errorf("scratch leaf = %q, want %q", paths.scratchLeaf, want)
+	}
+	if strings.HasPrefix(paths.scratch, paths.workspace+"/") {
+		t.Errorf("scratch %q remains under workspace %q", paths.scratch, paths.workspace)
+	}
+}
+
+func TestCompactTMPDIRLeavesTheLinuxUnixSocketBudget(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skipf("Linux AF_UNIX pathname semantics required; GOOS=%s", runtime.GOOS)
+	}
+	l := worker.Layout{Scratch: "/tmp/rexec-s"}
+	tmpdir, err := l.ScratchPath("repo-socket-budget.pc", "invocation-socket-budget")
+	if err != nil {
+		t.Fatalf("ScratchPath(): %v", err)
+	}
+	if len(tmpdir) > 32 {
+		t.Fatalf("TMPDIR length = %d, want at most 32 bytes (%q)", len(tmpdir), tmpdir)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(tmpdir)) })
+	pytestParent := filepath.Join(tmpdir, "pytest-of-user", "pytest-0")
+	if err := os.MkdirAll(pytestParent, 0o700); err != nil {
+		t.Fatalf("create pytest socket parent: %v", err)
+	}
+	representative := filepath.Join(pytestParent, "popen-gw0.sock")
+	listener, err := net.Listen("unix", representative)
+	if err != nil {
+		t.Fatalf("bind representative pytest socket %q: %v", representative, err)
+	}
+	if err := listener.Close(); err != nil {
+		t.Fatalf("close representative socket: %v", err)
+	}
+
+	for length, wantOK := range map[int]bool{107: true, 108: false} {
+		name := strings.Repeat("s", length-len(tmpdir)-1)
+		socket := filepath.Join(tmpdir, name)
+		got, listenErr := net.Listen("unix", socket)
+		if got != nil {
+			_ = got.Close()
+		}
+		if (listenErr == nil) != wantOK {
+			t.Errorf("net.Listen(unix, path length %d) error = %v, want success = %v", length, listenErr, wantOK)
+		}
+	}
+}
+
+func TestRunWrapperRefusesWorkspaceTokenOwnershipCollision(t *testing.T) {
+	workspace := t.TempDir()
+	f := stageWrapperFixture(t, workspace)
+	scratchRoot := t.TempDir()
+	parent := filepath.Join(scratchRoot, "0123456789")
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatalf("create scratch namespace: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(parent, worker.ScratchOwnerFileName), []byte("another-workspace\n"), 0o600); err != nil {
+		t.Fatalf("write conflicting owner: %v", err)
+	}
+	marker := filepath.Join(workspace, "command-ran")
+	argv := groupedArgv([]string{"sh", "-c", `printf ran > "$0"`, marker}, filepath.Join(parent, "abcdef01"), filepath.Join(workspace, remote.WorkspaceStampName), f.hold)
+	cmd := exec.Command(argv[0], argv[1:]...) // #nosec G204 -- production wrapper over test-owned paths.
+	cmd.Stdin = f.preamble("")
+	if err := cmd.Run(); err == nil {
+		t.Fatal("wrapper accepted a scratch token owned by another workspace")
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("requested command ran across ownership collision: %v", err)
 	}
 }
 
@@ -1993,7 +2079,7 @@ func TestRunWrapperCreatesTheScratchParentAndRemovesTheInvocationDirectory(t *te
 	probe := filepath.Join(workspace, "seen")
 
 	f := stageWrapperFixture(t, workspace)
-	argv := groupedArgv([]string{"sh", "-c", `printf '%s' "$TMPDIR" > "$0"; test -d "$TMPDIR"`, probe}, scratch, filepath.Join(workspace, remote.WorkspaceStampName), f.hold)
+	argv := groupedArgv([]string{"sh", "-c", `printf '%s\n%s' "$TMPDIR" "$(stat -c %a "$TMPDIR")" > "$0"; test -d "$TMPDIR"`, probe}, scratch, filepath.Join(workspace, remote.WorkspaceStampName), f.hold)
 	cmd := exec.Command(argv[0], argv[1:]...) // #nosec G204 -- the argv is built by the code under test.
 	cmd.Stdin = f.preamble("")
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -2004,13 +2090,45 @@ func TestRunWrapperCreatesTheScratchParentAndRemovesTheInvocationDirectory(t *te
 	if err != nil {
 		t.Fatalf("read observed TMPDIR: %v", err)
 	}
-	if string(seen) != scratch {
-		t.Errorf("command TMPDIR = %q, want %q", seen, scratch)
+	pathSeen, modeSeen, ok := strings.Cut(string(seen), "\n")
+	if !ok {
+		t.Fatalf("TMPDIR probe = %q, want path and mode", seen)
+	}
+	if pathSeen != scratch {
+		t.Errorf("command TMPDIR = %q, want %q", pathSeen, scratch)
+	}
+	if modeSeen != "700" {
+		t.Errorf("command TMPDIR mode = %q, want %q", modeSeen, "700")
 	}
 	if _, err := os.Stat(scratch); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("invocation scratch directory = %v, want removed by the wrapper's trap", err)
 	}
 	mustExist(t, scratchParent, "the wrapper removed the shared scratch parent instead of its own directory")
+}
+
+func TestRunWrapperRefusesPreexistingInvocationLeaf(t *testing.T) {
+	workspace := t.TempDir()
+	f := stageWrapperFixture(t, workspace)
+	root := t.TempDir()
+	parent := filepath.Join(root, "0123456789")
+	leaf := filepath.Join(parent, "abcdef01")
+	if err := os.MkdirAll(leaf, 0o700); err != nil {
+		t.Fatalf("create colliding leaf: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(parent, worker.ScratchOwnerFileName), []byte(filepath.Base(workspace)+"\n"), 0o600); err != nil {
+		t.Fatalf("write scratch owner: %v", err)
+	}
+	canary := filepath.Join(leaf, "keep")
+	if err := os.WriteFile(canary, []byte("keep"), 0o600); err != nil {
+		t.Fatalf("write collision canary: %v", err)
+	}
+	argv := groupedArgv([]string{"true"}, leaf, filepath.Join(workspace, remote.WorkspaceStampName), f.hold)
+	cmd := exec.Command(argv[0], argv[1:]...) // #nosec G204 -- production wrapper over test-owned paths.
+	cmd.Stdin = f.preamble("")
+	if err := cmd.Run(); err == nil {
+		t.Fatal("wrapper adopted a pre-existing invocation leaf")
+	}
+	mustExist(t, canary, "collision refusal removed the pre-existing invocation leaf")
 }
 
 // The wrapper leases the workspace for as long as the command runs, and dates
@@ -2221,6 +2339,17 @@ func TestCleanVariantsTreatLeakedScratchAsWorkspaceState(t *testing.T) {
 			if err := os.MkdirAll(leaked, 0o700); err != nil {
 				t.Fatalf("create leaked scratch: %v", err)
 			}
+			compact, err := w.layout.ScratchWorkspacePath(filepath.Base(f.workspace))
+			if err != nil {
+				t.Fatalf("compact scratch path: %v", err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(compact) })
+			if err := os.MkdirAll(filepath.Join(compact, "deadbeef"), 0o700); err != nil {
+				t.Fatalf("create compact leaked scratch: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(compact, worker.ScratchOwnerFileName), []byte(filepath.Base(f.workspace)+"\n"), 0o600); err != nil {
+				t.Fatalf("write compact scratch owner: %v", err)
+			}
 
 			if code := run(tc.args); code != 0 {
 				stdout, stderr := p.output()
@@ -2229,8 +2358,10 @@ func TestCleanVariantsTreatLeakedScratchAsWorkspaceState(t *testing.T) {
 
 			if tc.wantScratch {
 				mustExist(t, leaked, "default clean removed scratch, which is not the mirror")
+				mustExist(t, compact, "default clean removed the compact scratch namespace")
 			} else {
 				mustBeGone(t, leaked, tc.name+" clean left leaked scratch behind")
+				mustBeGone(t, compact, tc.name+" clean left compact leaked scratch behind")
 			}
 		})
 	}

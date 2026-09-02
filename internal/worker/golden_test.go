@@ -188,7 +188,7 @@ func TestGoldenCompatibilityRecord(t *testing.T) {
 	var b strings.Builder
 	keys := []string{
 		"record", "baseline_schema", "protocol_schema", "store_schema", "receipt_schema",
-		"layout_schema", "backends", "root_workspaces", "root_tools", "root_receipts",
+		"layout_schema", "backends", "root_workspaces", "root_scratch", "root_tools", "root_receipts",
 		"root_cache", "root_temp", "lock_path", "mise_version", "platform",
 		"cpu_online", "cpu_affinity", "cpu_quota", "free_bytes",
 	}
@@ -196,7 +196,7 @@ func TestGoldenCompatibilityRecord(t *testing.T) {
 		b.WriteString(key + "=" + fields[key] + "\n")
 	}
 	record := []byte(b.String())
-	checkGolden(t, "worker-compatibility-v1.txt", record)
+	checkGolden(t, "worker-compatibility-v2.txt", record)
 
 	parsed, err := ParseCompatibility(record)
 	if err != nil {

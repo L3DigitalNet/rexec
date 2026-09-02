@@ -77,6 +77,7 @@ func compatibilityFields(c *Compatibility) map[string]func(string) error {
 			return nil
 		},
 		"root_workspaces": str(&c.Layout.Workspaces),
+		"root_scratch":    str(&c.Layout.Scratch),
 		"root_tools":      str(&c.Layout.Tools),
 		"root_receipts":   str(&c.Layout.Receipts),
 		"root_cache":      str(&c.Layout.Cache),

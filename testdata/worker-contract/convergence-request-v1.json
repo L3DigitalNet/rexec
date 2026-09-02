@@ -3,7 +3,7 @@
 	"protocol_schema": "client-protocol-v2",
 	"store_schema": "store-v2",
 	"receipt_schema": "receipt-v1",
-	"layout_schema": "worker-layout-v1",
+	"layout_schema": "worker-layout-v2",
 	"mise_version": "2026.8.3",
 	"platform": "linux-x86_64",
 	"request_id": "req-golden",

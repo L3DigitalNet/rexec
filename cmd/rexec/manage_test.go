@@ -62,7 +62,7 @@ func baselineDebianWorker(t *testing.T) {
 // residue probes have a real filesystem to measure.
 func workerDirs(t *testing.T, w *fakeWorker) {
 	t.Helper()
-	for _, dir := range []string{w.layout.Workspaces, w.layout.Tools, w.layout.Receipts, w.layout.Cache, w.layout.Temp} {
+	for _, dir := range []string{w.layout.Workspaces, w.layout.Scratch, w.layout.Tools, w.layout.Receipts, w.layout.Cache, w.layout.Temp} {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
 			t.Fatalf("create worker root %s: %v", dir, err)
 		}
@@ -907,8 +907,8 @@ func TestCleanRemovesOnlyWorkspaceStateAndReportsConsequences(t *testing.T) {
 				}
 			}
 			for _, removal := range removalLines(stdout) {
-				if !strings.Contains(removal, w.layout.Workspaces) {
-					t.Errorf("removal %q lies outside the workspaces root %q", removal, w.layout.Workspaces)
+				if !strings.Contains(removal, w.layout.Workspaces) && !strings.Contains(removal, w.layout.Scratch) {
+					t.Errorf("removal %q lies outside the workspace and scratch roots %q, %q", removal, w.layout.Workspaces, w.layout.Scratch)
 				}
 			}
 		})
@@ -937,6 +937,31 @@ func TestCleanDefaultRemovesTheMirrorOnly(t *testing.T) {
 	if _, err := os.Stat(sibling); err != nil {
 		t.Errorf("clean removed mutable state outside the mirror: %v", err)
 	}
+}
+
+func TestCleanCacheRetainsScratchNamespaceOwnedByAnotherWorkspace(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	f := newCleanFixture(t, w)
+	compact, err := w.layout.ScratchWorkspacePath(filepath.Base(f.workspace))
+	if err != nil {
+		t.Fatalf("compact scratch path: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(compact) })
+	if err := os.MkdirAll(compact, 0o700); err != nil {
+		t.Fatalf("create compact scratch namespace: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(compact, worker.ScratchOwnerFileName), []byte("another-workspace\n"), 0o600); err != nil {
+		t.Fatalf("write conflicting scratch owner: %v", err)
+	}
+
+	if code := run([]string{"clean", "--cache"}); code != statusWorkerUnavailable {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want %d\nstdout: %s\nstderr: %s", code, statusWorkerUnavailable, stdout, stderr)
+	}
+	mustExist(t, compact, "clean --cache removed a scratch namespace owned by another workspace")
 }
 
 // ---- requirements rooted outside the mirror (issue #7) ----

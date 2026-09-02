@@ -1,11 +1,12 @@
-record=worker-compatibility-v1
-baseline_schema=worker-baseline-v1
+record=worker-compatibility-v2
+baseline_schema=worker-baseline-v2
 protocol_schema=client-protocol-v2
 store_schema=store-v2
 receipt_schema=receipt-v1
-layout_schema=worker-layout-v1
+layout_schema=worker-layout-v2
 backends=aqua,cargo,core,gem,github,go,http,npm,pipx
 root_workspaces=/srv/rexec/workspaces
+root_scratch=/srv/rexec/s
 root_tools=/srv/rexec/store-v2/tools
 root_receipts=/srv/rexec/store-v2/receipts
 root_cache=/srv/rexec/cache

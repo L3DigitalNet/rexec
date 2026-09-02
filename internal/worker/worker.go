@@ -40,15 +40,16 @@
 package worker
 
 // Contract identifiers. Each is a wire value compared for exact equality by
-// both ends; changing one is a new contract and a new store root, never an
-// in-place edit (FR-016).
+// both ends. StoreSchema alone owns the shared-store generation; the other
+// contracts may advance while retaining that generation when its bytes and
+// receipt semantics remain unchanged (FR-016).
 const (
 	// CompatibilityRecord names the machine-readable record a worker returns
 	// from the fixed compatibility probe.
-	CompatibilityRecord = "worker-compatibility-v1"
+	CompatibilityRecord = "worker-compatibility-v2"
 
 	// LayoutSchema names the owned-roots contract inside that record.
-	LayoutSchema = "worker-layout-v1"
+	LayoutSchema = "worker-layout-v2"
 
 	// ProtocolSchema names this package's fixed client-driven operation set:
 	// the scripts in protocol.go, their argv order, and their stdin/stdout
@@ -71,7 +72,7 @@ const (
 	// client requires. Operations publishes it in the baseline manifest; a
 	// mismatch means the deployed baseline and this binary are not one
 	// release unit (D-005).
-	BaselineSchema = "worker-baseline-v1"
+	BaselineSchema = "worker-baseline-v2"
 
 	// RequestSchema and ResultSchema name the convergence documents.
 	RequestSchema = "convergence-request-v1"

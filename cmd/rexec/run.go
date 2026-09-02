@@ -54,19 +54,9 @@ const (
 // named child rather than the root itself (SPEC-8T82 FR-010).
 const worktreeDirName = "worktree"
 
-// scratchDirName is the invocation-scratch parent inside the workspace root, a
-// sibling of the mirror. Each invocation owns one child of it, removed by the
-// wrapper's traps; a child left behind by SIGKILL or host loss is workspace
-// state, so `clean --cache` and `clean --all` reclaim it under the existing
-// sibling-state rule while a default `clean` (mirror only) keeps it.
-//
-// Rejected alternative: /tmp on the worker. It looks like the natural home for
-// scratch and self-cleans by age, but on the worker /tmp is a tmpfs, so command
-// scratch was charged to memory. On 2026-08-27 a runaway test suite wrote
-// ~27.6 GiB of tmpfs and the worker container was OOM group-killed mid-run
-// (GitHub #12) — a whole-host failure instead of the ENOSPC the command should
-// have seen. The workspace volume is disk-backed, which is the property being
-// bought here; do not move this back under /tmp, /dev/shm or /run.
+// scratchDirName is the retired workspace-relative namespace. Cleanup still
+// treats it as ordinary workspace state, so rollback-era residue disappears
+// with the old workspace instead of becoming a second cleanup protocol.
 const scratchDirName = "scratch"
 
 // newWorkerTransport builds the protocol transport for a validated client.
@@ -165,7 +155,12 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 		fmt.Fprintln(os.Stderr, undeclaredArgv0Warning(argv[0]))
 	}
 
-	paths, err := workerPaths(activation, rc.ws.RelDir)
+	scratch, err := compat.Layout.ScratchPath(rc.workspaceID, rc.invocationID)
+	if err != nil {
+		rec.enterPhase(phaseLayout)
+		return rc.fail(rec, reasonClientConfig, err)
+	}
+	paths, err := workerPaths(activation, rc.ws.RelDir, scratch)
 	if err != nil {
 		rec.enterPhase(phaseLayout)
 		return rc.fail(rec, reasonClientConfig, err)
@@ -374,9 +369,9 @@ func activationPathEntries(result worker.Result) []string {
 	return entries
 }
 
-// runPaths is the resolved worker layout for one invocation. Every path below
-// originates in the worker's own compatibility record; the client contributes
-// only the validated workspace segment and the caller's relative directory
+// runPaths is the resolved worker layout for one invocation. Its roots
+// originate in the compatibility record; the client contributes only validated
+// workspace and invocation identities plus the caller's relative directory
 // (SPEC-8T82 IR-004).
 type runPaths struct {
 	workspace string
@@ -384,21 +379,23 @@ type runPaths struct {
 	workDir   string
 	cache     string
 
-	// scratch is the parent of this invocation's TMPDIR (see
-	// [scratchDirName]); the per-invocation child below it is named and
-	// created by the run wrapper, not here.
-	scratch string
+	// scratch is the compact workspace-token parent and scratchLeaf is this
+	// invocation's token. Keeping them separate lets cleanup address the parent
+	// while the wrapper creates only the collision-refusing leaf.
+	scratch     string
+	scratchLeaf string
 }
 
-// workerPaths places the mirror, the caller's working directory and the
-// invocation scratch parent inside the worker-reported workspace root.
+// workerPaths places the mirror and caller's working directory inside the
+// worker-reported workspace, and carries the separately validated compact
+// scratch path without re-deriving either root.
 //
 // relDir is required to stay inside the worktree. workspace.Discover only ever
 // produces a contained relative path, so a violation means an invariant broke
 // upstream; the guard is here because workDir becomes a remote working
 // directory and a "../.." would silently place the run outside the mirror
 // rather than fail (NFR-001).
-func workerPaths(a worker.Activation, relDir string) (runPaths, error) {
+func workerPaths(a worker.Activation, relDir, scratch string) (runPaths, error) {
 	worktree := path.Join(a.WorkspaceDir, worktreeDirName)
 	rel := path.Clean(strings.ReplaceAll(relDir, `\`, "/"))
 	switch {
@@ -410,11 +407,12 @@ func workerPaths(a worker.Activation, relDir string) (runPaths, error) {
 		return runPaths{}, fmt.Errorf("working directory %q escapes the repository root", relDir)
 	}
 	return runPaths{
-		workspace: a.WorkspaceDir,
-		worktree:  worktree,
-		workDir:   path.Join(worktree, rel),
-		cache:     a.CacheDir,
-		scratch:   path.Join(a.WorkspaceDir, scratchDirName),
+		workspace:   a.WorkspaceDir,
+		worktree:    worktree,
+		workDir:     path.Join(worktree, rel),
+		cache:       a.CacheDir,
+		scratch:     path.Dir(scratch),
+		scratchLeaf: path.Base(scratch),
 	}, nil
 }
 
@@ -846,13 +844,11 @@ func spanLostWarning(code int, loss spanLoss) string {
 // object's token with another well-formed value — caller-authoritative
 // forfeiture, not a detected fault.
 //
-// Scratch creation and removal are symlink-safe even though both run through
-// ancestors the requested command itself can write, which is the threat: the
-// command runs between setup and cleanup and can rearrange the tree underneath
-// its own TMPDIR. The parent is refused outright when it exists as a symlink or
-// a non-directory, the invocation directory is created WITHOUT -p so a
-// pre-existing leaf fails closed instead of being adopted, and the parent's
-// resolved path is captured once at setup.
+// Scratch creation and removal are symlink-safe even though the requested
+// command can write its compact workspace namespace. The reported root and
+// token parent are refused as symlinks or non-directories, the parent's full-
+// identity marker fences truncated-token collisions, and the invocation leaf
+// is created WITHOUT -p so a collision is never adopted.
 //
 // The cleanup then removes the leaf only when all of: the parent is still not a
 // symlink, the leaf is still not a symlink and is still a directory, and the
@@ -932,6 +928,9 @@ holdline=$6
 goahead=$7
 deadline=$8
 parent=${scratch%/*}
+root=${parent%/*}
+workspace_identity=${workspace##*/}
+owner="$parent/` + worker.ScratchOwnerFileName + `"
 shift 8
 
 ` + remote.ExclusionShellFunctions + `
@@ -1038,11 +1037,30 @@ if ! flock -s 9; then
   printf 'rexec: cannot lease the workspace through %s\n' "$stamp" >&2
   exit 70
 fi
+if [ -L "$root" ] || [ ! -d "$root" ]; then
+  printf 'rexec: refusing to use %s: the scratch root is a symlink or not a directory\n' "$root" >&2
+  exit 70
+fi
+if ! { command exec 8<"$root"; } 2>/dev/null || ! flock -x 8; then
+  printf 'rexec: cannot lock the scratch root %s\n' "$root" >&2
+  exit 70
+fi
 if [ -L "$parent" ] || { [ -e "$parent" ] && [ ! -d "$parent" ]; }; then
   printf 'rexec: refusing to use %s: the scratch parent is a symlink or not a directory\n' "$parent" >&2
   exit 70
 fi
-mkdir -p -m 700 -- "$parent" || exit 70
+if [ ! -e "$parent" ]; then
+  mkdir -m 700 -- "$parent" || exit 70
+  if ! printf '%s\n' "$workspace_identity" > "$owner" || ! chmod 600 -- "$owner"; then
+    rm -rf -- "$parent"
+    exit 70
+  fi
+fi
+if [ -L "$owner" ] || [ ! -f "$owner" ] || [ "$(cat -- "$owner" 2>/dev/null)" != "$workspace_identity" ]; then
+  printf 'rexec: refusing scratch workspace token collision at %s\n' "$parent" >&2
+  exit 70
+fi
+exec 8<&-
 # Resolve the parent ONCE, here, and never again: the cleanup below compares
 # against this value. Resolving it at cleanup time instead would ask the
 # question of whatever the parent has become, so a command that replaced the
@@ -1085,11 +1103,9 @@ exit "$status"`
 // command so its EXIT and signal traps can remove the invocation-scoped TMPDIR;
 // the outer shell still propagates the requested command's status unchanged.
 //
-// scratch is the invocation's own directory under the workspace scratch parent
-// (see [scratchDirName]); the parent is created with -p because no earlier phase
-// creates it and `clean` may have removed it since the last run, while the
-// invocation directory itself is created without -p and is the only component
-// that must not be group- or world-readable.
+// scratch is the invocation's complete compact directory. Its workspace-token
+// parent is created under a short worker-reported root, while the invocation
+// leaf is created without -p and is never adopted after a collision.
 //
 // stamp is the workspace's [remote.WorkspaceStampName] file, passed as a path
 // rather than derived in the shell so the basename never becomes a literal the
@@ -2061,7 +2077,11 @@ func (rc *runContext) commandEnv(a worker.Activation, paths runPaths, jobs jobsD
 	scoped := worker.Activation{PathEntries: a.PathEntries, WorkspaceDir: paths.workspace, CacheDir: paths.cache}
 	maps.Copy(env, scoped.ExpandEnv(rc.root.Env))
 	maps.Copy(env, envMap(forwarded))
-	env["TMPDIR"] = path.Join(paths.scratch, "rexec-"+rc.invocationID)
+	leaf := paths.scratchLeaf
+	if leaf == "" {
+		leaf = "rexec-" + rc.invocationID
+	}
+	env["TMPDIR"] = path.Join(paths.scratch, leaf)
 	return env, nil
 }
 

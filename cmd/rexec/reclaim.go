@@ -34,9 +34,9 @@ import (
 // Why this is not the automatic garbage collection SPEC-8T82 FR-012 and REQ-012
 // forbid: those prohibit the worker from pruning during ordinary commands, so
 // that warm assets survive while capacity is ample. This command prunes only
-// when an operator asks it to, in its own invocation, and it touches nothing
-// but workspaces — the shared tool store, its receipts, the shared download
-// cache and the install-residue root are outside its reach entirely.
+// when an operator asks it to, in its own invocation, and it touches only
+// workspaces and their matching compact scratch namespaces — the shared tool
+// store, receipts, download cache and install-residue root remain outside it.
 //
 // The idle signal is the load-bearing safety property, and it is deliberately
 // not the workspace directory's own mtime: that does not change when
@@ -810,10 +810,13 @@ func confirmReclaim(yes, interactive bool, in io.Reader, out io.Writer, count in
 // as a number; the text is never modified afterwards.
 var reclaimWorkspacesScript = `set -u
 root="$1"
-cutoff="$2"
-shift 2
+case "$2" in
+  ''|*[!0-9]*) scratchroot="$2"; cutoff="$3"; shift 3; paired=1 ;;
+  *) scratchroot="$root"; cutoff="$2"; shift 2; paired=0 ;;
+esac
 deadline='` + strconv.Itoa(int(remote.ExclusionOpenVerifyDeadline.Seconds())) + `'
 object_name='` + remote.ExclusionObjectName + `'
+scratchowner='` + worker.ScratchOwnerFileName + `'
 
 ` + remote.ExclusionShellFunctions + `
 
@@ -966,6 +969,12 @@ remove_workspace() {
     printf 'skipped-newer\0%s\0' "$base"
     return 0
   fi
+  if ! remove_scratch; then
+    [ "$leased" -eq 0 ] || exec 8>&-
+    [ "$1" != root ] || exec 6<&-
+    printf 'failed\0%s\0' "$base"
+    return 0
+  fi
   grave="$root/.reclaim-$base.$$"
   if mv -- "$target" "$grave"; then
     [ "$leased" -eq 0 ] || exec 8>&-
@@ -983,15 +992,51 @@ remove_workspace() {
   fi
 }
 
+# Scratch is external to the workspace rename, so it is removed before the
+# custody is released. The full-identity marker is the collision fence: a
+# mismatched namespace is retained and reported failed rather than adopted.
+remove_scratch() {
+  scratch="$scratchroot/$scratchtoken"
+  [ ! -e "$scratch" ] && [ ! -L "$scratch" ] && return 0
+  [ -d "$scratch" ] && [ ! -L "$scratch" ] || return 1
+  [ -f "$scratch/$scratchowner" ] && [ ! -L "$scratch/$scratchowner" ] || return 1
+  [ "$(cat -- "$scratch/$scratchowner" 2>/dev/null)" = "$base" ] || return 1
+  rm -rf -- "$scratch" || return 1
+  [ ! -e "$scratch" ] && [ ! -L "$scratch" ]
+}
+
 for leftover in "$root"/.reclaim-*; do
   [ -e "$leftover" ] || continue
   rm -rf -- "$leftover" || :
 done
-for base in "$@"; do
+while [ "$#" -gt 0 ]; do
+  base="$1"
+  shift
+  if [ "$paired" -eq 1 ]; then
+    [ "$#" -gt 0 ] || break
+    scratchtoken="$1"
+    shift
+  else
+    scratchtoken=0000000000
+  fi
   case "$base" in ''|.|..|*/*) continue ;; esac
+  case "$scratchtoken" in ??????????) ;; *) printf 'failed\0%s\0' "$base"; continue ;; esac
+  case "$scratchtoken" in *[!0-9a-f]*) printf 'failed\0%s\0' "$base"; continue ;; esac
+  if [ ! -d "$scratchroot" ] || [ -L "$scratchroot" ]; then
+    printf 'failed\0%s\0' "$base"
+    continue
+  fi
   target="$root/$base"
   if [ ! -d "$target" ]; then
-    printf 'absent\0%s\0' "$base"
+    if [ ! -e "$scratchroot/$scratchtoken" ] && [ ! -L "$scratchroot/$scratchtoken" ]; then
+      printf 'absent\0%s\0' "$base"
+      continue
+    fi
+    if { command exec 6<"$root"; } 2>/dev/null && flock -x 6 && remove_scratch; then
+      printf 'absent\0%s\0' "$base"
+    else
+      printf 'failed\0%s\0' "$base"
+    fi
     continue
   fi
   stamp="$target/` + remote.WorkspaceStampName + `"
@@ -1120,8 +1165,8 @@ func reclaimCutoff(now int64, threshold time.Duration) int64 {
 	return now - int64(threshold/time.Second)
 }
 
-// reclaimWorkspaces removes the named workspaces and reports the fate of every
-// one of them, in the order they were authorized.
+// reclaimWorkspaces removes each named workspace and its matching compact
+// scratch namespace, then reports every fate in authorization order.
 //
 // Each name is validated against the reported root locally before any command
 // exists — against the workspace identity grammar and then the containment
@@ -1138,9 +1183,9 @@ func (rc *runContext) reclaimWorkspaces(ctx context.Context, l worker.Layout, na
 	if len(names) == 0 {
 		return nil, nil
 	}
-	argv := make([]string, 0, len(names)+6)
+	argv := make([]string, 0, len(names)*2+7)
 	argv = append(argv, "sh", "-c", reclaimWorkspacesScript, "rexec-reclaim-workspaces",
-		l.Workspaces, strconv.FormatInt(cutoff, 10))
+		l.Workspaces, l.Scratch, strconv.FormatInt(cutoff, 10))
 	for _, name := range names {
 		// Identity first, containment second. ValidateUnderRoot alone accepts a
 		// nested relative path ("a/b") because it does resolve inside the root,
@@ -1153,7 +1198,11 @@ func (rc *runContext) reclaimWorkspaces(ctx context.Context, l worker.Layout, na
 		if _, err := safety.ValidateUnderRoot(l.Workspaces, name); err != nil {
 			return nil, fmt.Errorf("refusing to remove workspace %q: %w", name, err)
 		}
-		argv = append(argv, name)
+		scratch, err := l.ScratchWorkspacePath(name)
+		if err != nil {
+			return nil, fmt.Errorf("refusing scratch namespace for workspace %q: %w", name, err)
+		}
+		argv = append(argv, name, path.Base(scratch))
 	}
 	out, err := rc.control(ctx, "reclaim-workspaces", argv)
 	if err != nil {

@@ -778,6 +778,17 @@ func TestReclaimTargetRemovesThroughARenamedGrave(t *testing.T) {
 
 	const name = "doomed-workspace-0123456789ab"
 	stageStaleWorkspace(t, w, name)
+	compact, err := w.layout.ScratchWorkspacePath(name)
+	if err != nil {
+		t.Fatalf("compact scratch path: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(compact) })
+	if err := os.MkdirAll(filepath.Join(compact, "deadbeef"), 0o700); err != nil {
+		t.Fatalf("stage compact scratch residue: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(compact, worker.ScratchOwnerFileName), []byte(name+"\n"), 0o600); err != nil {
+		t.Fatalf("write compact scratch owner: %v", err)
+	}
 
 	code := run([]string{"reclaim", "--older-than", "1h", "--yes"})
 	stdout, stderr := p.output()
@@ -788,9 +799,38 @@ func TestReclaimTargetRemovesThroughARenamedGrave(t *testing.T) {
 		t.Errorf("the workspace was not reported reclaimed:\n%s", stdout)
 	}
 	mustBeGone(t, filepath.Join(w.layout.Workspaces, name), "the reclaimed workspace")
+	mustBeGone(t, compact, "the reclaimed workspace's compact scratch namespace")
 	for _, leftover := range graves(t, w) {
 		t.Errorf("a renamed grave survived the removal: %s", leftover)
 	}
+}
+
+func TestReclaimRetainsScratchNamespaceOwnedByAnotherWorkspace(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	baselineDebianWorker(t)
+	const name = "collision-workspace-0123456789ab"
+	stageStaleWorkspace(t, w, name)
+	compact, err := w.layout.ScratchWorkspacePath(name)
+	if err != nil {
+		t.Fatalf("compact scratch path: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(compact) })
+	if err := os.MkdirAll(compact, 0o700); err != nil {
+		t.Fatalf("create compact scratch namespace: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(compact, worker.ScratchOwnerFileName), []byte("another-workspace\n"), 0o600); err != nil {
+		t.Fatalf("write conflicting scratch owner: %v", err)
+	}
+
+	if code := run([]string{"reclaim", "--older-than", "1h", "--yes"}); code != statusWorkerUnavailable {
+		stdout, stderr := p.output()
+		t.Fatalf("exit status = %d, want %d\nstdout: %s\nstderr: %s", code, statusWorkerUnavailable, stdout, stderr)
+	}
+	mustExist(t, filepath.Join(w.layout.Workspaces, name), "reclaim removed a workspace whose scratch token had collided")
+	mustExist(t, compact, "reclaim removed a scratch namespace owned by another workspace")
 }
 
 // A grave from an invocation that died between the rename and the delete is

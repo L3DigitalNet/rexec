@@ -1,6 +1,8 @@
 package worker
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"path"
 	"regexp"
 	"slices"
@@ -15,6 +17,9 @@ import (
 type Layout struct {
 	// Workspaces holds one mutable directory per client workspace identity.
 	Workspaces string
+
+	// Scratch holds compact per-workspace command scratch namespaces.
+	Scratch string
 
 	// Tools holds published immutable installations, addressed by identity
 	// digest.
@@ -53,6 +58,7 @@ func (l Layout) storeScopedRoots() map[string]string {
 func (l Layout) allRoots() map[string]string {
 	roots := l.storeScopedRoots()
 	roots["workspaces"] = l.Workspaces
+	roots["scratch"] = l.Scratch
 	roots["cache"] = l.Cache
 	roots["lock"] = l.LockPath
 	return roots
@@ -77,7 +83,25 @@ func (l Layout) Validate() error {
 				name, p, StoreSchema)
 		}
 	}
+	if len(l.Scratch) > scratchRootMaxBytes {
+		return failf(ReasonLayoutInvalid, "layout", "",
+			"the scratch root %q is %d bytes; at most %d bytes leave the promised AF_UNIX pathname budget",
+			l.Scratch, len(l.Scratch), scratchRootMaxBytes)
+	}
+	for name, p := range l.allRoots() {
+		if name == "scratch" {
+			continue
+		}
+		if pathsOverlap(l.Scratch, p) {
+			return failf(ReasonLayoutInvalid, "layout", "",
+				"the scratch root %q overlaps the %s root %q", l.Scratch, name, p)
+		}
+	}
 	return nil
+}
+
+func pathsOverlap(a, b string) bool {
+	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 
 func validateRoot(name, p string) error {
@@ -109,6 +133,21 @@ func hasControlBytes(s string) bool {
 // root cannot escape it and cannot introduce shell- or protocol-hostile bytes.
 var workspaceSegment = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
+const (
+	scratchRootMaxBytes       = 12
+	scratchWorkspaceTokenLen  = 10
+	scratchInvocationTokenLen = 8
+
+	// ScratchOwnerFileName is the full-workspace-identity marker that fences a
+	// truncated workspace token against a digest-prefix collision.
+	ScratchOwnerFileName = ".owner"
+)
+
+func scratchToken(identity string, width int) string {
+	digest := sha256.Sum256([]byte(identity))
+	return hex.EncodeToString(digest[:])[:width]
+}
+
 // WorkspacePath returns the worker path for a client workspace identity.
 //
 // This is the only place the client contributes a path component at all, which
@@ -121,6 +160,33 @@ func (l Layout) WorkspacePath(identity string) (string, error) {
 			"workspace identity must be one contained path segment of letters, digits, '.', '_' or '-'")
 	}
 	return path.Join(l.Workspaces, identity), nil
+}
+
+// ScratchWorkspacePath returns the compact namespace owned by one full
+// workspace identity. The wrapper verifies ScratchOwnerFileName before use, so
+// the deliberately truncated token cannot silently alias another identity.
+func (l Layout) ScratchWorkspacePath(identity string) (string, error) {
+	if !workspaceSegment.MatchString(identity) || identity == "." || identity == ".." {
+		return "", failf(ReasonWorkspaceUnsafe, "layout", "",
+			"workspace identity must be one contained path segment of letters, digits, '.', '_' or '-'")
+	}
+	return path.Join(l.Scratch, scratchToken(identity, scratchWorkspaceTokenLen)), nil
+}
+
+// ScratchPath returns the complete bounded TMPDIR for one invocation.
+func (l Layout) ScratchPath(workspaceIdentity, invocationIdentity string) (string, error) {
+	parent, err := l.ScratchWorkspacePath(workspaceIdentity)
+	if err != nil {
+		return "", err
+	}
+	if invocationIdentity == "" || hasControlBytes(invocationIdentity) {
+		return "", failf(ReasonProtocolMalformed, "layout", "", "invocation identity is empty or contains a control character")
+	}
+	scratch := path.Join(parent, scratchToken(invocationIdentity, scratchInvocationTokenLen))
+	if len(scratch) > 32 {
+		return "", failf(ReasonLayoutInvalid, "layout", "", "rendered scratch path is %d bytes; maximum is 32", len(scratch))
+	}
+	return scratch, nil
 }
 
 var digestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)

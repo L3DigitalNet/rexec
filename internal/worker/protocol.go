@@ -195,6 +195,11 @@ for c in flock setsid base64 df mkdir mv rm sed awk uname mise; do
   command -v "$c" >/dev/null 2>&1 || { printf 'rexec: worker baseline is missing required command: %s\n' "$c" >&2; exit 9; }
 done
 [ -r "$manifest" ] || { printf 'rexec: unreadable worker baseline manifest\n' >&2; exit 9; }
+scratch=$(sed -n 's/^root_scratch=//p' -- "$manifest" | head -n1)
+[ -n "$scratch" ] && [ -d "$scratch" ] && [ ! -L "$scratch" ] || {
+  printf 'rexec: worker scratch root is missing, a symlink, or not a directory\n' >&2
+  exit 9
+}
 cat -- "$manifest" || exit 9
 mv=$(mise --version 2>/dev/null | head -n1 | sed -e 's/^mise //' -e 's/^v//' | awk '{print $1}')
 [ -n "$mv" ] || exit 9

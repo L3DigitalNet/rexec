@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"errors"
 	"os"
 	osexec "os/exec"
@@ -47,8 +48,9 @@ func TestCompatibilityProbeRequiresSetsid(t *testing.T) {
 	}
 	// The manifest is never reached while a command is missing; it only has to
 	// exist for the run that proves the probe gets past the command loop.
+	rootScratch := t.TempDir()
 	manifest := filepath.Join(t.TempDir(), "manifest")
-	if err := os.WriteFile(manifest, []byte("record="+CompatibilityRecord+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(manifest, []byte("record="+CompatibilityRecord+"\nroot_scratch="+rootScratch+"\n"), 0o600); err != nil {
 		t.Fatalf("write manifest: %v", err)
 	}
 
@@ -89,6 +91,7 @@ func TestCompatibilityProbeRequiresSetsid(t *testing.T) {
 func validLayout() Layout {
 	return Layout{
 		Workspaces: "/srv/rexec/workspaces",
+		Scratch:    "/srv/rexec/s",
 		Tools:      "/srv/rexec/" + StoreSchema + "/tools",
 		Receipts:   "/srv/rexec/" + StoreSchema + "/receipts",
 		Cache:      "/srv/rexec/cache",
@@ -110,6 +113,7 @@ func validRecord() map[string]string {
 		"platform":        "linux-x86_64",
 		"backends":        "aqua,cargo,core,gem,github,go,http,npm,pipx",
 		"root_workspaces": l.Workspaces,
+		"root_scratch":    l.Scratch,
 		"root_tools":      l.Tools,
 		"root_receipts":   l.Receipts,
 		"root_cache":      l.Cache,
@@ -152,7 +156,7 @@ func TestParseCompatibilityAcceptsCompleteRecord(t *testing.T) {
 func TestParseCompatibilityRejectsMalformedRecords(t *testing.T) {
 	cases := map[string]func(map[string]string) []byte{
 		"missing key": func(f map[string]string) []byte {
-			delete(f, "store_schema")
+			delete(f, "root_scratch")
 			return renderRecord(f)
 		},
 		"unknown key": func(f map[string]string) []byte {
@@ -185,7 +189,7 @@ func TestParseCompatibilityRejectsMalformedRecords(t *testing.T) {
 // the case where the worker is *newer* than the client.
 func TestCompatibilityRequiresExactEquality(t *testing.T) {
 	cases := map[string]string{
-		"record":          "worker-compatibility-v2",
+		"record":          "worker-compatibility-v1",
 		"baseline_schema": BaselineSchema + "x",
 		"protocol_schema": "client-protocol-v1",
 		"store_schema":    "store-v1",
@@ -207,6 +211,42 @@ func TestCompatibilityRequiresExactEquality(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), field) {
 				t.Fatalf("diagnostic does not name the field: %v", err)
+			}
+		})
+	}
+}
+
+func TestCompatibilityProbeRejectsUnusableScratchRoots(t *testing.T) {
+	w := newFakeWorker(t)
+	target := t.TempDir()
+	file := filepath.Join(t.TempDir(), "scratch-file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatalf("write scratch file: %v", err)
+	}
+	link := filepath.Join(t.TempDir(), "scratch-link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("symlink scratch root: %v", err)
+	}
+	for name, root := range map[string]string{
+		"missing":       filepath.Join(t.TempDir(), "missing"),
+		"regular file":  file,
+		"symbolic link": link,
+	} {
+		t.Run(name, func(t *testing.T) {
+			manifest := w.writeManifest(map[string]string{"root_scratch": root})
+			transport := &localTransport{worker: w}
+			var stdout, stderr strings.Builder
+			code, err := transport.Run(context.Background(), Op{
+				Name: "compatibility", Argv: CompatibilityArgv(manifest), Stdout: &stdout, Stderr: &stderr,
+			})
+			if err != nil {
+				t.Fatalf("compatibility probe transport: %v", err)
+			}
+			if code != statusBaseline {
+				t.Errorf("compatibility probe with %s scratch root exited %d, want %d", name, code, statusBaseline)
+			}
+			if !strings.Contains(stderr.String(), "scratch root") {
+				t.Errorf("compatibility probe stderr = %q, want scratch-root diagnostic", stderr.String())
 			}
 		})
 	}
@@ -242,11 +282,14 @@ func TestLayoutRejectsForeignStoreSchemaRoots(t *testing.T) {
 
 func TestLayoutRejectsUnsafeRoots(t *testing.T) {
 	cases := map[string]func(*Layout){
-		"relative":  func(l *Layout) { l.Tools = "relative/" + StoreSchema + "/tools" },
-		"unclean":   func(l *Layout) { l.Cache = "/srv/rexec/../rexec/cache" },
-		"newline":   func(l *Layout) { l.Workspaces = "/srv/rexec/work\nspaces" },
-		"empty":     func(l *Layout) { l.LockPath = "" },
-		"root only": func(l *Layout) { l.Cache = "/" },
+		"relative":                          func(l *Layout) { l.Tools = "relative/" + StoreSchema + "/tools" },
+		"unclean":                           func(l *Layout) { l.Cache = "/srv/rexec/../rexec/cache" },
+		"newline":                           func(l *Layout) { l.Workspaces = "/srv/rexec/work\nspaces" },
+		"empty":                             func(l *Layout) { l.LockPath = "" },
+		"root only":                         func(l *Layout) { l.Cache = "/" },
+		"scratch over byte bound":           func(l *Layout) { l.Scratch = "/srv/rexec/ss" },
+		"multibyte scratch over byte bound": func(l *Layout) { l.Scratch = "/srv/réxec/s" },
+		"scratch overlaps workspaces":       func(l *Layout) { l.Scratch = "/srv/rexec/workspaces/s" },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -257,6 +300,44 @@ func TestLayoutRejectsUnsafeRoots(t *testing.T) {
 				t.Fatalf("reason = %q (err=%v)", r, err)
 			}
 		})
+	}
+}
+
+func TestScratchPathUsesBoundedOpaqueIdentityTokens(t *testing.T) {
+	l := validLayout()
+	workspace := "repo-abc0123456789.client-a"
+	invocation := "invocation-0123456789abcdef"
+	got, err := l.ScratchPath(workspace, invocation)
+	if err != nil {
+		t.Fatalf("ScratchPath(%q, %q): %v", workspace, invocation, err)
+	}
+	if want := "/srv/rexec/s/301b90a189/7ed6e73b"; got != want {
+		t.Errorf("ScratchPath(%q, %q) = %q, want %q", workspace, invocation, got, want)
+	}
+	if len(got) > 32 {
+		t.Errorf("len(ScratchPath(%q, %q)) = %d, want at most 32 bytes", workspace, invocation, len(got))
+	}
+	other, err := l.ScratchPath(workspace+"-other", invocation)
+	if err != nil {
+		t.Fatalf("ScratchPath(other workspace): %v", err)
+	}
+	if path.Dir(other) == path.Dir(got) {
+		t.Errorf("distinct workspaces share scratch namespace %q", path.Dir(got))
+	}
+}
+
+func TestScratchPathCountsMultibyteRootsInBytes(t *testing.T) {
+	l := validLayout()
+	l.Scratch = "/srv/réxe/s"
+	if err := l.Validate(); err != nil {
+		t.Fatalf("Validate() rejected a 12-byte multibyte scratch root: %v", err)
+	}
+	got, err := l.ScratchPath("repo-multibyte.pc", "invocation-multibyte")
+	if err != nil {
+		t.Fatalf("ScratchPath(): %v", err)
+	}
+	if len(got) != 32 {
+		t.Errorf("len(ScratchPath()) = %d bytes, want the exact 32-byte maximum (%q)", len(got), got)
 	}
 }
 
