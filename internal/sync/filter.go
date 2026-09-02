@@ -2,6 +2,7 @@ package sync
 
 import (
 	"path"
+	"sort"
 	"strings"
 )
 
@@ -100,12 +101,13 @@ func FilterRules(excludes, nested []string) []FilterRule {
 	return rules
 }
 
-// filterRules is the Syncer's complete ordered policy. Preserve rules lead so
-// their exact protection wins first-match evaluation; risk then protect for
-// each ancestor lets a live directory delete ordinary siblings without itself
-// being removed. cleanupPreservedPaths supplies the corresponding directory
-// scan when an ancestor is absent. The direct nested-worktree purge remains
-// authoritative even when a caller constructs conflicting preserve policy.
+// filterRules is the Syncer's complete ordered policy. Every exact hide/protect
+// pair must precede every ancestor rule: otherwise one preserved path's broad
+// ancestor risk would win first-match evaluation over a later preserved sibling.
+// Risk then protect for each ancestor lets a live directory delete ordinary
+// siblings without itself being removed. cleanupPreservedPaths supplies the
+// corresponding directory scan when an ancestor is absent. The direct
+// nested-worktree purge remains authoritative even for conflicting policy.
 func (s *Syncer) filterRules() []FilterRule {
 	rules := make([]FilterRule, 0, len(s.Preserve)*3+len(s.Excludes))
 	for _, rel := range s.Preserve {
@@ -114,12 +116,30 @@ func (s *Syncer) filterRules() []FilterRule {
 			FilterRule{Kind: KindHide, Pattern: pattern},
 			FilterRule{Kind: KindProtect, Pattern: pattern},
 		)
+	}
+	ancestorSet := make(map[string]struct{})
+	for _, rel := range s.Preserve {
 		for ancestor := path.Dir(rel); ancestor != "."; ancestor = path.Dir(ancestor) {
-			rules = append(rules,
-				FilterRule{Kind: KindRisk, Pattern: "/" + ancestor + "/**"},
-				FilterRule{Kind: KindProtect, Pattern: "/" + ancestor},
-			)
+			ancestorSet[ancestor] = struct{}{}
 		}
+	}
+	ancestors := make([]string, 0, len(ancestorSet))
+	for ancestor := range ancestorSet {
+		ancestors = append(ancestors, ancestor)
+	}
+	sort.Slice(ancestors, func(i, j int) bool {
+		iDepth := strings.Count(ancestors[i], "/")
+		jDepth := strings.Count(ancestors[j], "/")
+		if iDepth != jDepth {
+			return iDepth > jDepth
+		}
+		return ancestors[i] < ancestors[j]
+	})
+	for _, ancestor := range ancestors {
+		rules = append(rules,
+			FilterRule{Kind: KindRisk, Pattern: "/" + ancestor + "/**"},
+			FilterRule{Kind: KindProtect, Pattern: "/" + ancestor},
+		)
 	}
 	return append(rules, FilterRules(s.Excludes, s.NestedWorktrees)...)
 }

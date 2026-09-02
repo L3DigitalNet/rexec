@@ -191,9 +191,10 @@ type ExecutionPolicy struct {
 }
 
 // SyncPolicy owns synchronization bounds and configured path policy.
-// [sync].exclude is the sole configured exclusion authority in schema 1; a
-// `.rexecignore` file is rejected rather than merged, so an exclusion can
-// never be silently dropped during migration (FR-008, DR-001).
+// [sync].exclude is the sole configured pattern-based exclusion authority in
+// schema 1; Preserve is a separate exact-path persistence boundary. A
+// `.rexecignore` file is rejected rather than merged, so an exclusion can never
+// be silently dropped during migration (FR-008, DR-001).
 type SyncPolicy struct {
 	Exclude   []string
 	Preserve  []string

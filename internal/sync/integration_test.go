@@ -565,12 +565,13 @@ func TestIntegrationPreserveKeepsExactWorkerPathUnderAbsentLocalParent(t *testin
 	local, remote := tempRepo(t), t.TempDir()
 	writeFile(t, filepath.Join(local, "keep.txt"), "keep\n")
 	writeFile(t, filepath.Join(remote, "build", "go-verify.stamp"), "worker state\n")
+	writeFile(t, filepath.Join(remote, "build", "tool-cache", "index"), "second worker state\n")
 	writeFile(t, filepath.Join(remote, "build", "stale-sibling.txt"), "delete me\n")
 	writeFile(t, filepath.Join(remote, "ordinary", "excluded.stamp"), "perishable\n")
 
 	root := config.Root{Sync: config.SyncPolicy{
 		Exclude:   []string{"ordinary/excluded.stamp"},
-		Preserve:  []string{"build/go-verify.stamp"},
+		Preserve:  []string{"build/go-verify.stamp", "build/tool-cache/index"},
 		MaxPasses: 3,
 	}}
 	s, err := NewRoot(root, local, remote, nil)
@@ -583,6 +584,7 @@ func TestIntegrationPreserveKeepsExactWorkerPathUnderAbsentLocalParent(t *testin
 	}
 
 	mustExist(t, filepath.Join(remote, "build", "go-verify.stamp"))
+	mustExist(t, filepath.Join(remote, "build", "tool-cache", "index"))
 	mustNotExist(t, filepath.Join(remote, "build", "stale-sibling.txt"))
 	mustNotExist(t, filepath.Join(remote, "ordinary"))
 	mustExist(t, filepath.Join(remote, "keep.txt"))

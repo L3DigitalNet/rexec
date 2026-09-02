@@ -425,6 +425,13 @@ func applyOperational(cfg *Root, raw rawRoot) error {
 			}
 			seenPreserve[rel] = struct{}{}
 		}
+		for i, left := range raw.Sync.Preserve {
+			for _, right := range raw.Sync.Preserve[i+1:] {
+				if preserveAncestor(left, right) || preserveAncestor(right, left) {
+					return errorf(ReasonSyncPathUnsafe, "sync.preserve", "%q and %q overlap; declare only the ancestor path", left, right)
+				}
+			}
+		}
 		cfg.Sync.Preserve = append([]string(nil), raw.Sync.Preserve...)
 	}
 
@@ -481,12 +488,16 @@ func validatePreservePath(rel string) error {
 		return errors.New("rsync glob metacharacters are not allowed")
 	}
 	parts := strings.Split(rel, "/")
-	for i, part := range parts {
-		if strings.EqualFold(part, ".git") || i == 0 && part == ".rexec" {
+	for _, part := range parts {
+		if part == ".git" || part == ".rexec" {
 			return errors.New("the path overlaps mandatory local-only metadata")
 		}
 	}
 	return nil
+}
+
+func preserveAncestor(parent, child string) bool {
+	return strings.HasPrefix(child, parent+"/")
 }
 
 func isShellVariableName(name string) bool {

@@ -520,8 +520,18 @@ func TestLoadRootRejections(t *testing.T) {
 			wantReason: config.ReasonSyncPathUnsafe,
 		},
 		{
+			name:       "sync preserve ancestor overlap",
+			files:      map[string]string{config.RootFileName: validHeader + "[sync]\npreserve = [\"build/cache\", \"build/cache/index\"]\n"},
+			wantReason: config.ReasonSyncPathUnsafe,
+		},
+		{
 			name:       "sync preserve overlaps git metadata",
 			files:      map[string]string{config.RootFileName: validHeader + "[sync]\npreserve = [\"fixtures/.git/HEAD\"]\n"},
+			wantReason: config.ReasonSyncPathUnsafe,
+		},
+		{
+			name:       "sync preserve overlaps rexec metadata",
+			files:      map[string]string{config.RootFileName: validHeader + "[sync]\npreserve = [\"fixtures/.rexec/history.jsonl\"]\n"},
 			wantReason: config.ReasonSyncPathUnsafe,
 		},
 		{
@@ -580,6 +590,21 @@ func TestLoadRootRejections(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLoadRootPreserveMetadataNamesAreCaseSensitive(t *testing.T) {
+	t.Parallel()
+
+	body := "schema = 1\n[remote]\nhost = \"rexec\"\n[sync]\npreserve = [\"fixtures/.GIT/HEAD\", \"fixtures/.REXEC/history.jsonl\"]\n"
+	root := writeRoot(t, map[string]string{config.RootFileName: body})
+	cfg, err := config.LoadRoot(root)
+	if err != nil {
+		t.Fatalf("LoadRoot: %v", err)
+	}
+	want := []string{"fixtures/.GIT/HEAD", "fixtures/.REXEC/history.jsonl"}
+	if !equalStrings(cfg.Sync.Preserve, want) {
+		t.Errorf("Sync.Preserve = %v, want %v", cfg.Sync.Preserve, want)
 	}
 }
 

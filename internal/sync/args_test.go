@@ -107,21 +107,20 @@ func TestSyncerFilterRulesPutExactPreservationBeforeExcludes(t *testing.T) {
 	t.Parallel()
 
 	s := &Syncer{
-		Excludes: []string{"build/", "reports/"},
-		Preserve: []string{"build/go-verify.stamp", "reports/cache"},
+		Excludes: []string{"build/"},
+		Preserve: []string{"build/go-verify.stamp", "build/tool-cache/index"},
 	}
 	got := s.filterRules()
 	want := []FilterRule{
 		{Kind: KindHide, Pattern: "/build/go-verify.stamp"},
 		{Kind: KindProtect, Pattern: "/build/go-verify.stamp"},
+		{Kind: KindHide, Pattern: "/build/tool-cache/index"},
+		{Kind: KindProtect, Pattern: "/build/tool-cache/index"},
+		{Kind: KindRisk, Pattern: "/build/tool-cache/**"},
+		{Kind: KindProtect, Pattern: "/build/tool-cache"},
 		{Kind: KindRisk, Pattern: "/build/**"},
 		{Kind: KindProtect, Pattern: "/build"},
-		{Kind: KindHide, Pattern: "/reports/cache"},
-		{Kind: KindProtect, Pattern: "/reports/cache"},
-		{Kind: KindRisk, Pattern: "/reports/**"},
-		{Kind: KindProtect, Pattern: "/reports"},
 		{Kind: KindPerishable, Pattern: "build/"},
-		{Kind: KindPerishable, Pattern: "reports/"},
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("filterRules\n got %+v\nwant %+v", got, want)
