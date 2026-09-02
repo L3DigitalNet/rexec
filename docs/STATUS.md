@@ -3,7 +3,7 @@
 ## Current snapshot
 
 - `rexec` v0.7.0 is released and deployed 2026-09-02; evidence is under `docs/evidence/rexec-v0.7.0/`.
-- v0.7.0 corrects GitHub #18 (contained contribution archive), #19 (exact preserve rules), and #20 (compact worker scratch).
+- v0.7.0 closes GitHub #18 (contained contribution archive), #19 (exact preserve rules), and #20 (compact worker scratch).
 - Signed tag `v0.7.0` points to `rev-002`; self-hosted Release run 33590754032 published the verified assets.
 - `laptop` runs the published linux-amd64 asset; worker runs the v2 manifest, store/layout, and compact `/srv/rexec/s` scratch root.
 - Paired v0.6.0/v1 rollback and v0.7.0/v2 roll-forward both passed; live issue acceptance and `rexec doctor` are ready.
