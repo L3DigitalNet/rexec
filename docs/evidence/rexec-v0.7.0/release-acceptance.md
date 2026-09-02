@@ -17,7 +17,10 @@ Before tag creation, the release owner must compare the candidate production dif
 | `internal/worker/converge.go`, `internal/worker/protocol.go`, `internal/worker/receipt.go`, `internal/worker/worker.go` | #18 | Publish a tool's final `.rexec-contribution` only at its immutable store address; validate physical containment before treating a receipt as warm; repair an invalid contribution under the transaction lock. |
 | `internal/config/errors.go`, `internal/config/root.go`, `internal/config/rootload.go` | #19 | Add and validate the ordered exact `[sync].preserve` configuration surface. |
 | `internal/sync/filter.go`, `internal/sync/preserve.go`, `internal/sync/sync.go` | #19 | Build ordered hide/protect and ancestor cleanup rules so a preserved receiver path survives a local absence without retaining unrelated siblings. |
-| `cmd/rexec/run.go`, `cmd/rexec/manage.go`, `cmd/rexec/reclaim.go` | #20 | Create, remove, clean, and reclaim only the matching compact scratch leaf or owner-fenced namespace. |
+| `cmd/rexec/run.go` | #19, #20 | Verify every destructive preserve-cleanup destination remains inside its workspace; create and remove only the matching compact scratch leaf. |
+| `cmd/rexec/manage.go`, `cmd/rexec/reclaim.go` | #20 | Clean and reclaim only the matching owner-fenced compact scratch namespace. |
+| `cmd/rexec/config_init.go` | #19 | Document the exact worker-only preservation boundary in generated starter configuration. |
+| `cmd/rexec/help.go` | #18, #19, #20 | Keep executable help synchronized with the v2 store, exact preservation, and compact scratch contracts without inventing new flags. |
 | `internal/worker/compat.go`, `internal/worker/layout.go`, `internal/worker/protocol.go`, `internal/worker/worker.go` | #20 | Require the scratch root in the v2 layout, bound rexec-created `TMPDIR` paths to 32 bytes, and make the v2 contract fail closed. |
 | Operations `infrastructure/servers/build-host/rexec/worker-baseline.sh` | #18, #20 | Publish the paired v2 protocol/store/layout manifest additively, create the disjoint compact scratch root, and preserve the v1 rollback generation. |
 | Operations `infrastructure/servers/build-host/rexec/worker-compatibility-check.sh` | #18, #20 | Mirror the client's closed v2 compatibility probe so the coupled worker contract can be checked before client use. |
