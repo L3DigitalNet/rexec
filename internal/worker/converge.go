@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/L3DigitalNet/remote-execution/internal/config"
+	"github.com/L3DigitalNet/rexec/internal/config"
 )
 
 // Request is one convergence request: the complete exact environment a single

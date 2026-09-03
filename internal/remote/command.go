@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/L3DigitalNet/remote-execution/internal/shell"
+	"github.com/L3DigitalNet/rexec/internal/shell"
 )
 
 // ErrInvalidCommand reports a remote command request that cannot be encoded

@@ -1,4 +1,4 @@
-# remote-execution
+# rexec
 
 `rexec` runs a repository's own commands on a spare LAN workstation or server instead of your laptop: it validates the worker, converges the exact tool environment the repository declares, syncs the working tree over `rsync`, runs the command over `ssh` with the worker's full CPU count, streams output back live, and exits with the command's own status.
 
@@ -11,14 +11,14 @@ The result is a heavier dev loop, such as a full test suite or a parallel build,
 Install the CLI by cloning and building, then symlinking the binary onto your `PATH`:
 
 ```bash
-git clone git@github.com:L3DigitalNet/remote-execution.git
-cd remote-execution
+git clone git@github.com:L3DigitalNet/rexec.git
+cd rexec
 make build
 mkdir -p ~/.local/bin
 ln -sf "$PWD/bin/rexec" ~/.local/bin/rexec
 ```
 
-Make sure `~/.local/bin` is on `PATH`. To update, run `git pull && make build`; the symlink keeps pointing at the freshly built binary. On a machine without a clone or a Go toolchain, download a versioned binary (linux-amd64, darwin-arm64) with a checksum from the [GitHub Releases](https://github.com/L3DigitalNet/remote-execution/releases) page instead, and install it under the plain `rexec` name:
+Make sure `~/.local/bin` is on `PATH`. To update, run `git pull && make build`; the symlink keeps pointing at the freshly built binary. On a machine without a clone or a Go toolchain, download a versioned binary (linux-amd64, darwin-arm64) with a checksum from the [GitHub Releases](https://github.com/L3DigitalNet/rexec/releases) page instead, and install it under the plain `rexec` name:
 
 ```bash
 install -m 0755 rexec-v0.7.0-linux-amd64 ~/.local/bin/rexec

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/L3DigitalNet/remote-execution/internal/exec"
+	"github.com/L3DigitalNet/rexec/internal/exec"
 )
 
 // lineWriter is the observation point for the streaming contract: it publishes

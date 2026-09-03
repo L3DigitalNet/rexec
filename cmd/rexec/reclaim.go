@@ -15,10 +15,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/L3DigitalNet/remote-execution/internal/remote"
-	"github.com/L3DigitalNet/remote-execution/internal/runlog"
-	"github.com/L3DigitalNet/remote-execution/internal/safety"
-	"github.com/L3DigitalNet/remote-execution/internal/worker"
+	"github.com/L3DigitalNet/rexec/internal/remote"
+	"github.com/L3DigitalNet/rexec/internal/runlog"
+	"github.com/L3DigitalNet/rexec/internal/safety"
+	"github.com/L3DigitalNet/rexec/internal/worker"
 )
 
 // `rexec reclaim`: the operator-invoked counterpart to automatic pruning

@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/L3DigitalNet/remote-execution/internal/lock"
+	"github.com/L3DigitalNet/rexec/internal/lock"
 )
 
 // `rexec status`: who holds this workspace, answered entirely from local state.

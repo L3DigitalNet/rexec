@@ -20,7 +20,7 @@ import (
 	"os"
 	"sync"
 
-	"github.com/L3DigitalNet/remote-execution/internal/exec"
+	"github.com/L3DigitalNet/rexec/internal/exec"
 )
 
 // maxSessionLine bounds one stdout line so a worker that emits an unbounded

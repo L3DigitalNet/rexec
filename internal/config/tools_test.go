@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/L3DigitalNet/remote-execution/internal/config"
+	"github.com/L3DigitalNet/rexec/internal/config"
 )
 
 // loadTools loads a root whose [tools] table is the only thing under test.

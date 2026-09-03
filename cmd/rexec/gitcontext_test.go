@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/L3DigitalNet/remote-execution/internal/runlog"
+	"github.com/L3DigitalNet/rexec/internal/runlog"
 )
 
 // End-to-end coverage of the `[sync].git_context` opt-in through the whole run

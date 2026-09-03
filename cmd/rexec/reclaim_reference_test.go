@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/L3DigitalNet/remote-execution/internal/config"
-	"github.com/L3DigitalNet/remote-execution/internal/remote"
-	"github.com/L3DigitalNet/remote-execution/internal/sync"
-	"github.com/L3DigitalNet/remote-execution/internal/workspace"
+	"github.com/L3DigitalNet/rexec/internal/config"
+	"github.com/L3DigitalNet/rexec/internal/remote"
+	"github.com/L3DigitalNet/rexec/internal/sync"
+	"github.com/L3DigitalNet/rexec/internal/workspace"
 )
 
 // The shared Git-context reference as an ordinary `reclaim` entry (FR-029,

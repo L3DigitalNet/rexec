@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/L3DigitalNet/remote-execution/internal/config"
+	"github.com/L3DigitalNet/rexec/internal/config"
 )
 
 func newRequest(t *testing.T, w *fakeWorker, tools ...config.Tool) Request {

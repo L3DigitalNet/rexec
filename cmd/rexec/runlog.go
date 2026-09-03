@@ -5,9 +5,9 @@ import (
 	"os"
 	"time"
 
-	"github.com/L3DigitalNet/remote-execution/internal/config"
-	"github.com/L3DigitalNet/remote-execution/internal/runlog"
-	"github.com/L3DigitalNet/remote-execution/internal/worker"
+	"github.com/L3DigitalNet/rexec/internal/config"
+	"github.com/L3DigitalNet/rexec/internal/runlog"
+	"github.com/L3DigitalNet/rexec/internal/worker"
 )
 
 // runRecorder accumulates one invocation's history record and owns the

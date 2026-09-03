@@ -12,9 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/L3DigitalNet/remote-execution/internal/exec"
-	"github.com/L3DigitalNet/remote-execution/internal/safety"
-	"github.com/L3DigitalNet/remote-execution/internal/workspace"
+	"github.com/L3DigitalNet/rexec/internal/exec"
+	"github.com/L3DigitalNet/rexec/internal/safety"
+	"github.com/L3DigitalNet/rexec/internal/workspace"
 )
 
 // The opt-in sanitized, disposable Git context (issue #6).

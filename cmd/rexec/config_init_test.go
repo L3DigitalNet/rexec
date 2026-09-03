@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/L3DigitalNet/remote-execution/internal/config"
+	"github.com/L3DigitalNet/rexec/internal/config"
 )
 
 // TestRootTemplateParses is the template/parser drift guard. The template is

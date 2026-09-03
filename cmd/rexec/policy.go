@@ -7,13 +7,13 @@ import (
 	"path"
 	"strings"
 
-	"github.com/L3DigitalNet/remote-execution/internal/exec"
-	"github.com/L3DigitalNet/remote-execution/internal/lock"
-	"github.com/L3DigitalNet/remote-execution/internal/provision"
-	"github.com/L3DigitalNet/remote-execution/internal/remote"
-	"github.com/L3DigitalNet/remote-execution/internal/shell"
-	"github.com/L3DigitalNet/remote-execution/internal/sync"
-	"github.com/L3DigitalNet/remote-execution/internal/worker"
+	"github.com/L3DigitalNet/rexec/internal/exec"
+	"github.com/L3DigitalNet/rexec/internal/lock"
+	"github.com/L3DigitalNet/rexec/internal/provision"
+	"github.com/L3DigitalNet/rexec/internal/remote"
+	"github.com/L3DigitalNet/rexec/internal/shell"
+	"github.com/L3DigitalNet/rexec/internal/sync"
+	"github.com/L3DigitalNet/rexec/internal/worker"
 )
 
 // Client-side exit codes owned by cmd/rexec. They extend the reserved range

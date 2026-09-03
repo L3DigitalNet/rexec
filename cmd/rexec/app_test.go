@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/L3DigitalNet/remote-execution/internal/remote"
+	"github.com/L3DigitalNet/rexec/internal/remote"
 )
 
 func TestNewAppDiscoversWorkspace(t *testing.T) {

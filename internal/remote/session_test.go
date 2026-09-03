@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	iexec "github.com/L3DigitalNet/remote-execution/internal/exec"
+	iexec "github.com/L3DigitalNet/rexec/internal/exec"
 )
 
 // The session cases below drive shRunner (command_test.go), which drops the ssh

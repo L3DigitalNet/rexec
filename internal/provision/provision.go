@@ -40,7 +40,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/L3DigitalNet/remote-execution/internal/config"
+	"github.com/L3DigitalNet/rexec/internal/config"
 )
 
 // Validation and precondition failures. Callers may match these with

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/L3DigitalNet/remote-execution/internal/remote"
+	"github.com/L3DigitalNet/rexec/internal/remote"
 )
 
 // FR-031's identity triple, proved adversarially: substitution, containment,

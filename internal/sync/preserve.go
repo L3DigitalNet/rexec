@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/L3DigitalNet/remote-execution/internal/exec"
+	"github.com/L3DigitalNet/rexec/internal/exec"
 )
 
 type preserveCleanup struct {

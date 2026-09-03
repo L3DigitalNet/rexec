@@ -20,9 +20,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/L3DigitalNet/remote-execution/internal/config"
-	"github.com/L3DigitalNet/remote-execution/internal/exec"
-	"github.com/L3DigitalNet/remote-execution/internal/safety"
+	"github.com/L3DigitalNet/rexec/internal/config"
+	"github.com/L3DigitalNet/rexec/internal/exec"
+	"github.com/L3DigitalNet/rexec/internal/safety"
 )
 
 // FR-029 (issue #16) requirement-level proofs for the shared Git-context

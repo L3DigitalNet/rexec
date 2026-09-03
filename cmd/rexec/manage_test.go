@@ -10,10 +10,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/L3DigitalNet/remote-execution/internal/config"
-	"github.com/L3DigitalNet/remote-execution/internal/provision"
-	"github.com/L3DigitalNet/remote-execution/internal/runlog"
-	"github.com/L3DigitalNet/remote-execution/internal/worker"
+	"github.com/L3DigitalNet/rexec/internal/config"
+	"github.com/L3DigitalNet/rexec/internal/provision"
+	"github.com/L3DigitalNet/rexec/internal/runlog"
+	"github.com/L3DigitalNet/rexec/internal/worker"
 )
 
 // Management and privilege-boundary proof (PV-T5-001).

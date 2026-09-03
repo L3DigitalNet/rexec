@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/L3DigitalNet/remote-execution/internal/exec"
+	"github.com/L3DigitalNet/rexec/internal/exec"
 )
 
 // pass scripts one rsync invocation for fakeRunner.

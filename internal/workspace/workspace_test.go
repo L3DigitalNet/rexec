@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/L3DigitalNet/remote-execution/internal/config"
+	"github.com/L3DigitalNet/rexec/internal/config"
 )
 
 // TestID_PinnedFormat pins ID's exact output for a known input so the

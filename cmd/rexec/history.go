@@ -18,8 +18,8 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/L3DigitalNet/remote-execution/internal/runlog"
-	"github.com/L3DigitalNet/remote-execution/internal/workspace"
+	"github.com/L3DigitalNet/rexec/internal/runlog"
+	"github.com/L3DigitalNet/rexec/internal/workspace"
 )
 
 // historyTimeFormat renders started_at in the caller's own time zone. The

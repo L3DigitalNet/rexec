@@ -17,12 +17,12 @@ import (
 	stdsync "sync"
 	"time"
 
-	"github.com/L3DigitalNet/remote-execution/internal/lock"
-	"github.com/L3DigitalNet/remote-execution/internal/parallel"
-	"github.com/L3DigitalNet/remote-execution/internal/remote"
-	"github.com/L3DigitalNet/remote-execution/internal/runlog"
-	"github.com/L3DigitalNet/remote-execution/internal/sync"
-	"github.com/L3DigitalNet/remote-execution/internal/worker"
+	"github.com/L3DigitalNet/rexec/internal/lock"
+	"github.com/L3DigitalNet/rexec/internal/parallel"
+	"github.com/L3DigitalNet/rexec/internal/remote"
+	"github.com/L3DigitalNet/rexec/internal/runlog"
+	"github.com/L3DigitalNet/rexec/internal/sync"
+	"github.com/L3DigitalNet/rexec/internal/worker"
 )
 
 // The remote-only run lifecycle (SPEC-IUFN §10.1, FR-005 through FR-013).

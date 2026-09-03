@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/L3DigitalNet/remote-execution/internal/shell"
+	"github.com/L3DigitalNet/rexec/internal/shell"
 )
 
 // A worker-protocol operation must reach the remote shell as exactly one

@@ -38,7 +38,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/L3DigitalNet/remote-execution/internal/safety"
+	"github.com/L3DigitalNet/rexec/internal/safety"
 )
 
 // ExclusionObjectName is the basename of a workspace's exclusion object, the

@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/L3DigitalNet/remote-execution/internal/exec"
-	"github.com/L3DigitalNet/remote-execution/internal/parallel"
-	"github.com/L3DigitalNet/remote-execution/internal/safety"
-	"github.com/L3DigitalNet/remote-execution/internal/shell"
+	"github.com/L3DigitalNet/rexec/internal/exec"
+	"github.com/L3DigitalNet/rexec/internal/parallel"
+	"github.com/L3DigitalNet/rexec/internal/safety"
+	"github.com/L3DigitalNet/rexec/internal/shell"
 )
 
 // ErrCPUDetection reports that remote logical-CPU detection failed. It is

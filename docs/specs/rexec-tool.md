@@ -10,21 +10,8 @@ supersedes: null
 superseded_by: null
 related:
   adrs: []
-  tickets:
-    - https://github.com/L3DigitalNet/remote-execution/issues/2
-    - https://github.com/L3DigitalNet/remote-execution/issues/3
-    - https://github.com/L3DigitalNet/remote-execution/issues/4
-    - https://github.com/L3DigitalNet/remote-execution/issues/5
-    - https://github.com/L3DigitalNet/remote-execution/issues/9
-    - https://github.com/L3DigitalNet/remote-execution/issues/10
-    - https://github.com/L3DigitalNet/remote-execution/issues/11
-    - https://github.com/L3DigitalNet/remote-execution/issues/16
-    - https://github.com/L3DigitalNet/remote-execution/issues/17
-    - https://github.com/L3DigitalNet/remote-execution/issues/18
-    - https://github.com/L3DigitalNet/remote-execution/issues/19
-    - https://github.com/L3DigitalNet/remote-execution/issues/20
   repositories:
-    - https://github.com/L3DigitalNet/remote-execution
+    - https://github.com/L3DigitalNet/rexec
   prior_specs: []
 ---
 

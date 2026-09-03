@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/L3DigitalNet/remote-execution/internal/config"
-	"github.com/L3DigitalNet/remote-execution/internal/lock"
-	"github.com/L3DigitalNet/remote-execution/internal/remote"
-	"github.com/L3DigitalNet/remote-execution/internal/runlog"
+	"github.com/L3DigitalNet/rexec/internal/config"
+	"github.com/L3DigitalNet/rexec/internal/lock"
+	"github.com/L3DigitalNet/rexec/internal/remote"
+	"github.com/L3DigitalNet/rexec/internal/runlog"
 )
 
 // FR-031's run-mode protected span, proved against a real filesystem.

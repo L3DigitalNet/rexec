@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/L3DigitalNet/remote-execution/internal/exec"
-	"github.com/L3DigitalNet/remote-execution/internal/safety"
+	"github.com/L3DigitalNet/rexec/internal/exec"
+	"github.com/L3DigitalNet/rexec/internal/safety"
 )
 
 func newPullSyncer(t *testing.T, f *fakeRunner) (*Syncer, string) {

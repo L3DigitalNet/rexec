@@ -35,8 +35,8 @@ Run `rexec doctor` after installation or configuration changes to check the comp
 Clone the repository, build, and symlink the binary onto `PATH`:
 
 ```bash
-git clone git@github.com:L3DigitalNet/remote-execution.git
-cd remote-execution
+git clone git@github.com:L3DigitalNet/rexec.git
+cd rexec
 make build
 mkdir -p ~/.local/bin
 ln -sf "$PWD/bin/rexec" ~/.local/bin/rexec

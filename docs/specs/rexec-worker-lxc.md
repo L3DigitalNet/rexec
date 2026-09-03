@@ -10,12 +10,8 @@ supersedes: null
 superseded_by: null
 related:
   adrs: []
-  tickets:
-    - https://github.com/L3DigitalNet/remote-execution/issues/4
-    - https://github.com/L3DigitalNet/remote-execution/issues/18
-    - https://github.com/L3DigitalNet/remote-execution/issues/20
   repositories:
-    - https://github.com/L3DigitalNet/remote-execution
+    - https://github.com/L3DigitalNet/rexec
   prior_specs: []
 ---
 
@@ -200,7 +196,7 @@ The worker remains a long-lived, warm, agentless worker. v0.7.0 advances compati
 | DR-003 | Temporary install | The worker shall treat incomplete backend output as inactive and reclaimable after the owning process ends. | It cannot appear in activation resolution; age/owner diagnostics distinguish active work from residue. | Worker temporary area. |
 | DR-004 | Workspace | The worker shall key mutable repository state by the contained identity supplied by SPEC-IUFN. | One workspace cannot escape its root or delete shared storage. | Worker workspace root. |
 | DR-005 | Workspace last-used stamp | The worker shall carry one empty `last-used` marker file per workspace, beside rather than inside the synchronized mirror, refreshed on every run and sync and mandatorily written rather than best-effort. For the duration of a run, the wrapper additionally holds a shared `flock` on the marker and re-touches it on exit, so the mtime records when the command ended rather than when it started; `reclaim` takes an exclusive, non-blocking `flock` (`-E 75`) on the same file immediately before removing a workspace and holds it across the age recheck and the rename-aside, releasing it only once the workspace is no longer reachable under its live name. A conflict on the lock (exit `75`) is contention and keeps the workspace as in use; any other nonzero `flock` status, including one too old to support `-E`, is a failure rather than contention. | The marker's mtime is the idle-age signal FR-019 reads first; a workspace lacking it falls back to a full-subtree scan rather than failing. Its absence is a degradation, never an error, and it is never treated as mirror content subject to rsync deletion. A stamp refreshed only before synchronization would age throughout a long-running command and let `reclaim` delete the workspace underneath it, so the lease must be held and the mtime updated for the command's whole lifetime; a silently unrefreshed stamp is what makes a live workspace look idle, which is why the write is mandatory rather than best-effort. | Worker workspace root. |
-| DR-006 | Baseline manifest | Operations is authoritative for pinned inputs, commands/paths, compatible schema values, and recovery steps without secrets. This repository shall retain a minimal release record containing the pin, exact schemas, owned roots, operations document path/revision, and verified external commit; disagreement blocks release and operations wins operationally until reconciled. | Changes are reviewed with implementation and recovery evidence. | Operations documentation plus remote-execution release evidence. |
+| DR-006 | Baseline manifest | Operations is authoritative for pinned inputs, commands/paths, compatible schema values, and recovery steps without secrets. This repository shall retain a minimal release record containing the pin, exact schemas, owned roots, operations document path/revision, and verified external commit; disagreement blocks release and operations wins operationally until reconciled. | Changes are reviewed with implementation and recovery evidence. | Operations documentation plus rexec release evidence. |
 | DR-007 | Scratch ownership marker | Each compact workspace-token namespace shall contain a regular `.owner` file whose bytes name the full workspace identity. | A matching owner may be reused; missing, symlinked, malformed, or conflicting ownership fails closed and cleanup preserves a conflicting namespace. | Worker scratch root. |
 
 ## 8. Architecture and Design

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/L3DigitalNet/remote-execution/internal/worker"
+	"github.com/L3DigitalNet/rexec/internal/worker"
 )
 
 // Capacity advisory proof (GitHub #15).

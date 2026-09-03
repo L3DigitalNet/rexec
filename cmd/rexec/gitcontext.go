@@ -9,10 +9,10 @@ import (
 	"path"
 	"strings"
 
-	"github.com/L3DigitalNet/remote-execution/internal/remote"
-	"github.com/L3DigitalNet/remote-execution/internal/sync"
-	"github.com/L3DigitalNet/remote-execution/internal/worker"
-	"github.com/L3DigitalNet/remote-execution/internal/workspace"
+	"github.com/L3DigitalNet/rexec/internal/remote"
+	"github.com/L3DigitalNet/rexec/internal/sync"
+	"github.com/L3DigitalNet/rexec/internal/worker"
+	"github.com/L3DigitalNet/rexec/internal/workspace"
 )
 
 // The `[sync].git_context` opt-in, client side (issue #6).

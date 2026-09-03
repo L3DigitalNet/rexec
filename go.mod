@@ -1,4 +1,4 @@
-module github.com/L3DigitalNet/remote-execution
+module github.com/L3DigitalNet/rexec
 
 go 1.26.0
 

@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/L3DigitalNet/remote-execution/internal/runlog"
+	"github.com/L3DigitalNet/rexec/internal/runlog"
 )
 
 // historyEntry pairs a record with the bytes the reader would have carried for

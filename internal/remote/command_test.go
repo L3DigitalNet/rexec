@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	iexec "github.com/L3DigitalNet/remote-execution/internal/exec"
+	iexec "github.com/L3DigitalNet/rexec/internal/exec"
 )
 
 func TestBuildCommand(t *testing.T) {

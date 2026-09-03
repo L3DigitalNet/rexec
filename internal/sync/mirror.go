@@ -24,7 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/L3DigitalNet/remote-execution/internal/safety"
+	"github.com/L3DigitalNet/rexec/internal/safety"
 )
 
 // ErrMirrorDiverged reports that the remote mirror held content the transfer

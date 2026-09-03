@@ -24,8 +24,8 @@ import (
 	"context"
 	"strconv"
 
-	"github.com/L3DigitalNet/remote-execution/internal/config"
-	"github.com/L3DigitalNet/remote-execution/internal/exec"
+	"github.com/L3DigitalNet/rexec/internal/config"
+	"github.com/L3DigitalNet/rexec/internal/exec"
 )
 
 // sshTransportExit is the exit status the OpenSSH client uses to report its own

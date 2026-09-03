@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/L3DigitalNet/remote-execution/internal/lock"
+	"github.com/L3DigitalNet/rexec/internal/lock"
 )
 
 // statusFields parses `rexec status` output into its one-field-per-line form.

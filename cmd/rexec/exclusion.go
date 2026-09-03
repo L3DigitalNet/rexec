@@ -28,7 +28,7 @@ import (
 	"context"
 	"log/slog"
 
-	"github.com/L3DigitalNet/remote-execution/internal/remote"
+	"github.com/L3DigitalNet/rexec/internal/remote"
 )
 
 // spanHolder is one run's live protected span.

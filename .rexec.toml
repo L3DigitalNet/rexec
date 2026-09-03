@@ -2,7 +2,7 @@
 #
 # Schema-1 migration of this repository's full effective v0.1.3 configuration
 # (rexec v0.2.0 cutover, 2026-08-10). Deliberate changes from v0.1.3 are
-# recorded in the release evidence under remote-execution
+# recorded in this repository's release evidence under
 # docs/evidence/rexec-v0.2/.
 
 schema = 1

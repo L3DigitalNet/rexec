@@ -5,8 +5,8 @@ import (
 	"io"
 	"strings"
 
-	"github.com/L3DigitalNet/remote-execution/internal/config"
-	"github.com/L3DigitalNet/remote-execution/internal/sync"
+	"github.com/L3DigitalNet/rexec/internal/config"
+	"github.com/L3DigitalNet/rexec/internal/sync"
 )
 
 // The help text is the product's only documentation once the binary has been

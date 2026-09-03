@@ -4,7 +4,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/L3DigitalNet/remote-execution/internal/config"
+	"github.com/L3DigitalNet/rexec/internal/config"
 )
 
 // Verification mechanisms a receipt may claim, re-exported from the frozen

@@ -10,13 +10,13 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/L3DigitalNet/remote-execution/internal/config"
-	"github.com/L3DigitalNet/remote-execution/internal/exec"
-	"github.com/L3DigitalNet/remote-execution/internal/lock"
-	"github.com/L3DigitalNet/remote-execution/internal/provision"
-	"github.com/L3DigitalNet/remote-execution/internal/remote"
-	"github.com/L3DigitalNet/remote-execution/internal/sync"
-	"github.com/L3DigitalNet/remote-execution/internal/worker"
+	"github.com/L3DigitalNet/rexec/internal/config"
+	"github.com/L3DigitalNet/rexec/internal/exec"
+	"github.com/L3DigitalNet/rexec/internal/lock"
+	"github.com/L3DigitalNet/rexec/internal/provision"
+	"github.com/L3DigitalNet/rexec/internal/remote"
+	"github.com/L3DigitalNet/rexec/internal/sync"
+	"github.com/L3DigitalNet/rexec/internal/worker"
 )
 
 func TestBuildRemotePaths(t *testing.T) {

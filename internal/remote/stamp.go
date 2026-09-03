@@ -6,8 +6,8 @@ import (
 	"path"
 	"strings"
 
-	"github.com/L3DigitalNet/remote-execution/internal/safety"
-	"github.com/L3DigitalNet/remote-execution/internal/shell"
+	"github.com/L3DigitalNet/rexec/internal/safety"
+	"github.com/L3DigitalNet/rexec/internal/shell"
 )
 
 // WorkspaceStampName is the empty file whose mtime records when a workspace was

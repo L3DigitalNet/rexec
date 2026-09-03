@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/L3DigitalNet/remote-execution/internal/config"
+	"github.com/L3DigitalNet/rexec/internal/config"
 )
 
 // The fixtures in this file stand in for a worker without SSH, a network or a

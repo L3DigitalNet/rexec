@@ -12,8 +12,8 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/L3DigitalNet/remote-execution/internal/remote"
-	"github.com/L3DigitalNet/remote-execution/internal/safety"
+	"github.com/L3DigitalNet/rexec/internal/remote"
+	"github.com/L3DigitalNet/rexec/internal/safety"
 )
 
 // Which entries of the workspaces root each clean variant leaves behind

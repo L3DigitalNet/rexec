@@ -3,7 +3,7 @@ package worker
 import (
 	"testing"
 
-	"github.com/L3DigitalNet/remote-execution/internal/workspace"
+	"github.com/L3DigitalNet/rexec/internal/workspace"
 )
 
 // TestWorkspacePathAcceptsAContextReferenceName applies this package's own

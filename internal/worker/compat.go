@@ -5,7 +5,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/L3DigitalNet/remote-execution/internal/config"
+	"github.com/L3DigitalNet/rexec/internal/config"
 )
 
 // Compatibility is the machine-readable worker record required before any

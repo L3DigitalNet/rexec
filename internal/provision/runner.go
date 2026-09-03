@@ -5,8 +5,8 @@ import (
 	"io"
 	"os"
 
-	"github.com/L3DigitalNet/remote-execution/internal/exec"
-	"github.com/L3DigitalNet/remote-execution/internal/shell"
+	"github.com/L3DigitalNet/rexec/internal/exec"
+	"github.com/L3DigitalNet/rexec/internal/shell"
 )
 
 // Command is a single remote command expressed as structured argv.
