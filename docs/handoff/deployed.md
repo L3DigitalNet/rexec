@@ -12,9 +12,12 @@
   - Artifacts verified fresh-download + `sha256sum -c`.
   - linux-amd64 `3b04862c5b1a038e3f9fbe2df253878528111bcbb950b8332f06baa2106bf23d`.
   - darwin-arm64 `2a30244ad5f01140831b284b81e90b41e3cb08849bcfdd9f33f13b50329422b4`.
-  - Deployed via `install -m 0755` of the published linux bytes; installed digest verified equal to published after install. `~/.local/bin/rexec` reports `rexec v0.7.1`.
+  - Deployed via `install -m 0755` of the published linux bytes; installed digest verified equal to published after install.
+  - `~/.local/bin/rexec` reports `rexec v0.7.1`.
   - `rexec doctor` = ready, no advisories, 64.7 GiB free.
-  - Rollback unit `bin/rexec-v0.7.1-rollback/` (workstation-local, `bin/` untracked): checksum-verified v0.7.0 client plus README one-command restore; carries no `manifest-v1`/`release-v1` since v0.7.1 advances no worker contract or store generation.
+  - Rollback unit `bin/rexec-v0.7.1-rollback/` (workstation-local, `bin/` untracked).
+    - Holds the checksum-verified v0.7.0 client plus a README giving the one-command restore.
+    - Carries no `manifest-v1`/`release-v1`, since v0.7.1 advances no worker contract or store generation.
   - Full detail: `docs/evidence/rexec-v0.7.1/release-acceptance.md`.
 - `laptop`: `~/.local/bin/rexec` was found dangling 2026-09-02 (target was the pre-rename checkout path).
   - Repointed to `/home/dev/projects/rexec`; `rexec v0.7.0` confirmed working again.
