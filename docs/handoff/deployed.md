@@ -2,6 +2,20 @@
 
 ## Current environments
 
+- `laptop`: `rexec` v0.7.1, installed 2026-09-02; identity/packaging patch only, no behavior change.
+  - Purpose: v0.7.0 was never installable under module path `github.com/L3DigitalNet/rexec` (proxy path/tag mismatch); v0.7.1 fixes that.
+  - Every Go diff from v0.7.0 is an import-path line; only other changes are `go.mod` and this repo's `.rexec.toml`.
+  - Signed tag `v0.7.1` points at `rev-159` (this repo's prior handoff-closeout commit), not the current tip.
+  - The evidence record was committed after acceptance, so `main` is ahead of the tag by design, not drift.
+  - Release run `33710102215` (`release.yml`, self-hosted), conclusion success.
+  - One non-fatal annotation: setup-go build-cache restore failed (`/usr/bin/tar` exit 2); gate ran cold and passed.
+  - Artifacts verified fresh-download + `sha256sum -c`.
+  - linux-amd64 `3b04862c5b1a038e3f9fbe2df253878528111bcbb950b8332f06baa2106bf23d`.
+  - darwin-arm64 `2a30244ad5f01140831b284b81e90b41e3cb08849bcfdd9f33f13b50329422b4`.
+  - Deployed via `install -m 0755` of the published linux bytes; installed digest verified equal to published after install. `~/.local/bin/rexec` reports `rexec v0.7.1`.
+  - `rexec doctor` = ready, no advisories, 64.7 GiB free.
+  - Rollback unit `bin/rexec-v0.7.1-rollback/` (workstation-local, `bin/` untracked): checksum-verified v0.7.0 client plus README one-command restore; carries no `manifest-v1`/`release-v1` since v0.7.1 advances no worker contract or store generation.
+  - Full detail: `docs/evidence/rexec-v0.7.1/release-acceptance.md`.
 - `laptop`: `~/.local/bin/rexec` was found dangling 2026-09-02 (target was the pre-rename checkout path).
   - Repointed to `/home/dev/projects/rexec`; `rexec v0.7.0` confirmed working again.
 - worker storage remediated 2026-09-02: 14.8 GiB -> 64.7 GiB free, workspace usage 55.2 GiB -> 6.3 GiB, `rexec doctor` clears both prior capacity advisories.

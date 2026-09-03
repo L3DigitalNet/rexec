@@ -40,8 +40,11 @@ Recommendations 1-5, 7, 8 (version-alias and history reader), 9-12, plus follow-
 
 - GitHub #21 (OPEN, `enhancement`): give `clean --all` a machine-readable removal outcome instead of exit 0 on a retained in-use workspace.
   - Also: let `reclaim` target a workspace by name.
-- A durable fix for the orphan-producing leak is tracked in the separate `sample-config` repository, not here.
-  - Cause: leg-worktree teardown destroys a workspace's canonical root without cleaning it up.
+  - Now load-bearing, not just nice-to-have: sample-config `external-revision`'s teardown fix detects retention by prose-matching `clean --all` output.
+  - #21 would remove the need for that prose match.
+- The orphan-producing leak's durable fix landed in the separate `sample-config` repository (`external-revision`, pushed), not here.
+  - Releases the worker workspace before removing a leg worktree, never trusts exit 0, tombstones an unproven removal.
+  - See `docs/handoff/bugs/014-orphaned-worktree-workspaces-outran-reclaim.md` for the underlying analysis.
 - VS Code Project Manager entry repointed to `/home/dev/projects/rexec`.
   - Needs user verification after closing the editor, in case the extension rewrites the file on exit.
 

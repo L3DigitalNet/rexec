@@ -14,6 +14,7 @@
   - Detail: `docs/handoff/bugs/014-orphaned-worktree-workspaces-outran-reclaim.md`.
 - GitHub issue #21 (OPEN, `enhancement`) filed 2026-09-02: `clean --all` gives no machine-readable removal outcome and `reclaim` cannot target a workspace by name.
   - This is the repository's first open issue; the other 20 are closed.
+- `rexec` v0.7.1 is released and deployed 2026-09-02: identity/packaging patch (module path fix), no behavior change; evidence is under `docs/evidence/rexec-v0.7.1/`.
 - `rexec` v0.7.0 is released and deployed 2026-09-02; evidence is under `docs/evidence/rexec-v0.7.0/`.
 - v0.7.0 closes GitHub #18 (contained contribution archive), #19 (exact preserve rules), and #20 (compact worker scratch).
 - Signed tag `v0.7.0` points to `rev-002`; self-hosted Release run 33590754032 published the verified assets.
