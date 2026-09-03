@@ -36,6 +36,15 @@ Recommendations 1-5, 7, 8 (version-alias and history reader), 9-12, plus follow-
 
 - Worker hygiene: golangci-lint's shared cache can replay another workspace's findings into a rexec Go gate; `cache clean` on the worker clears it.
 
+### From the 2026-09-02 rename and worker capacity remediation
+
+- GitHub #21 (OPEN, `enhancement`): give `clean --all` a machine-readable removal outcome instead of exit 0 on a retained in-use workspace.
+  - Also: let `reclaim` target a workspace by name.
+- A durable fix for the orphan-producing leak is tracked in the separate `sample-config` repository, not here.
+  - Cause: leg-worktree teardown destroys a workspace's canonical root without cleaning it up.
+- VS Code Project Manager entry repointed to `/home/dev/projects/rexec`.
+  - Needs user verification after closing the editor, in case the extension rewrites the file on exit.
+
 ## Post-review hardening (code review 2026-08-09)
 
 - Deduplicate the pytest-form recognition/probe tables in `internal/parallel` and `cmd/rexec/policy.go` into one exported decision (design; #13).

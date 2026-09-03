@@ -2,6 +2,18 @@
 
 ## Current snapshot
 
+- Repository and module renamed 2026-09-02: `L3DigitalNet/remote-execution` -> `L3DigitalNet/rexec`, module path `github.com/L3DigitalNet/rexec` (`rev-108`, 82 files).
+- Local checkout moved to `/home/dev/projects/rexec`.
+- Test fixtures keyed on the old string as opaque input (e.g. the golden id in `internal/workspace/workspace_test.go`) were deliberately left unchanged.
+- `docs/evidence/**` and past session logs keep the old repository name because they record runs that really executed under it.
+- `[sync] exclude` narrowed 2026-09-02 (`rev-254`) from blanket `.claude/` to `.claude/worktrees/`, `.claude/agent-memory/`, `.claude/settings.local.json`.
+  - The prior blanket rule hid `.claude/settings.json` from every remote gate.
+- worker capacity remediated 2026-09-02: free space 14.8 GiB -> 64.7 GiB, workspace usage 55.2 GiB -> 6.3 GiB, `rexec doctor` now clears both prior capacity advisories.
+- Remediation removed the abandoned pre-v0.2 storage roots (`~/.local/state/rexec` 1.6 GiB/22 workspaces/125558 files, `~/.cache/rexec` 64 MiB).
+  - Also removed 199 positively-attributed orphaned workspaces; `/srv/rexec/store-v1` (987 MiB) was deliberately kept.
+  - Detail: `docs/handoff/bugs/014-orphaned-worktree-workspaces-outran-reclaim.md`.
+- GitHub issue #21 (OPEN, `enhancement`) filed 2026-09-02: `clean --all` gives no machine-readable removal outcome and `reclaim` cannot target a workspace by name.
+  - This is the repository's first open issue; the other 20 are closed.
 - `rexec` v0.7.0 is released and deployed 2026-09-02; evidence is under `docs/evidence/rexec-v0.7.0/`.
 - v0.7.0 closes GitHub #18 (contained contribution archive), #19 (exact preserve rules), and #20 (compact worker scratch).
 - Signed tag `v0.7.0` points to `rev-002`; self-hosted Release run 33590754032 published the verified assets.

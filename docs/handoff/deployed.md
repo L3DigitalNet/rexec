@@ -2,6 +2,14 @@
 
 ## Current environments
 
+- `laptop`: `~/.local/bin/rexec` was found dangling 2026-09-02 (target was the pre-rename checkout path).
+  - Repointed to `/home/dev/projects/rexec`; `rexec v0.7.0` confirmed working again.
+- worker storage remediated 2026-09-02: 14.8 GiB -> 64.7 GiB free, workspace usage 55.2 GiB -> 6.3 GiB, `rexec doctor` clears both prior capacity advisories.
+  - Removed the abandoned pre-v0.2 roots `~/.local/state/rexec` (1.6 GiB, 22 workspaces, 125558 files) and `~/.cache/rexec` (64 MiB).
+  - `/srv/rexec/store-v1` (987 MiB) deliberately kept per the tested operations baseline contract.
+  - Removed 199 of 251 orphaned workspaces, each positively attributed by reproducing its identity hash from a leg-worktree path.
+  - 49 unattributable orphans retained; 2 in-use workspaces correctly skipped; 0 lock conflicts; 0 owner mismatches.
+  - Root cause and reclaim limitation recorded in `docs/handoff/bugs/014-orphaned-worktree-workspaces-outran-reclaim.md`.
 - `laptop`: `rexec` v0.7.0, installed 2026-09-02; `bin/rexec` is the published linux-amd64 asset, sha256 `da5185aeb27273aee4061fd5de29004bd6f552942145c6f8737bf7b99707786d`.
 - `~/.local/bin/rexec` symlink target is unchanged; `rexec --version` reports v0.7.0 and published `SHA256SUMS` verification passed.
 - Signed tag v0.7.0 object `04253b16` targets `rev-002`; self-hosted Release run 33590754032 succeeded.
