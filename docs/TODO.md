@@ -48,6 +48,11 @@ Recommendations 1-5, 7, 8 (version-alias and history reader), 9-12, plus follow-
 - VS Code Project Manager entry repointed to `/home/dev/projects/rexec`.
   - Needs user verification after closing the editor, in case the extension rewrites the file on exit.
 
+### From the example-org website bootstrap (GitHub #22-#23)
+
+- GitHub #22: allow repositories to extend the compiled Debian package baseline without duplicating all baseline packages.
+- GitHub #23: support immutable Git-sourced Python CLIs in exact `[tools]` declarations.
+
 ## Post-review hardening (code review 2026-08-09)
 
 - Deduplicate the pytest-form recognition/probe tables in `internal/parallel` and `cmd/rexec/policy.go` into one exported decision (design; #13).
