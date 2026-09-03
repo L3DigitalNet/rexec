@@ -14,11 +14,13 @@ host = "rexec"
 
 [sync]
 
-# These are this repository's own orchestration-scratch directories
-# (in-flight worktree checkouts and workflow ledger/state files): they must
-# never reach the worker mirror, since they are host-local coordination
-# state, not repository source the remote command needs.
-exclude = [".claude/", ".workflow/"]
+# Local worktrees and personal assistant state are outside the worker inputs.
+exclude = [
+  ".claude/worktrees/",
+  ".claude/agent-memory/",
+  ".claude/settings.local.json",
+  ".workflow/",
+]
 
 [[routing.remote]]
 command = "make go-check"
