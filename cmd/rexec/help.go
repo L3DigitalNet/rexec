@@ -405,7 +405,7 @@ and schema 1 has no key that could declare one, so this command validates the wo
 asks it. It creates nothing and changes nothing.
 `
 
-const helpClean = `usage: rexec clean [--cache | --all] [--no-wait] [-v|-vv]
+const helpClean = `usage: rexec clean [--cache | --all [--json]] [--no-wait] [-v|-vv]
 
 Remove this workspace's state on the worker. With no flag it removes the synchronized
 mirror, which the next run or rexec sync recreates from the local tree.
@@ -413,10 +413,13 @@ mirror, which the next run or rexec sync recreates from the local tree.
   --cache     Remove the workspace's state beside the mirror, such as a project
               environment, and its matching compact command-scratch namespace.
   --all       Remove the mirror, that workspace state and its compact scratch namespace.
+  --json      With --all, emit one rexec-clean-v1 JSON object on success: schema, host,
+              full workspace identity, and outcome removed, absent, or retained.
+              Retained includes reason in_use. Failure emits no success object.
   --no-wait   Fail immediately when another rexec invocation holds this workspace.
   -v, -vv     Diagnostics on stderr at info and debug level.
 
-Every path is printed before it is removed, and each is checked to lie inside the
+In human mode, every path is printed before it is removed, and each is checked to lie inside the
 workspaces root the worker reported before any removal command is built. The shared tool
 store, its receipts and the shared download cache are outside that root and are never
 removed by any variant: they are shared state that other workspaces rely on.
@@ -436,7 +439,7 @@ on the worker and was kept, retry when that run has finished, and the command st
 because a removal declined for that reason is not a failure.
 `
 
-const helpReclaim = `usage: rexec reclaim [--older-than D] [--dry-run] [--yes] [-v|-vv]
+const helpReclaim = `usage: rexec reclaim [--workspace NAME ...] [--older-than D] [--dry-run] [--yes] [-v|-vv]
 
 Remove workspaces on the worker that no local checkout is using any more. A workspace
 outlives the branch, worktree or checkout that created it, and rexec clean cannot reach
@@ -445,6 +448,8 @@ worker's volume fills.
 
   --older-than D  Idle threshold: a Go duration, or days with a d suffix. Default 14d,
                   minimum 1h.
+  --workspace NAME  Consider only this exact workspace identity. Repeat to select more.
+                    A missing name is reported absent. The age and custody guards apply.
   --dry-run       Print the candidates and the totals, then exit without removing.
   --yes           Remove without prompting. Required when standard input is not a
                   terminal; without it a non-interactive invocation refuses with exit 2.

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -14,7 +15,90 @@ import (
 
 	"github.com/L3DigitalNet/rexec/internal/remote"
 	"github.com/L3DigitalNet/rexec/internal/safety"
+	"github.com/L3DigitalNet/rexec/internal/worker"
 )
+
+func TestCleanAllJSONRemovedAndAbsent(t *testing.T) {
+	for _, present := range []bool{true, false} {
+		t.Run(strconv.FormatBool(present), func(t *testing.T) {
+			p := newInproc(t)
+			p.rootConfig(t, "")
+			w := installFakeWorker(t)
+			workerDirs(t, w)
+			workspace := filepath.Dir(worktreeFor(w, t))
+			if present {
+				if err := os.MkdirAll(workspace, 0o750); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if code := run([]string{"clean", "--all", "--json"}); code != 0 {
+				t.Fatalf("exit = %d, want 0", code)
+			}
+			stdout, _ := p.output()
+			var got struct{ Schema, Host, Workspace, Outcome, Reason string }
+			if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+				t.Fatalf("stdout = %q, want one JSON object: %v", stdout, err)
+			}
+			want := outcomeAbsent
+			if present {
+				want = outcomeRemoved
+			}
+			if got.Schema != "rexec-clean-v1" || got.Workspace != filepath.Base(workspace) || got.Outcome != want || got.Host == "" || got.Reason != "" {
+				t.Errorf("JSON = %+v, want schema, full workspace identity, host, outcome %q", got, want)
+			}
+		})
+	}
+}
+
+func TestCleanAllJSONRetainedWhileInUse(t *testing.T) {
+	exclusionFlock(t)
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	f := newCleanFixture(t, w)
+	release := holdShared(t, stageExclusionObject(t, f.workspace))
+	defer release()
+	if code := run([]string{"clean", "--all", "--json"}); code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	stdout, _ := p.output()
+	var got cleanOutcome
+	if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+		t.Fatalf("stdout = %q, want JSON: %v", stdout, err)
+	}
+	if got.Outcome != "retained" || got.Reason != "in_use" {
+		t.Errorf("outcome = %+v, want retained/in_use", got)
+	}
+	mustExist(t, f.workspace, "active workspace removed")
+}
+
+func TestCleanAllJSONFailureHasNoSuccessObject(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	f := newCleanFixture(t, w)
+	name := filepath.Base(f.workspace)
+	compact, err := w.layout.ScratchWorkspacePath(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(compact, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(compact, worker.ScratchOwnerFileName), []byte("another-workspace\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := run([]string{"clean", "--all", "--json"}); code != statusWorkerUnavailable {
+		t.Fatalf("exit = %d, want %d", code, statusWorkerUnavailable)
+	}
+	stdout, _ := p.output()
+	if stdout != "" {
+		t.Errorf("stdout = %q, want no success object", stdout)
+	}
+	mustExist(t, f.workspace, "scratch owner mismatch removed workspace")
+}
 
 // Which entries of the workspaces root each clean variant leaves behind
 // (issue #13). The worker's workspaces root grew to hundreds of empty

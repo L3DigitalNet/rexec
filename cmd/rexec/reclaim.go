@@ -268,6 +268,22 @@ func validWorkspaceName(name string) bool {
 	return workspaceNamePattern.MatchString(name)
 }
 
+// validateReclaimNames rejects ambiguous or unsafe selectors before any worker
+// contact. A duplicate must not accidentally authorize a broader batch.
+func validateReclaimNames(names []string) error {
+	seen := make(map[string]bool, len(names))
+	for _, name := range names {
+		if !validWorkspaceName(name) {
+			return usagef("--workspace %q is not a workspace identity", name)
+		}
+		if seen[name] {
+			return usagef("--workspace %q was selected more than once", name)
+		}
+		seen[name] = true
+	}
+	return nil
+}
+
 // workspaceRow is one workspace as the worker reported it.
 type workspaceRow struct {
 	name      string
@@ -1266,6 +1282,53 @@ func cmdReclaimTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		}
 
 		candidates := selectReclaimCandidates(listing, threshold, rc.workspaceID)
+		if len(inv.opts.reclaimWorkspaces) > 0 {
+			selected := make(map[string]bool, len(inv.opts.reclaimWorkspaces))
+			for _, name := range inv.opts.reclaimWorkspaces {
+				selected[name] = true
+			}
+			filtered := candidates[:0]
+			for _, candidate := range candidates {
+				if selected[candidate.name] {
+					filtered = append(filtered, candidate)
+				}
+			}
+			candidates = filtered
+			rows := make(map[string]workspaceRow, len(listing.rows))
+			for _, row := range listing.rows {
+				rows[row.name] = row
+			}
+			unmeasured := make(map[string]bool, len(listing.unmeasured))
+			for _, name := range listing.unmeasured {
+				unmeasured[name] = true
+			}
+			for _, name := range inv.opts.reclaimWorkspaces {
+				if name == rc.workspaceID {
+					fmt.Printf("%s: retained (current workspace)\n", name)
+				} else if unmeasured[name] {
+					fmt.Printf("%s: retained (worker could not measure it)\n", name)
+				} else if row, found := rows[name]; !found {
+					fmt.Printf("%s: absent\n", name)
+				} else if time.Duration(listing.now-row.idleEpoch)*time.Second <= threshold {
+					fmt.Printf("%s: retained (not idle longer than %s)\n", name, inv.opts.reclaimOlderThan)
+				}
+			}
+			keptRows := listing.rows[:0]
+			for _, row := range listing.rows {
+				if selected[row.name] {
+					keptRows = append(keptRows, row)
+				}
+			}
+			listing.rows = keptRows
+			keptNames := listing.unmeasured[:0]
+			for _, name := range listing.unmeasured {
+				if selected[name] {
+					keptNames = append(keptNames, name)
+				}
+			}
+			listing.unmeasured = keptNames
+			listing.unreadable = 0
+		}
 		writeReclaimReport(os.Stdout, rc.root.Remote.Host, listing, candidates, inv.opts.reclaimOlderThan)
 
 		if inv.opts.reclaimDryRun {

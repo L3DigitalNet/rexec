@@ -617,6 +617,104 @@ func stageStaleWorkspace(t *testing.T, w *fakeWorker, name string) {
 // cmdReclaimTarget printed to stdout.
 const reclaimOpMarker = "rexec-reclaim-workspaces"
 
+func TestReclaimWorkspaceSelectorOnlyRemovesNamedWorkspace(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	baselineDebianWorker(t)
+	selected := "selected-workspace-0123456789ab"
+	other := "other-workspace-0123456789ab"
+	stageStaleWorkspace(t, w, selected)
+	stageStaleWorkspace(t, w, other)
+	if code := run([]string{"reclaim", "--workspace", selected, "--older-than", "1h", "--yes"}); code != 0 {
+		stdout, stderr := p.output()
+		t.Fatalf("exit = %d, want 0; stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	mustBeGone(t, filepath.Join(w.layout.Workspaces, selected), "selected workspace survived")
+	mustExist(t, filepath.Join(w.layout.Workspaces, other), "unselected workspace removed")
+}
+
+func TestReclaimWorkspaceSelectorRejectsDuplicateBeforeRemoval(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	baselineDebianWorker(t)
+	name := "selected-workspace-0123456789ab"
+	stageStaleWorkspace(t, w, name)
+	if code := run([]string{"reclaim", "--workspace", name, "--workspace", name, "--older-than", "1h", "--yes"}); code != statusUsage {
+		t.Fatalf("exit = %d, want %d", code, statusUsage)
+	}
+	if got := p.sshCommands(t); strings.Contains(got, reclaimOpMarker) {
+		t.Errorf("removal reached worker: %q", got)
+	}
+	mustExist(t, filepath.Join(w.layout.Workspaces, name), "duplicate selector removed workspace")
+}
+
+func TestReclaimWorkspaceSelectorReportsMissingWithoutBroadening(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	baselineDebianWorker(t)
+	other := "other-workspace-0123456789ab"
+	stageStaleWorkspace(t, w, other)
+	if code := run([]string{"reclaim", "--workspace", "missing-workspace-0123456789ab", "--older-than", "1h", "--yes"}); code != 0 {
+		stdout, stderr := p.output()
+		t.Fatalf("exit = %d, want 0; stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	stdout, _ := p.output()
+	if !strings.Contains(stdout, "missing-workspace-0123456789ab: absent") {
+		t.Errorf("stdout = %q, want absent outcome", stdout)
+	}
+	if got := p.sshCommands(t); strings.Contains(got, reclaimOpMarker) {
+		t.Errorf("removal reached worker: %q", got)
+	}
+	mustExist(t, filepath.Join(w.layout.Workspaces, other), "unselected stale workspace removed")
+}
+
+func TestReclaimWorkspaceSelectorRetainsRecentAndCurrent(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	baselineDebianWorker(t)
+	recent := "recent-workspace-0123456789ab"
+	stageStaleWorkspace(t, w, recent)
+	stamp := filepath.Join(w.layout.Workspaces, recent, remote.WorkspaceStampName)
+	now := time.Now()
+	if err := os.Chtimes(stamp, now, now); err != nil {
+		t.Fatal(err)
+	}
+	current := filepath.Base(filepath.Dir(worktreeFor(w, t)))
+	stageStaleWorkspace(t, w, current)
+	if code := run([]string{"reclaim", "--workspace", recent, "--workspace", current, "--older-than", "1h", "--yes"}); code != 0 {
+		stdout, stderr := p.output()
+		t.Fatalf("exit = %d, want 0; stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	stdout, _ := p.output()
+	if !strings.Contains(stdout, recent+": retained") || !strings.Contains(stdout, current+": retained") {
+		t.Errorf("stdout = %q, want both retained reasons", stdout)
+	}
+	if got := p.sshCommands(t); strings.Contains(got, reclaimOpMarker) {
+		t.Errorf("removal reached worker: %q", got)
+	}
+	mustExist(t, filepath.Join(w.layout.Workspaces, recent), "recent workspace removed")
+	mustExist(t, filepath.Join(w.layout.Workspaces, current), "current workspace removed")
+}
+
+func TestReclaimWorkspaceSelectorRejectsMalformedName(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "")
+	if code := run([]string{"reclaim", "--workspace", "../escape", "--yes"}); code != statusUsage {
+		t.Fatalf("exit = %d, want %d", code, statusUsage)
+	}
+	if got := p.sshCommands(t); got != "" {
+		t.Errorf("invalid selector contacted worker: %q", got)
+	}
+}
+
 // A pipe or CI job with a stale candidate and no --yes must be refused before
 // any removal control op is even built, per confirmReclaim's contract (see the
 // comment above that function). newInproc's redirected stdin is a regular
@@ -716,7 +814,7 @@ func TestReclaimTargetKeepsALeasedWorkspace(t *testing.T) {
 		t.Fatalf("hold the workspace lease: %v", err)
 	}
 
-	code := run([]string{"reclaim", "--older-than", "1h", "--yes"})
+	code := run([]string{"reclaim", "--workspace", name, "--older-than", "1h", "--yes"})
 	stdout, stderr := p.output()
 	if code != 0 {
 		t.Fatalf("exit status = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
@@ -825,7 +923,7 @@ func TestReclaimRetainsScratchNamespaceOwnedByAnotherWorkspace(t *testing.T) {
 		t.Fatalf("write conflicting scratch owner: %v", err)
 	}
 
-	if code := run([]string{"reclaim", "--older-than", "1h", "--yes"}); code != statusWorkerUnavailable {
+	if code := run([]string{"reclaim", "--workspace", name, "--older-than", "1h", "--yes"}); code != statusWorkerUnavailable {
 		stdout, stderr := p.output()
 		t.Fatalf("exit status = %d, want %d\nstdout: %s\nstderr: %s", code, statusWorkerUnavailable, stdout, stderr)
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -54,12 +55,9 @@ import (
 // attempts to change them (FR-011).
 
 // manageTargetArgv describes a management invocation as its subcommand plus the
-// switches that changed what it did. Only valueless flags appear, so a record
-// written into a working tree carries no caller-supplied string (NFR-004) —
-// except reclaim's --older-than, which is a bounded duration validated by
-// [parseReclaimAge] before this ever runs, not free-form caller text, and
-// [runlog.Append] only leaves reclaim's argv unredacted because its mode is in
-// the same un-redacted set as sync/clean/setup/doctor.
+// switches that changed what it did. Reclaim's age and workspace names are
+// validated before recording, so no free-form caller text enters a working
+// tree through this argv (NFR-004).
 func manageTargetArgv(inv targetInvocation) []string {
 	argv := []string{"rexec", inv.sub}
 	if inv.action != "" {
@@ -73,6 +71,7 @@ func manageTargetArgv(inv targetInvocation) []string {
 		{inv.opts.setupUpgrade, "--upgrade"},
 		{inv.opts.cleanCache, "--cache"},
 		{inv.opts.cleanAll, "--all"},
+		{inv.opts.cleanJSON, "--json"},
 		{inv.opts.configForce, "--force"},
 		{inv.opts.noWait, "--no-wait"},
 	} {
@@ -81,6 +80,9 @@ func manageTargetArgv(inv targetInvocation) []string {
 		}
 	}
 	if inv.sub == "reclaim" {
+		for _, name := range inv.opts.reclaimWorkspaces {
+			argv = append(argv, "--workspace", name)
+		}
 		argv = append(argv, "--older-than", inv.opts.reclaimOlderThan)
 		if inv.opts.reclaimDryRun {
 			argv = append(argv, "--dry-run")
@@ -573,7 +575,9 @@ func cmdCleanTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		if err != nil {
 			return rc.fail(rec, reasonWorkerUnavailable, err)
 		}
-		reportCleanConsequences(os.Stdout, rc.root.Project, view.requirementRoots(), targets)
+		if !inv.opts.cleanJSON {
+			reportCleanConsequences(os.Stdout, rc.root.Project, view.requirementRoots(), targets)
+		}
 
 		// `--all` removes the workspace itself, which makes it an exclusive
 		// remover rather than a user of the workspace: it takes its own custody
@@ -582,7 +586,7 @@ func cmdCleanTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		// live span can be deleted out from under a run (FR-031 **Exclusive
 		// holders**).
 		if inv.opts.cleanAll {
-			return rc.removeOwnWorkspace(ctx, rec, view)
+			return rc.removeOwnWorkspace(ctx, rec, view, inv.opts.cleanJSON)
 		}
 
 		for _, target := range targets {
@@ -931,7 +935,7 @@ fi`
 // containment helper before any command exists, redundantly with the script's
 // own guard: this is the one clean variant whose target is the workspace
 // directory itself, one level from the workspaces root.
-func (rc *runContext) removeOwnWorkspace(ctx context.Context, rec *runRecorder, view workerView) (int, error) {
+func (rc *runContext) removeOwnWorkspace(ctx context.Context, rec *runRecorder, view workerView, jsonOutput bool) (int, error) {
 	root := view.compat.Layout.Workspaces
 	base := path.Base(view.workspace)
 	if !validWorkspaceName(base) {
@@ -942,7 +946,9 @@ func (rc *runContext) removeOwnWorkspace(ctx context.Context, rec *runRecorder, 
 		return rc.fail(rec, reasonClientConfig, fmt.Errorf("refusing to remove workspace %q: %w", base, err))
 	}
 
-	fmt.Printf("removing %s:%s\n", rc.root.Remote.Host, view.workspace)
+	if !jsonOutput {
+		fmt.Printf("removing %s:%s\n", rc.root.Remote.Host, view.workspace)
+	}
 	scratchToken := path.Base(view.scratch)
 	out, err := rc.control(ctx, "clean-workspace",
 		[]string{"sh", "-c", cleanWorkspaceScript, "rexec-clean-workspace", root, base,
@@ -952,8 +958,19 @@ func (rc *runContext) removeOwnWorkspace(ctx context.Context, rec *runRecorder, 
 	}
 	switch outcome := strings.TrimSpace(out); outcome {
 	case outcomeRemoved, outcomeAbsent:
+		if jsonOutput {
+			return rc.writeCleanOutcome(rec, outcome, "")
+		}
+		if outcome == outcomeAbsent {
+			fmt.Printf("%s:%s was already absent\n", rc.root.Remote.Host, view.workspace)
+		} else {
+			fmt.Printf("removed %s:%s\n", rc.root.Remote.Host, view.workspace)
+		}
 		return 0, nil
 	case outcomeActive:
+		if jsonOutput {
+			return rc.writeCleanOutcome(rec, "retained", "in_use")
+		}
 		fmt.Printf("%s:%s is in use on the worker and was kept; retry when that run has finished\n",
 			rc.root.Remote.Host, view.workspace)
 		return 0, nil
@@ -966,6 +983,27 @@ func (rc *runContext) removeOwnWorkspace(ctx context.Context, rec *runRecorder, 
 		return rc.fail(rec, reasonWorkerUnavailable,
 			fmt.Errorf("unrecognized worker outcome %q removing %s", outcome, view.workspace))
 	}
+}
+
+// cleanOutcome is the successful clean --all machine contract. Failure paths
+// emit no object, so a consumer cannot mistake an attempted removal for one.
+type cleanOutcome struct {
+	Schema    string `json:"schema"`
+	Host      string `json:"host"`
+	Workspace string `json:"workspace"`
+	Outcome   string `json:"outcome"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+func (rc *runContext) writeCleanOutcome(rec *runRecorder, outcome, reason string) (int, error) {
+	err := json.NewEncoder(os.Stdout).Encode(cleanOutcome{
+		Schema: "rexec-clean-v1", Host: rc.root.Remote.Host,
+		Workspace: rc.workspaceID, Outcome: outcome, Reason: reason,
+	})
+	if err != nil {
+		return rc.fail(rec, reasonClientConfig, fmt.Errorf("write clean outcome: %w", err))
+	}
+	return 0, nil
 }
 
 // cleanTargets resolves which workspace paths a clean variant removes.
