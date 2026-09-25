@@ -502,13 +502,17 @@ func applyOperational(cfg *Root, raw rawRoot) error {
 func validatePackageList(key string, packages []string) error {
 	seen := make(map[string]bool, len(packages))
 	for _, pkg := range packages {
-		if pkg == "" || pkg[0] == '-' {
-			return errorf(ReasonValueOutOfRange, key, "%q is not a usable package name; names reach apt as separate argv values", pkg)
+		// Debian package names need two or more bytes, start with a lower-case
+		// letter or digit, and use only lower-case letters, digits, '+', '.',
+		// and '-' thereafter. Checking here keeps invalid names out of every
+		// consumer of the effective list, including read-only reports.
+		if len(pkg) < 2 || !isDebianPackageInitial(pkg[0]) {
+			return errorf(ReasonValueOutOfRange, key, "%q is not a Debian package name: use at least two characters, starting with a lower-case letter or digit", pkg)
 		}
-		for i := range len(pkg) {
+		for i := 1; i < len(pkg); i++ {
 			c := pkg[i]
-			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '+' || c == '-') {
-				return errorf(ReasonValueOutOfRange, key, "%q is not a usable package name; names reach apt as separate argv values", pkg)
+			if !(isDebianPackageInitial(c) || c == '.' || c == '+' || c == '-') {
+				return errorf(ReasonValueOutOfRange, key, "%q is not a Debian package name: use only lower-case letters, digits, '+', '.', or '-'", pkg)
 			}
 		}
 		if seen[pkg] {
@@ -517,6 +521,10 @@ func validatePackageList(key string, packages []string) error {
 		seen[pkg] = true
 	}
 	return nil
+}
+
+func isDebianPackageInitial(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
 }
 
 func validatePreservePath(rel string) error {

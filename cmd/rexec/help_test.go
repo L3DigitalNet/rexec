@@ -44,6 +44,22 @@ func TestHelpMentionsEveryFlag(t *testing.T) {
 	}
 }
 
+func TestHelpExplainsDebianPackageExtension(t *testing.T) {
+	t.Parallel()
+	configHelp := topicConfig()
+	for _, want := range []string{"provision.debian.packages", "provision.debian.additional_packages", "extends the baseline or declared replacement"} {
+		if !strings.Contains(configHelp, want) {
+			t.Errorf("topicConfig() = %q, want %q", configHelp, want)
+		}
+	}
+	setupHelp := helpSetup()
+	for _, want := range []string{"additional_packages extends", "requires a Debian worker"} {
+		if !strings.Contains(setupHelp, want) {
+			t.Errorf("helpSetup() = %q, want %q", setupHelp, want)
+		}
+	}
+}
+
 func assertFlagsDocumented(t *testing.T, label string, fs *flag.FlagSet, help string) {
 	t.Helper()
 	fs.VisitAll(func(f *flag.Flag) {

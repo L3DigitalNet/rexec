@@ -197,6 +197,14 @@ host = "rexec"
 # which is how a repository deliberately narrows its worker.
 #packages = ["cmake", "ninja-build"]
 
+# additional_packages: extend whichever list applies above. When packages is omitted,
+# these are added to the compiled baseline; when packages is declared (even empty),
+# these are added to that replacement list. Overlap with the compiled baseline is
+# ignored, but repeat names within or across declared lists are rejected. Package names
+# follow Debian policy: at least two characters, starting with a lower-case letter or
+# digit, then lower-case letters, digits, '+', '.' or '-'.
+#additional_packages = ["libfoo-dev"]
+
 [project]
 
 # executables: bare command names this repository expects to find on the worker's PATH.

@@ -303,6 +303,11 @@ Converge the worker to what this repository declares: the Debian packages under
 [provision.debian] and the exact tools under [tools]. It is the only rexec command
 permitted to install a system package.
 
+[provision.debian].packages replaces the compiled baseline, including with an empty list.
+additional_packages extends that list, or the baseline when packages is omitted. A
+nonempty additional_packages list requires a Debian worker; setup and --check fail on
+another worker family rather than reporting the explicit requirement as converged.
+
   --check     Report the plan and exit without changing the worker. Exits %d when the
               worker has drifted from the declaration, 0 when it is already converged.
   --upgrade   Also upgrade the declared packages, not just install the missing ones.
@@ -362,8 +367,8 @@ doctor is read-only and leaves repair to rexec setup.
 
 When [provision.debian] packages is left at the compiled worker baseline and the worker is
 not Debian, the package check is skipped rather than failed: the baseline is rexec's own
-expectation, not a declaration the repository made. A declared list on a non-Debian worker
-stays a failure.
+expectation, not a declaration the repository made. A declared packages list or a
+nonempty additional_packages list on a non-Debian worker stays a failure.
 
 A v0.1 user-level configuration file that is still on disk is reported as present but
 inactive: none of its values is read. Delete it when you are satisfied nothing needs it.
@@ -663,6 +668,7 @@ COMPILED DEFAULTS
   logging.history_max_bytes         %d
   remote.host                       %-6s the OpenSSH alias; declare a different one explicitly
   provision.debian.packages         the worker baseline (%d packages); a declared list replaces it
+  provision.debian.additional_packages  [] extends the baseline or declared replacement
 
 schema has no default: it is the one required declaration. Zero and negative values mean
 "disabled" to OpenSSH, which is why the ranges above start at 1 rather than treating 0 as

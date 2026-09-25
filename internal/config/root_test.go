@@ -807,6 +807,14 @@ func TestLoadRootRejectsInvalidDebianPackageDeclarations(t *testing.T) {
 		{"cross-list duplicate", "packages = [\"extra\"]\nadditional_packages = [\"extra\"]", "provision.debian.additional_packages"},
 		{"blank addition", "additional_packages = [\"\"]", "provision.debian.additional_packages"},
 		{"invalid addition", "additional_packages = [\"libfoo:amd64\"]", "provision.debian.additional_packages"},
+		{"uppercase addition", "additional_packages = [\"Libfoo\"]", "provision.debian.additional_packages"},
+		{"underscore addition", "additional_packages = [\"lib_foo\"]", "provision.debian.additional_packages"},
+		{"leading dot addition", "additional_packages = [\".libfoo\"]", "provision.debian.additional_packages"},
+		{"one character addition", "additional_packages = [\"a\"]", "provision.debian.additional_packages"},
+		{"uppercase base", "packages = [\"Libfoo\"]", "provision.debian.packages"},
+		{"underscore base", "packages = [\"lib_foo\"]", "provision.debian.packages"},
+		{"leading dot base", "packages = [\".libfoo\"]", "provision.debian.packages"},
+		{"one character base", "packages = [\"a\"]", "provision.debian.packages"},
 		{"nonstring addition", "additional_packages = [42]", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -818,6 +826,15 @@ func TestLoadRootRejectsInvalidDebianPackageDeclarations(t *testing.T) {
 				t.Errorf("LoadRoot(%q) error = %q, want key %q", tc.body, err, tc.key)
 			}
 		})
+	}
+}
+
+func TestLoadRootAcceptsDebianPackageNameEdges(t *testing.T) {
+	t.Parallel()
+	cfg := loadRootFrom(t, "schema = 1\n[provision.debian]\npackages = [\"0a\", \"g++\"]\nadditional_packages = [\"libfoo2.0-dev\"]\n")
+	want := []string{"0a", "g++", "libfoo2.0-dev"}
+	if !equalStrings(cfg.Debian.Packages, want) {
+		t.Errorf("LoadRoot(valid Debian names).Debian.Packages = %v, want %v", cfg.Debian.Packages, want)
 	}
 }
 

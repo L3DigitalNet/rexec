@@ -155,6 +155,9 @@ func TestRootTemplateParsesWhenUncommented(t *testing.T) {
 	if len(cfg.Debian.Packages) == 0 {
 		t.Error("the template documents no [provision.debian] packages that actually decode")
 	}
+	if !cfg.Declared("provision.debian.additional_packages") || len(cfg.Debian.AdditionalPackages) != 1 || cfg.Debian.AdditionalPackages[0] != "libfoo-dev" {
+		t.Errorf("LoadRoot(uncommented template).Debian.AdditionalPackages = %v, want [libfoo-dev] from a declared key", cfg.Debian.AdditionalPackages)
+	}
 	if len(cfg.Project) == 0 {
 		t.Error("the template documents no [project.requirements] entry that actually decodes")
 	}
