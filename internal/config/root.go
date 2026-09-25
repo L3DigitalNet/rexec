@@ -86,10 +86,8 @@ const DefaultRemoteHost = "rexec"
 // DefaultDebianPackages is the worker baseline: the packages `rexec setup`
 // converges when a repository declares no list of its own, in this order.
 //
-// A declared [provision.debian].packages list replaces this default outright
-// rather than extending it. Merging was rejected because a repository that
-// deliberately narrows its worker to a short list could never express that
-// intent — the baseline would silently reappear underneath it.
+// A declared [provision.debian].packages list replaces this default outright,
+// including when empty. additional_packages extends whichever base applies.
 var DefaultDebianPackages = []string{
 	"rsync",
 	"git",
@@ -224,7 +222,8 @@ type LoggingPolicy struct {
 // DebianPackages declares system packages that only explicit setup operations
 // may install. Names stay separate argv values all the way to apt (IR-005).
 type DebianPackages struct {
-	Packages []string
+	Packages           []string
+	AdditionalPackages []string
 }
 
 // Placeholders a repository may write in place of a worker-owned root. They are
@@ -342,6 +341,7 @@ type Setting struct {
 const (
 	SourceFile    = "file"
 	SourceDefault = "default"
+	SourceMixed   = "default+file"
 )
 
 // Effective renders the whole effective configuration in a stable order.
@@ -366,7 +366,8 @@ func (r Root) Effective() []Setting {
 		r.setting("sync.git_context", strconv.FormatBool(r.Sync.GitContext)),
 		r.setting("logging.enabled", strconv.FormatBool(r.Logging.Enabled)),
 		r.setting("logging.history_max_bytes", strconv.FormatInt(r.Logging.HistoryMaxBytes, 10)),
-		r.setting("provision.debian.packages", strings.Join(r.Debian.Packages, ",")),
+		r.debianPackagesSetting(),
+		r.setting("provision.debian.additional_packages", strings.Join(r.Debian.AdditionalPackages, ",")),
 		r.setting("routing.remote", joinRoutingCommands(r.Routing.Remote)),
 		r.setting("routing.local", joinRoutingCommands(r.Routing.Local)),
 		r.setting("project.executables", strings.Join(r.Executables, ",")),
@@ -395,6 +396,16 @@ func (r Root) Effective() []Setting {
 		out = append(out, Setting{Key: "env." + name, Value: r.Env[name], Source: SourceFile})
 	}
 	return out
+}
+
+// debianPackagesSetting distinguishes a compiled baseline extended by file
+// declarations from both an unchanged baseline and an explicit replacement.
+func (r Root) debianPackagesSetting() Setting {
+	setting := r.setting("provision.debian.packages", strings.Join(r.Debian.Packages, ","))
+	if !r.Declared("provision.debian.packages") && len(r.Debian.AdditionalPackages) > 0 {
+		setting.Source = SourceMixed
+	}
+	return setting
 }
 
 // joinRoutingCommands renders one routing side as a single line, matching how

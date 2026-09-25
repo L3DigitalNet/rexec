@@ -40,7 +40,8 @@ type rawRoot struct {
 
 	Provision *struct {
 		Debian *struct {
-			Packages []string `toml:"packages"`
+			Packages           []string `toml:"packages"`
+			AdditionalPackages []string `toml:"additional_packages"`
 		} `toml:"debian"`
 	} `toml:"provision"`
 
@@ -287,6 +288,7 @@ func definedKeys(md toml.MetaData) map[string]bool {
 		"logging.enabled",
 		"logging.history_max_bytes",
 		"provision.debian.packages",
+		"provision.debian.additional_packages",
 		"routing.remote",
 		"routing.local",
 		"project.executables",
@@ -448,17 +450,40 @@ func applyOperational(cfg *Root, raw rawRoot) error {
 		}
 	}
 
-	// A nil slice means the key was absent, so the compiled baseline in cfg
-	// stands. A declared list — including an explicitly empty one — replaces it
-	// entirely, which is how a repository says "converge nothing".
-	if raw.Provision != nil && raw.Provision.Debian != nil && raw.Provision.Debian.Packages != nil {
-		for _, pkg := range raw.Provision.Debian.Packages {
-			if strings.TrimSpace(pkg) == "" || strings.HasPrefix(pkg, "-") || strings.ContainsAny(pkg, " \t\n\r\x00") {
-				return errorf(ReasonValueOutOfRange, "provision.debian.packages",
-					"%q is not a usable package name; names reach apt as separate argv values", pkg)
+	// A nil base list leaves the compiled baseline in cfg. A declared list,
+	// including an empty one, replaces it before additions are applied.
+	if raw.Provision != nil && raw.Provision.Debian != nil {
+		debian := raw.Provision.Debian
+		if err := validatePackageList("provision.debian.packages", debian.Packages); err != nil {
+			return err
+		}
+		if err := validatePackageList("provision.debian.additional_packages", debian.AdditionalPackages); err != nil {
+			return err
+		}
+		if debian.Packages != nil {
+			cfg.Debian.Packages = append([]string(nil), debian.Packages...)
+		}
+		// Explicit lists cannot repeat an entry across keys. Overlap with the
+		// compiled baseline is harmless: its future growth must not invalidate
+		// a repository that named a package before it entered the baseline.
+		baseDeclared := make(map[string]bool, len(debian.Packages))
+		for _, pkg := range debian.Packages {
+			baseDeclared[pkg] = true
+		}
+		seen := make(map[string]bool, len(cfg.Debian.Packages))
+		for _, pkg := range cfg.Debian.Packages {
+			seen[pkg] = true
+		}
+		for _, pkg := range debian.AdditionalPackages {
+			if baseDeclared[pkg] {
+				return errorf(ReasonValueOutOfRange, "provision.debian.additional_packages", "%q is also declared in provision.debian.packages", pkg)
+			}
+			if !seen[pkg] {
+				cfg.Debian.Packages = append(cfg.Debian.Packages, pkg)
+				seen[pkg] = true
 			}
 		}
-		cfg.Debian.Packages = append([]string(nil), raw.Provision.Debian.Packages...)
+		cfg.Debian.AdditionalPackages = append([]string(nil), debian.AdditionalPackages...)
 	}
 
 	for name := range raw.Env {
@@ -470,6 +495,26 @@ func applyOperational(cfg *Root, raw rawRoot) error {
 	if len(raw.Env) > 0 {
 		cfg.Env = make(map[string]string, len(raw.Env))
 		maps.Copy(cfg.Env, raw.Env)
+	}
+	return nil
+}
+
+func validatePackageList(key string, packages []string) error {
+	seen := make(map[string]bool, len(packages))
+	for _, pkg := range packages {
+		if pkg == "" || pkg[0] == '-' {
+			return errorf(ReasonValueOutOfRange, key, "%q is not a usable package name; names reach apt as separate argv values", pkg)
+		}
+		for i := range len(pkg) {
+			c := pkg[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '+' || c == '-') {
+				return errorf(ReasonValueOutOfRange, key, "%q is not a usable package name; names reach apt as separate argv values", pkg)
+			}
+		}
+		if seen[pkg] {
+			return errorf(ReasonValueOutOfRange, key, "%q is declared more than once", pkg)
+		}
+		seen[pkg] = true
 	}
 	return nil
 }

@@ -135,6 +135,25 @@ func TestConfigShowRendersEffectiveConfigurationWithoutMutating(t *testing.T) {
 	}
 }
 
+func TestConfigShowReportsAdditivePackageProvenance(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "\n[provision.debian]\nadditional_packages = [\"extra-dev\", \"rsync\"]\n")
+	if code := run([]string{"config", "show"}); code != 0 {
+		stdout, stderr := p.output()
+		t.Fatalf("run(config show) = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	stdout, _ := p.output()
+	for _, want := range []string{
+		"provision.debian.packages = rsync,git,",
+		"extra-dev (default+file)",
+		"provision.debian.additional_packages = extra-dev,rsync (file)",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("run(config show) output = %q, want %q", stdout, want)
+		}
+	}
+}
+
 // DR-001 makes the root file plus compiled defaults the whole of effective
 // configuration, so a user-level file may not contribute one value.
 func TestConfigShowContributesNothingFromAUserLevelFile(t *testing.T) {
@@ -280,6 +299,12 @@ func TestDoctorSeparatesTheDebianBaselineFromADeclaredPackageList(t *testing.T) 
 		{
 			name:     "declared list",
 			config:   "\n[provision.debian]\npackages = [\"rsync\"]\n",
+			wantCode: statusClientOrCancelled,
+			wantLine: "[fail] declared [provision.debian] packages need a Debian worker, but fedora was detected",
+		},
+		{
+			name:     "additional list",
+			config:   "\n[provision.debian]\nadditional_packages = [\"extra-dev\"]\n",
 			wantCode: statusClientOrCancelled,
 			wantLine: "[fail] declared [provision.debian] packages need a Debian worker, but fedora was detected",
 		},
@@ -554,6 +579,21 @@ func TestSetupInstallsDeclaredPackagesUnderTheWorkerMutationLock(t *testing.T) {
 	}
 }
 
+func TestSetupInstallsAdditionalDebianPackage(t *testing.T) {
+	p := newInproc(t)
+	p.rootConfig(t, "\n[provision.debian]\npackages = []\nadditional_packages = [\"extra-dev\"]\n")
+	w := installFakeWorker(t)
+	workerDirs(t, w)
+	debianWorker(t)
+	if code := run([]string{"setup"}); code != statusSetupUnsatisfied {
+		stdout, stderr := p.output()
+		t.Fatalf("run(setup) = %d, want %d\nstdout: %s\nstderr: %s", code, statusSetupUnsatisfied, stdout, stderr)
+	}
+	if got := commandsContaining(p.sshCommands(t), "apt-get"); !strings.Contains(got, "apt-get install '-y' extra-dev") {
+		t.Errorf("run(setup) apt command = %q, want apt-get install '-y' extra-dev", got)
+	}
+}
+
 func TestSetupUpgradeUpgradesOnlyDeclaredPackages(t *testing.T) {
 	p := newInproc(t)
 	p.rootConfig(t, "\n[provision.debian]\npackages = [\"rsync\"]\n")
@@ -631,6 +671,28 @@ func TestSetupSkipsTheDefaultedBaselineOnANonDebianWorker(t *testing.T) {
 	}
 	if got := commandsContaining(p.sshCommands(t), "apt-get"); got != "" {
 		t.Errorf("setup drove apt on a non-Debian worker: %q", got)
+	}
+}
+
+func TestSetupRejectsAdditionalDebianPackagesOnNonDebianWorker(t *testing.T) {
+	for _, args := range [][]string{{"setup", "--check"}, {"setup"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			p := newInproc(t)
+			p.rootConfig(t, "\n[provision.debian]\nadditional_packages = [\"extra-dev\"]\n")
+			w := installFakeWorker(t)
+			workerDirs(t, w)
+			if code := run(args); code == 0 {
+				stdout, stderr := p.output()
+				t.Fatalf("run(%v) = %d, want failure\nstdout: %s\nstderr: %s", args, code, stdout, stderr)
+			}
+			stdout, stderr := p.output()
+			if !strings.Contains(stdout+stderr, "additional_packages need a Debian worker") {
+				t.Errorf("run(%v) output = %q, want unsupported worker diagnostic", args, stdout+stderr)
+			}
+			if got := commandsContaining(p.sshCommands(t), "apt-get"); got != "" {
+				t.Errorf("run(%v) apt command = %q, want none", args, got)
+			}
+		})
 	}
 }
 

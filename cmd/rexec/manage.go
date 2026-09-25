@@ -1757,17 +1757,24 @@ func doctorExecutables(ctx context.Context, rc *runContext, c *checklist, pathEn
 }
 
 // debianPackagesKey is the dotted [config.Root.Declared] key for the package
-// list. It is named once because doctor and setup must ask the same question:
-// a defaulted list is the compiled worker baseline rexec expects, while a
-// declared one is a contract this repository states.
+// list. A defaulted list is the compiled worker baseline rexec expects, while
+// a declared one is a contract this repository states.
 const debianPackagesKey = "provision.debian.packages"
+const debianAdditionalPackagesKey = "provision.debian.additional_packages"
+
+func (rc *runContext) debianPackagesDeclared() bool {
+	return rc.root.Declared(debianPackagesKey) || (rc.root.Declared(debianAdditionalPackagesKey) && len(rc.root.Debian.AdditionalPackages) > 0)
+}
 
 // packageLabel names the package list the way its origin justifies, so a report
 // never calls the compiled baseline "declared" in a repository that declared
 // nothing.
-func packageLabel(declared bool) string {
-	if declared {
+func packageLabel(baseDeclared, additional bool) string {
+	if baseDeclared {
 		return "declared debian packages"
+	}
+	if additional {
+		return "baseline and additional debian packages"
 	}
 	return "baseline debian packages"
 }
@@ -1783,8 +1790,8 @@ func packageLabel(declared bool) string {
 // "not ready" on every non-Debian worker for a repository that never asked for
 // a package at all.
 func doctorPackages(ctx context.Context, rc *runContext, c *checklist) {
-	declared := rc.root.Declared(debianPackagesKey)
-	label := packageLabel(declared)
+	declared := rc.debianPackagesDeclared()
+	label := packageLabel(rc.root.Declared(debianPackagesKey), len(rc.root.Debian.AdditionalPackages) > 0)
 	if len(rc.root.Debian.Packages) == 0 {
 		c.ok("%s: none", label)
 		return
@@ -1920,10 +1927,9 @@ type setupState struct {
 	plan         provision.Plan
 
 	// packagesApply reports whether the package list applies to the detected
-	// worker family at all. packagesDeclared records where that list came from:
-	// a repository declaration or the compiled worker baseline. Only the
-	// wording of the report differs — setup skips inapplicable packages either
-	// way, because it has no non-Debian package manager to drive.
+	// worker family at all. packagesDeclared records whether the repository
+	// named a package. An additive declaration on another family fails before
+	// this state is printed, because setup cannot satisfy that requirement.
 	packagesApply    bool
 	packagesDeclared bool
 
@@ -1951,7 +1957,7 @@ func (rc *runContext) surveySetup(
 	state := setupState{
 		requirements:     req,
 		interactive:      interactive,
-		packagesDeclared: rc.root.Declared(debianPackagesKey),
+		packagesDeclared: rc.debianPackagesDeclared(),
 	}
 
 	if len(req.DebianPackages) > 0 {
@@ -1961,6 +1967,9 @@ func (rc *runContext) surveySetup(
 		}
 		state.provider, state.family = provider, family
 		state.packagesApply = family == provision.FamilyDebian
+		if !state.packagesApply && len(rc.root.Debian.AdditionalPackages) > 0 {
+			return setupState{}, fmt.Errorf("declared [provision.debian].additional_packages need a Debian worker, but %s was detected", family)
+		}
 		if state.packagesApply {
 			plan, err := provider.Plan(ctx, req, provision.PlanOptions{Upgrade: inv.opts.setupUpgrade})
 			if err != nil {

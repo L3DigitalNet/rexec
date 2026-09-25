@@ -772,6 +772,55 @@ func TestLoadRootDeclaredDebianPackagesReplaceTheDefault(t *testing.T) {
 	}
 }
 
+func TestLoadRootAdditionalDebianPackages(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, body string
+		want       []string
+		wantSource string
+	}{
+		{"baseline plus new and overlapping", "additional_packages = [\"extra-dev\", \"rsync\"]", append(append([]string(nil), config.DefaultDebianPackages...), "extra-dev"), config.SourceMixed},
+		{"explicit base plus addition", "packages = [\"git\"]\nadditional_packages = [\"extra-dev\"]", []string{"git", "extra-dev"}, config.SourceFile},
+		{"explicit empty base plus addition", "packages = []\nadditional_packages = [\"extra-dev\"]", []string{"extra-dev"}, config.SourceFile},
+		{"empty addition", "additional_packages = []", config.DefaultDebianPackages, config.SourceDefault},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := loadRootFrom(t, "schema = 1\n[provision.debian]\n"+tc.body+"\n")
+			if !equalStrings(cfg.Debian.Packages, tc.want) {
+				t.Errorf("LoadRoot(%q).Debian.Packages = %v, want %v", tc.body, cfg.Debian.Packages, tc.want)
+			}
+			if got := effective(t, cfg)["provision.debian.packages"].Source; got != tc.wantSource {
+				t.Errorf("LoadRoot(%q).Effective packages source = %q, want %q", tc.body, got, tc.wantSource)
+			}
+			if !cfg.Declared("provision.debian.additional_packages") {
+				t.Errorf("LoadRoot(%q).Declared(additional_packages) = false, want true", tc.body)
+			}
+		})
+	}
+}
+
+func TestLoadRootRejectsInvalidDebianPackageDeclarations(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, body, key string }{
+		{"duplicate base", "packages = [\"git\", \"git\"]", "provision.debian.packages"},
+		{"duplicate additions", "additional_packages = [\"extra\", \"extra\"]", "provision.debian.additional_packages"},
+		{"cross-list duplicate", "packages = [\"extra\"]\nadditional_packages = [\"extra\"]", "provision.debian.additional_packages"},
+		{"blank addition", "additional_packages = [\"\"]", "provision.debian.additional_packages"},
+		{"invalid addition", "additional_packages = [\"libfoo:amd64\"]", "provision.debian.additional_packages"},
+		{"nonstring addition", "additional_packages = [42]", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := config.LoadRoot(writeRoot(t, map[string]string{config.RootFileName: "schema = 1\n[provision.debian]\n" + tc.body + "\n"}))
+			if err == nil {
+				t.Fatalf("LoadRoot(%q) = nil, want rejection", tc.body)
+			}
+			if tc.key != "" && !strings.Contains(err.Error(), tc.key) {
+				t.Errorf("LoadRoot(%q) error = %q, want key %q", tc.body, err, tc.key)
+			}
+		})
+	}
+}
+
 // A declared alias is validated exactly as before the default existed.
 func TestLoadRootDeclaredHostStillOverridesAndValidates(t *testing.T) {
 	t.Parallel()
