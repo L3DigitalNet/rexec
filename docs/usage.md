@@ -98,6 +98,7 @@ history_max_bytes = 5242880
 
 [provision.debian]
 packages = ["cmake", "ninja-build"]
+additional_packages = ["bats"]
 
 [project]
 executables = ["bats", "npm"]
@@ -137,7 +138,8 @@ reason = "mutates authoritative Git state"
 | `[execution] jobs` | no | `0` | Fixed job count. `0` detects the worker's effective CPU count. |
 | `[logging] enabled` | no | `true` | Write the repository-local history and diagnostics. |
 | `[logging] history_max_bytes` | no | `5242880` | Rotate history to one `.1` generation past this size. |
-| `[provision.debian] packages` | no | the worker baseline | Debian packages `rexec setup` may install with typed non-interactive apt. The compiled default is the 38-package worker baseline; a declared list replaces it outright rather than extending it, so a repository can deliberately narrow its worker. When the list is defaulted and the worker is not Debian, `doctor` skips it and `setup` converges nothing; when it is declared, a non-Debian worker is a failure. |
+| `[provision.debian] packages` | no | the worker baseline | Debian packages `rexec setup` may install with typed non-interactive apt. The compiled default is the 38-package worker baseline; a declared list replaces it outright, so a repository can deliberately narrow its worker. |
+| `[provision.debian] additional_packages` | no | empty | Ordered packages added to the selected baseline or explicit `packages` list. `packages = []` is an explicit empty base. Duplicates within either declared list or across them are rejected; an addition already in the compiled baseline remains once at its baseline position. `config show` identifies each effective package as baseline, `packages`, or `additional_packages`. A non-empty declaration makes a non-Debian worker fail `doctor`, `setup`, and `setup --check`; with no additions, the existing default-baseline skip on non-Debian workers remains. |
 | `[project] executables` | no | empty | Bare command names the worker must already provide. Checked by `doctor` and before every run; never installed. See below. |
 | `[project.requirements] "<path>"` | no | empty | Readiness paths with a display-only remedy. A path is relative to the mirror, or begins with `{remote_state}/` or `{remote_cache}/` to name a dependency root outside it. |
 | `[[routing.remote]]` / `[[routing.local]]` | no | empty | Declared commands and their reason, echoed back by `rexec routing`. Descriptive only — nothing is matched or enforced. Both `command` and `reason` are required on every entry; an entry with either missing fails to load. |
