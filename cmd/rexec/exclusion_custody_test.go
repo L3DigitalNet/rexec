@@ -82,6 +82,15 @@ func (g gate) shell() string {
 		"while [ ! -e " + shellQuote(g.open) + " ]; do sleep 0.05; done\n"
 }
 
+// boundedShell releases its own wait if the test dies before opening the gate.
+// --foreground leaves the watchdog's child in the holder's process group, so
+// the registered cleanup can stop the whole fixture before TempDir runs.
+func (g gate) boundedShell() string {
+	wait := "while [ ! -e " + shellQuote(g.open) + " ]; do sleep 0.05; done"
+	return "printf 'x\\n' > " + shellQuote(g.reached) + "\n" +
+		"timeout --foreground --kill-after=2s 30s sh -c " + shellQuote(wait) + " || exit 124\n"
+}
+
 // await blocks until the stub reports arrival, and fails the case if it never
 // does: every assertion downstream is about what is true AT that point, so a
 // case that never reached it must not go on to pass.
@@ -972,7 +981,7 @@ func TestPublicationUnlockGapStampOrderingNegativeControl(t *testing.T) {
 	stubDir := t.TempDir()
 	realFlock := mustLookPath(t, "flock")
 	writeStubAt(t, stubDir, "flock", "#!/bin/sh\ncase \"$*\" in\n\"-u 7\")\n"+
-		shellQuote(realFlock)+" \"$@\"\nrc=$?\n"+g.shell()+"exit $rc\n;;\nesac\n"+
+		shellQuote(realFlock)+" \"$@\"\nrc=$?\n"+g.boundedShell()+"exit $rc\n;;\nesac\n"+
 		"exec "+shellQuote(realFlock)+" \"$@\"\n")
 
 	cmd := exec.Command("sh", "-c", lateStampHolderScript(t), "rexec-exclusion-holder", // #nosec G204 -- the script is a mutation of internal/remote's own constant and every operand is this test's fixture.
@@ -982,6 +991,9 @@ func TestPublicationUnlockGapStampOrderingNegativeControl(t *testing.T) {
 		remote.ExclusionReadySentinel,
 		strconv.Itoa(int(remote.ExclusionOpenVerifyDeadline.Seconds())))
 	cmd.Env = append(os.Environ(), "PATH="+stubDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// The shim can still be waiting when an assertion fails. Its own process
+	// group makes cleanup reach the shim and the watchdog's sleep child.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatalf("holder stdin: %v", err)
@@ -989,10 +1001,18 @@ func TestPublicationUnlockGapStampOrderingNegativeControl(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start the mutated holder: %v", err)
 	}
+	reaped := make(chan error, 1)
+	go func() { reaped <- cmd.Wait() }()
 	t.Cleanup(func() {
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
+			t.Errorf("kill mutated holder process group: %v", err)
+		}
 		_ = stdin.Close()
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+		select {
+		case <-reaped:
+		case <-time.After(5 * time.Second):
+			t.Error("mutated holder was not reaped after its process group was killed")
+		}
 	})
 
 	g.await(t)
