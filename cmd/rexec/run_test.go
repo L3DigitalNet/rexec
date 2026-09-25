@@ -2478,6 +2478,51 @@ func TestWrapperHoldExcludesRemovalForItsWholeLifetime(t *testing.T) {
 	}
 }
 
+// A requested command may leave a daemon behind after its foreground shell
+// exits. That descendant remains a live workspace participant: inherited fd 7
+// prevents current-client removal, and fd 9 preserves the older stamp lease.
+// Both holds disappear when the descendant exits, without a cleanup protocol.
+func TestDetachedDescendantRetainsWorkspaceCustody(t *testing.T) {
+	flockBin := exclusionFlock(t)
+	workspace := t.TempDir()
+	f := stageWrapperFixture(t, workspace)
+	scratch := filepath.Join(workspace, scratchDirName, "rexec-inv-1")
+	stamp := filepath.Join(workspace, remote.WorkspaceStampName)
+	ready := filepath.Join(t.TempDir(), "ready")
+	stop := filepath.Join(t.TempDir(), "stop")
+	t.Cleanup(func() {
+		if err := os.WriteFile(stop, nil, 0o600); err != nil {
+			t.Errorf("release detached descendant: %v", err)
+		}
+	})
+
+	const command = `sh -c 'printf ready > "$1"; while [ ! -e "$2" ]; do sleep 0.05; done' descendant "$1" "$2" </dev/null >/dev/null 2>&1 &
+i=0
+while [ ! -f "$1" ] && [ "$i" -lt 100 ]; do i=$((i+1)); sleep 0.05; done
+test -f "$1"`
+	argv := groupedArgv([]string{"sh", "-c", command, "foreground", ready, stop}, scratch, stamp, f.hold)
+	cmd := exec.Command(argv[0], argv[1:]...) // #nosec G204 -- production wrapper over test-owned paths.
+	cmd.Stdin = f.preamble("")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("foreground wrapper failed: %v (output %q)", err, out)
+	}
+	if probeExclusive(t, flockBin, f.object) {
+		t.Error("exclusive exclusion probe succeeded while the detached descendant was alive")
+	}
+	if err := exec.Command(flockBin, "-n", "-x", stamp, "true").Run(); err == nil { // #nosec G204 -- fixed argv over the test's stamp.
+		t.Error("exclusive stamp probe succeeded while the detached descendant was alive")
+	}
+	if err := os.WriteFile(stop, nil, 0o600); err != nil {
+		t.Fatalf("release detached descendant: %v", err)
+	}
+	if !waitForRelease(t, flockBin, f.object) {
+		t.Error("exclusion hold survived the detached descendant's exit")
+	}
+	if err := exec.Command(flockBin, "-n", "-x", stamp, "true").Run(); err != nil { // #nosec G204 -- fixed argv over the test's stamp.
+		t.Errorf("stamp lease survived the detached descendant's exit: %v", err)
+	}
+}
+
 // ---- PV-T4-002: the report, and that nothing starts before the go-ahead ----
 
 // Only a matching triple is reported, and a reported wrapper starts nothing
