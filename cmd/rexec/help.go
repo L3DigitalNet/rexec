@@ -449,7 +449,8 @@ worker's volume fills.
   --older-than D  Idle threshold: a Go duration, or days with a d suffix. Default 14d,
                   minimum 1h.
   --workspace NAME  Consider only this exact workspace identity. Repeat to select more.
-                    A missing name is reported absent. The age and custody guards apply.
+                    A name missing from a readable listing is reported absent. Unreadable
+                    listings cannot establish absence. The age and custody guards apply.
   --dry-run       Print the candidates and the totals, then exit without removing.
   --yes           Remove without prompting. Required when standard input is not a
                   terminal; without it a non-interactive invocation refuses with exit 2.

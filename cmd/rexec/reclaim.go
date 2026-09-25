@@ -311,9 +311,14 @@ type workspaceListing struct {
 
 	// unreadable counts records dropped before they became rows: a name outside
 	// the workspace grammar, a duplicate, an unknown signal word, or a number
-	// that would not parse. Only the count is kept, because the very thing that
-	// makes such a record unusable makes its name unsafe to echo.
+	// that would not parse. The count includes hostile names that must never be
+	// echoed; usable names also appear in unreadableNames for exact selectors.
 	unreadable int
+
+	// unreadableNames contains only names that passed the workspace identity
+	// grammar but had unusable or duplicate records. It lets an explicit
+	// selector report uncertainty without echoing hostile directory names.
+	unreadableNames map[string]bool
 }
 
 // parseWorkspaceListing decodes the listing script's NUL-framed output.
@@ -346,7 +351,7 @@ type workspaceListing struct {
 // so it is dropped like any other name outside the workspace grammar and
 // counted.
 func parseWorkspaceListing(out string) (workspaceListing, error) {
-	var listing workspaceListing
+	listing := workspaceListing{unreadableNames: make(map[string]bool)}
 	fields := strings.Split(out, "\x00")
 	if len(fields) > 0 && fields[len(fields)-1] == "" {
 		fields = fields[:len(fields)-1]
@@ -381,6 +386,7 @@ func parseWorkspaceListing(out string) (workspaceListing, error) {
 		if _, ok := seen[name]; ok {
 			seen[name]++
 			listing.unreadable++
+			listing.unreadableNames[name] = true
 			continue
 		}
 		seen[name] = 1
@@ -390,12 +396,14 @@ func parseWorkspaceListing(out string) (workspaceListing, error) {
 		}
 		if signal != signalStamp && signal != signalSubtree {
 			listing.unreadable++
+			listing.unreadableNames[name] = true
 			continue
 		}
 		kiB, sizeOK := parseNonNegative(sizeText)
 		idle, idleOK := parseNonNegative(idleText)
 		if !sizeOK || !idleOK {
 			listing.unreadable++
+			listing.unreadableNames[name] = true
 			continue
 		}
 		listing.rows = append(listing.rows, workspaceRow{
@@ -1181,6 +1189,37 @@ func reclaimCutoff(now int64, threshold time.Duration) int64 {
 	return now - int64(threshold/time.Second)
 }
 
+// selectedReclaimStatus reports why an exact selector will not enter the
+// removal batch. A dropped listing record cannot prove absence, even when its
+// name is unsafe to echo; global unreadability therefore keeps an otherwise
+// missing selector uncertain rather than declaring it absent.
+func selectedReclaimStatus(listing workspaceListing, name, current string, threshold time.Duration, ageText string) string {
+	if name == current {
+		return fmt.Sprintf("%s: retained (current workspace)", name)
+	}
+	for _, unmeasured := range listing.unmeasured {
+		if name == unmeasured {
+			return fmt.Sprintf("%s: retained (worker could not measure it)", name)
+		}
+	}
+	if listing.unreadableNames[name] {
+		return fmt.Sprintf("%s: retained (worker reported an unreadable record)", name)
+	}
+	for _, row := range listing.rows {
+		if row.name != name {
+			continue
+		}
+		if time.Duration(listing.now-row.idleEpoch)*time.Second <= threshold {
+			return fmt.Sprintf("%s: retained (not idle longer than %s)", name, ageText)
+		}
+		return ""
+	}
+	if listing.unreadable > 0 {
+		return fmt.Sprintf("%s: retained (worker listing is unreadable; absence cannot be confirmed)", name)
+	}
+	return fmt.Sprintf("%s: absent", name)
+}
+
 // reclaimWorkspaces removes each named workspace and its matching compact
 // scratch namespace, then reports every fate in authorization order.
 //
@@ -1294,23 +1333,9 @@ func cmdReclaimTarget(ctx context.Context, inv targetInvocation) (int, error) {
 				}
 			}
 			candidates = filtered
-			rows := make(map[string]workspaceRow, len(listing.rows))
-			for _, row := range listing.rows {
-				rows[row.name] = row
-			}
-			unmeasured := make(map[string]bool, len(listing.unmeasured))
-			for _, name := range listing.unmeasured {
-				unmeasured[name] = true
-			}
 			for _, name := range inv.opts.reclaimWorkspaces {
-				if name == rc.workspaceID {
-					fmt.Printf("%s: retained (current workspace)\n", name)
-				} else if unmeasured[name] {
-					fmt.Printf("%s: retained (worker could not measure it)\n", name)
-				} else if row, found := rows[name]; !found {
-					fmt.Printf("%s: absent\n", name)
-				} else if time.Duration(listing.now-row.idleEpoch)*time.Second <= threshold {
-					fmt.Printf("%s: retained (not idle longer than %s)\n", name, inv.opts.reclaimOlderThan)
+				if status := selectedReclaimStatus(listing, name, rc.workspaceID, threshold, inv.opts.reclaimOlderThan); status != "" {
+					fmt.Println(status)
 				}
 			}
 			keptRows := listing.rows[:0]
@@ -1327,7 +1352,6 @@ func cmdReclaimTarget(ctx context.Context, inv targetInvocation) (int, error) {
 				}
 			}
 			listing.unmeasured = keptNames
-			listing.unreadable = 0
 		}
 		writeReclaimReport(os.Stdout, rc.root.Remote.Host, listing, candidates, inv.opts.reclaimOlderThan)
 

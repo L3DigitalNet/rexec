@@ -715,6 +715,32 @@ func TestReclaimWorkspaceSelectorRejectsMalformedName(t *testing.T) {
 	}
 }
 
+func TestSelectedReclaimCannotCallUnreadableWorkspaceAbsent(t *testing.T) {
+	const name = "unreadable-workspace-0123456789ab"
+	for _, tc := range []struct {
+		name string
+		rows string
+	}{
+		{"bad number", name + "\x00bad\x001\x00stamp\x00"},
+		{"duplicate", name + "\x001\x001\x00stamp\x00" + name + "\x001\x001\x00stamp\x00"},
+		{"unattributed unreadable row", "bad/name\x001\x001\x00stamp\x00"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listing, err := parseWorkspaceListing("#now\x007200\x00\x00\x00" + tc.rows)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := selectedReclaimStatus(listing, name, "current-workspace", time.Hour, "1h")
+			if !strings.Contains(got, "retained") || strings.Contains(got, "absent") {
+				t.Errorf("selected status = %q, want retained unreadable", got)
+			}
+			if listing.unreadable == 0 {
+				t.Error("listing lost unreadable warning")
+			}
+		})
+	}
+}
+
 // A pipe or CI job with a stale candidate and no --yes must be refused before
 // any removal control op is even built, per confirmReclaim's contract (see the
 // comment above that function). newInproc's redirected stdin is a regular
