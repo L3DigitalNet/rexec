@@ -184,7 +184,7 @@ Within that boundary, exact tools activate only from a fixed contribution addres
 | FR-016 | The system shall provide `config init`, `config show`, `setup`, `setup --check`, `setup --upgrade`, `doctor`, `sync`, `path`, `status`, `routing`, `history`, `version`, `reclaim`, and workspace-scoped `clean` operations under this specification's contract. `config init` writes only root `.rexec.toml` and replaces an existing file only with `--force`; `config show`, `path`, `status`, `routing`, `history`, and `version` are read-only and perform no local or remote mutation. `reclaim` is the one operation that removes worker state outside the invoking repository's own workspace, and FR-030 specifies it. `version` and `help` are the FR-001 repository-independent forms; every other operation in this list is repository-dependent and fails outside a Git worktree under FR-001. | Users need explicit lifecycle and diagnostic controls. | Each operation accepts only IR-001 arguments, performs only its stated mutation class, and emits effective output consistent with schema-1 defaults; help and dispatch expose the same operation set; `version` prints the identity `--version` prints. | Must |
 | FR-017 | The system shall report which declared project dependency roots cleanup will require the user to recreate. | Cleanup consequences must be known before mutation. | Dry diagnostic output identifies affected roots and remedies; cleanup never executes remedies. | Must |
 | FR-018 | The system shall derive the effective job count using `--jobs` over `[execution].jobs` over detected worker logical CPUs, export a positive result as `REXEC_JOBS`, and narrowly add supported concurrency flags only when the caller supplied no equivalent setting. `--no-auto-parallel` suppresses argv rewriting but not a known positive `REXEC_JOBS`; failed CPU detection with no explicit/configured count leaves the variable unset and disables rewriting, and failed xdist detection disables only pytest rewriting. | Remote compute should be usable without overriding caller intent or turning optional probes into command failures. | `make`/`gmake`/`ninja` receive `-j N`; `cmake --build` receives `--parallel N`; supported pytest forms receive `-n N` only when xdist is confirmed. Explicit equivalent settings remain byte-for-byte caller-authoritative. Go, Cargo, unknown commands, disabled rewriting, and pytest without confirmed xdist receive no argv rewrite; the precedence and probe-failure matrix produces the stated environment. | Must |
-| FR-019 | The system shall supply compiled schema-1 defaults for `[remote].host` (`"rexec"`) and `[provision.debian].packages` (the baseline list in Appendix C), making both keys optional. A declared value replaces its compiled default outright: a declared package list is never merged with, appended to, or subtracted from the baseline, and an explicitly declared empty list is a declaration that yields no packages. `config show` labels each effective value's source `file` or `default`. The schema version stays `1`, and unknown-key and v0.1-key rejection is unchanged. | Thirty adopting repositories declare byte-identical values for both keys, so the fleet invariant belongs in compiled defaults rather than per-repository boilerplate; replacement keeps the effective set reviewable in one file. | A config declaring neither key resolves host `rexec` and the complete Appendix C list, each labelled `default`; a config declaring one package resolves exactly that package labelled `file`; `packages = []` resolves to no packages and is distinguished from an absent key; a declared host is labelled `file`; unknown keys and v0.1 keys still fail closed before SSH. | Must |
+| FR-019 | The system shall supply compiled schema-1 defaults for `[remote].host` (`"rexec"`) and `[provision.debian].packages` (the baseline list in §18.2.1), making both keys optional. A declared value replaces its compiled default outright: a declared package list is never merged with, appended to, or subtracted from the baseline, and an explicitly declared empty list is a declaration that yields no packages. `config show` labels each effective value's source `file` or `default`. The schema version stays `1`, and unknown-key and v0.1-key rejection is unchanged. | Thirty adopting repositories declare byte-identical values for both keys, so the fleet invariant belongs in compiled defaults rather than per-repository boilerplate; replacement keeps the effective set reviewable in one file. | A config declaring neither key resolves host `rexec` and the complete §18.2.1 list, each labelled `default`; a config declaring one package resolves exactly that package labelled `file`; `packages = []` resolves to no packages and is distinguished from an absent key; a declared host is labelled `file`; unknown keys and v0.1 keys still fail closed before SSH. | Must |
 | FR-020 | The system shall accept an optional descriptive `[routing]` table holding the arrays of tables `[[routing.remote]]` and `[[routing.local]]`, each entry requiring a non-empty string `command` and a non-empty string `reason`, and shall never enforce, match against, warn about, or alter execution because of a routing declaration. `rexec routing` shall print the declared entries with every `[[routing.remote]]` entry before every `[[routing.local]]` entry and in declared order within each group, or print `no routing declared`, and shall exit `0`. | Routing intent currently lives in hand-written brief tables that drift; one greppable committed source can be cited instead of re-derived, and rexec acquires no policy scope by carrying it. | A fixture declaring both groups prints the remote entries first, then the local entries, each in declared order, and exits `0`; an absent or entry-free table prints `no routing declared` and exits `0`; a missing, empty, or non-string `command` or `reason`, and any unknown key in an entry, are rejected before SSH; a command declared under `[[routing.local]]` still executes remotely with an unchanged status when invoked through `rexec`. | Must |
 | FR-021 | The system shall keep every linked `git worktree` whose path lies strictly under the canonical repository root out of the mirror, enumerating them locally with `git worktree list --porcelain` before synchronization. Each enumerated path shall be applied as a sender-side hide rule anchored at that repository-relative path: it is withheld from transfer and is deliberately **not** protected on the mirror, so a copy already present there is extraneous and is deleted by the same synchronization. This treatment is not configurable, cannot be waived or narrowed by `[sync].exclude`, and each applied rule is recorded at info level. The canonical root's own entry is not strictly under itself and hides nothing, and a linked worktree registered outside the canonical root produces no rule. FR-026 additionally purges these paths for the case a hide rule cannot reach. When the enumeration itself fails — `git worktree list --porcelain` cannot run or its output cannot be parsed — the system shall fail closed before synchronization, purge, or command start with the client failure status (`21`), naming the enumeration error, because an unknown hide set and purge list would let a nested checkout reach the mirror unnoticed. | Worktree dispatch is the fleet's dominant pattern, and a nested checkout such as `.claude/worktrees/<leg>` must never reach the parent workspace's mirror. Hiding rather than excluding is what lets an already-mirrored copy be removed instead of protected: an ordinary exclusion would keep the poisoned copy alive forever (issue #11). | A repository with a nested linked worktree produces a mirror containing no path under that worktree while retaining every other saved file; a mirror seeded with content under that path before the rule existed no longer contains it after one synchronization; a `[sync].exclude` fixture cannot re-admit it; a linked worktree outside the canonical root changes nothing; the info-level record names each hidden path; a repository whose worktree enumeration is made to fail exits `21` with no transfer, no purge, and no remote command started. | Must |
 | FR-022 | The workspace lock shall remain a content-free advisory `flock` file, and the system shall additionally write the DR-005 sidecar `<lock-path>.holder` after acquisition and remove it at release. A reader shall attribute a sidecar to the current holder only when the lock is busy, the recorded pid is alive, and the sidecar is unchanged across the busy check; otherwise the holder shall be reported as unidentified. This attribution is best-effort: no protocol binds the sidecar to the `flock` owner, so a live non-rexec holder together with a stale sidecar from a crashed process of a still-live pid remains ambiguous and is documented as such rather than resolved. Removing a stale sidecar is owned solely by the acquiring path: `AcquireNotify` removes a stale sidecar before publishing its own, and no reading surface ever deletes one. `rexec status` shall print the workspace ID, the lock path, and the holder line (the attributed holder's fields, `unidentified`, or `free`), exit `0`, contact no worker, start no SSH process, mutate nothing — including never deleting a stale sidecar — and never hold the lock beyond that non-blocking try. The queued-invocation notice emitted by `rexec run` and by `rexec sync` shall name the holder's `invocation_id` and `started_at` when a sidecar is attributed to the current holder and shall otherwise name the lock path alone. A sidecar that cannot be written or removed shall not fail the invocation. | Contention is invisible today and agents infer it from worker process tables. Holder identity must be observable without making lock-file content the truth, which would leave a crashed writer's record indistinguishable from a live holder, and without overclaiming an attribution the protocol cannot actually guarantee. | With the lock held by a live rexec pid and an unchanged matching sidecar, `status` reports the holder's fields and a queued `run` and a queued `sync` each name that `invocation_id` and `started_at`; with the lock busy but the sidecar dead-pid, changed, or absent, `status` reports `unidentified` and no notice names a holder; with the lock free and a sidecar left behind, `status` reports `free`, ignores the sidecar, and never deletes it; `status` starts no SSH process, mutates nothing, and leaves the lock free; an unwritable sidecar path leaves the invocation's outcome unchanged. | Must |
@@ -294,7 +294,7 @@ flowchart LR
 
 ## 9. Data Model
 
-The configuration model is schema-versioned TOML. Schema `1` contains a required integer `schema`, an optional `[remote].host` that falls back to the compiled fleet alias, bounded `[ssh]` connection/keepalive controls, optional bounded operational sections, an ordered `[sync].preserve` list of disjoint exact repository-relative paths, a `[tools]` map keyed by v2026.8.3-documented unqualified core name or explicit qualified non-core identity, an optional Debian package list that replaces the compiled Appendix C baseline when declared, an optional `[project].executables` list of bare program names, an optional descriptive `[routing]` table of remote and local command classifications, and a map of project requirement paths to display-only remedy records, each path relative to the mirror or to the worker root named by a leading `{remote_state}` or `{remote_cache}` placeholder — the same placeholders `[env]` expands. Unknown fields are rejected where accepting them could conceal misspelled intent.
+The configuration model is schema-versioned TOML. Schema `1` contains a required integer `schema`, an optional `[remote].host` that falls back to the compiled fleet alias, bounded `[ssh]` connection/keepalive controls, optional bounded operational sections, an ordered `[sync].preserve` list of disjoint exact repository-relative paths, a `[tools]` map keyed by v2026.8.3-documented unqualified core name or explicit qualified non-core identity, an optional Debian package list that replaces the compiled §18.2.1 baseline when declared, an optional `[project].executables` list of bare program names, an optional descriptive `[routing]` table of remote and local command classifications, and a map of project requirement paths to display-only remedy records, each path relative to the mirror or to the worker root named by a leading `{remote_state}` or `{remote_cache}` placeholder — the same placeholders `[env]` expands. Unknown fields are rejected where accepting them could conceal misspelled intent.
 
 Execution history uses versioned JSON Lines records keyed by an execution correlation identifier. Diagnostics are append-only text records carrying the same identifier. Both preserve phase, outcome/reason, and timings. Their command summary contains executable identity plus a redaction marker only; caller argument values, `--shell` source, `--env` values, command output, and opaque error text that may embed them are never persisted.
 
@@ -667,7 +667,7 @@ No resident rexec client or worker service is introduced.
 | `ssh.server_alive_interval_seconds` | No | `15` | Send transport keepalives; valid range `1..3600`. |
 | `ssh.server_alive_count_max` | No | `3` | Declare transport loss after missed keepalives; valid range `1..255`. |
 | `tools` | No | Empty | Complete exact tool environment requested for every invocation. |
-| `provision.debian.packages` | No | Appendix C baseline | Explicit system packages managed only by setup operations; a declared list replaces the baseline outright rather than extending it. |
+| `provision.debian.packages` | No | §18.2.1 baseline | Explicit system packages managed only by setup operations; a declared list replaces the baseline outright rather than extending it. |
 | `project.requirements` | No | Empty | Readiness paths with display-only remedies, relative to the mirror or to a leading `{remote_state}`/`{remote_cache}` worker root. |
 | `project.executables` | No | Empty | Bare program names that must resolve on the worker PATH; verified by `doctor` and, before synchronization, by `run`. |
 | `routing.remote` / `routing.local` | No | Empty | Descriptive `command`/`reason` entries printed by `rexec routing` and never enforced. |
@@ -675,6 +675,53 @@ No resident rexec client or worker service is introduced.
 | `execution.jobs` | No | `0` (detect) | Positive configured job count below explicit `--jobs` precedence. |
 | `execution.auto_parallel` | No | `true` | Enable conservative argv rewriting; `--no-auto-parallel` disables it per invocation. |
 | Other operational sections | No | Schema defaults | Environment, synchronization, and logging controls exposed by `config show`. |
+
+### 18.2.1 Compiled Debian Package Baseline
+
+FR-019 compiles the following 38-entry list as the default for `[provision.debian].packages`. It is the fleet baseline this repository's own `.rexec.toml` declares, observed byte-identically in 29 of the 30 adopting repositories. A repository that declares `packages` replaces this list entirely; it is never merged.
+
+```toml
+packages = [
+  "rsync",
+  "git",
+  "git-lfs",
+  "make",
+  "build-essential",
+  "pkg-config",
+  "cmake",
+  "ninja-build",
+  "curl",
+  "ca-certificates",
+  "jq",
+  "sqlite3",
+  "unzip",
+  "zip",
+  "xz-utils",
+  "shellcheck",
+  "shfmt",
+  "ripgrep",
+  "python3-dev",
+  "python3-venv",
+  "libffi-dev",
+  "libssl-dev",
+  "zlib1g-dev",
+  "libbz2-dev",
+  "liblzma-dev",
+  "libsqlite3-dev",
+  "libreadline-dev",
+  "libyaml-dev",
+  "libjpeg-dev",
+  "libfreetype-dev",
+  "libpng-dev",
+  "libxml2-dev",
+  "libxslt1-dev",
+  "libpq-dev",
+  "default-libmysqlclient-dev",
+  "libopenblas-dev",
+  "liblapack-dev",
+  "gfortran",
+]
+```
 
 ### 18.3 Deployment Flow
 

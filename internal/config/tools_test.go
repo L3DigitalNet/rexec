@@ -252,6 +252,20 @@ func TestToolDeclarationRejections(t *testing.T) {
 			wantMessage: []string{"python"},
 		},
 		{
+			name:        "pipx GitHub owner and repository",
+			body:        `"pipx:astral-sh/ruff" = "0.8.4"`,
+			runtimes:    []string{`python = "3.13.1"`},
+			wantReason:  config.ReasonToolVerificationUnobservable,
+			wantMessage: []string{"pipx:astral-sh/ruff", "immutable source verification"},
+		},
+		{
+			name:        "pipx Git URL",
+			body:        `"pipx:git+https://github.com/astral-sh/ruff.git" = "0.8.4"`,
+			runtimes:    []string{`python = "3.13.1"`},
+			wantReason:  config.ReasonToolVerificationUnobservable,
+			wantMessage: []string{"pipx:git+https://github.com/astral-sh/ruff.git", "immutable source verification"},
+		},
+		{
 			name:        "gem without its runtime",
 			body:        `"gem:rubocop" = "1.69.2"`,
 			wantReason:  config.ReasonToolRuntimeMissing,

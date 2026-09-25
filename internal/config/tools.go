@@ -207,6 +207,11 @@ const rangeOperators = "^~><=*|,!&"
 
 var checksumPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
+// pipx registry names are the only pipx sources covered by backend_registry.
+// A Git URL or owner/repo key would otherwise receive that claim despite
+// lacking supported immutable source verification.
+var pipxRegistryNamePattern = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$`)
+
 // validateVersion enforces exactness. The rule is deliberately a rejection
 // list plus a "must contain a digit" floor rather than a strict semver
 // pattern: real exact versions in this ecosystem include "1.26.5",
@@ -275,6 +280,10 @@ func splitToolKey(key string) (backend, name string, err error) {
 	if coreTools[rest] {
 		return "", "", errorf(ReasonToolKeyQualifiedCore, key,
 			"%q is a pinned mise core tool and is declared by unqualified name; use %q", rest, rest)
+	}
+	if prefix == BackendPipx && !pipxRegistryNamePattern.MatchString(rest) {
+		return "", "", errorf(ReasonToolVerificationUnobservable, key,
+			"pipx identity %q must be a registry package name; Git and URL sources lack supported immutable source verification", rest)
 	}
 	return prefix, rest, nil
 }

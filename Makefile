@@ -2,6 +2,10 @@ GO_FILES := $(shell find . -type f -name '*.go' -not -path './vendor/*' -not -pa
 GO_PACKAGES := $(shell go list ./... 2>/dev/null)
 GOLANGCI_LINT := .tools/bin/golangci-lint
 GOLANGCI_LINT_VERSION := v2.12.2
+# golangci-lint keys cache entries by absolute source path. On the shared
+# worker, its user-wide default can mix findings from concurrent checkouts.
+# Keep this cache inside the checkout; callers may override it explicitly.
+GOLANGCI_LINT_CACHE ?= $(abspath .tools/cache/golangci-lint)
 VERSION ?= $(shell git describe --tags --always --dirty)
 RELEASE_PLATFORMS := linux/amd64 darwin/arm64
 
@@ -26,7 +30,7 @@ go-vet:
 	@if [ -n "$(GO_PACKAGES)" ]; then go vet ./...; else echo "No Go packages yet; vet skipped."; fi
 
 go-lint: $(GOLANGCI_LINT)
-	@if [ -n "$(GO_PACKAGES)" ]; then $(GOLANGCI_LINT) run ./...; else echo "No Go packages yet; lint skipped."; fi
+	@if [ -n "$(GO_PACKAGES)" ]; then mkdir -p "$(GOLANGCI_LINT_CACHE)" && GOLANGCI_LINT_CACHE="$(GOLANGCI_LINT_CACHE)" $(GOLANGCI_LINT) run ./...; else echo "No Go packages yet; lint skipped."; fi
 
 $(GOLANGCI_LINT):
 	$(MAKE) go-tools
