@@ -243,7 +243,6 @@ printf 'cpu_quota=%s\n' "$quota"
 tools=$(sed -n 's/^root_tools=//p' -- "$manifest" | head -n1)
 avail=0
 if [ -n "$tools" ]; then
-  mkdir -p -- "$tools" 2>/dev/null
   avail=$(df -Pk -- "$tools" 2>/dev/null | awk 'NR==2 {print $4}')
 fi
 case "$avail" in ''|*[!0-9]*) avail=0 ;; esac
@@ -279,6 +278,15 @@ for d in "$@"; do
   fi
 done`
 
+// activationBinsArgv checks paths selected from decoded, validated receipts.
+// It reads no receipt JSON: HasBin's meaning belongs to DecodeReceipt, including
+// valid escaped field names and whitespace. The batch keeps healthy warm reuse
+// to one extra read-only operation; a failed batch is resolved per identity.
+func activationBinsArgv(paths []string) []string {
+	argv := []string{"sh", "-c", `for bin do [ -d "$bin" ] || exit 1; done`, "rexec-activation-bins"}
+	return append(argv, paths...)
+}
+
 // convergeScript is the whole cold transaction for one exact identity.
 //
 // Ordering contract, in the order the steps must occur:
@@ -302,10 +310,10 @@ done`
 // directory on success: incomplete bytes must remain inactive and diagnosable
 // as reclaimable residue (DR-003, FR-015).
 //
-// The install's process group is created EXPLICITLY by setsid and is never
-// inferred from shell job control: the installed session leader records its own
-// pid in $work/install.pgid, and that recorded id is the only group the deadline
-// watchdog and the HUP trap ever signal. Terminating the whole backend tree is
+// Every blocking phase's process group is created EXPLICITLY by setsid and is
+// never inferred from shell job control: its session leader records its own
+// pid in a transaction-private file, and that recorded id is the only group the
+// deadline and HUP traps ever signal. Terminating the whole backend tree is
 // the requirement — killing just the direct child would leave a downloader or
 // compiler running after the lock is released (EC-007).
 //
@@ -328,7 +336,7 @@ done`
 // install, and it escalates TERM to KILL itself instead of exiting immediately.
 // The escalation polls for the group's death rather than sleeping out the whole
 // grace, so the ordinary case still releases the lock at once. The session
-// leader records its pid before it execs the installer, so the only window in
+// leader records its pid before it execs the phase command, so the only window in
 // which cancellation falls back to killing the job pid alone is before any
 // backend process exists.
 //
@@ -369,9 +377,71 @@ fi
 recpath="$receipts/$dg.json"
 work=
 owned=0
+publishing=0
+job=
+watchdog=
+holder=$$
+timeoutbase="$tmp/.$dg.$$.deadline"
+
+install_pgid() {
+  [ -s "$timeoutbase.pgid" ] || return 0
+  IFS= read -r pg < "$timeoutbase.pgid" || return 0
+  case "$pg" in ''|*[!0-9]*) return 0 ;; esac
+  printf '%s' "$pg"
+}
+terminate_install() {
+  [ -n "$job" ] || return 0
+  pg=$(install_pgid)
+  if [ -z "$pg" ]; then kill -TERM "$job" 2>/dev/null; return 0; fi
+  kill -TERM -"$pg" 2>/dev/null
+  waited=0
+  while [ "$waited" -lt "$grace" ] && kill -0 -"$pg" 2>/dev/null; do
+    sleep 1
+    waited=$(( waited + 1 ))
+  done
+  kill -KILL -"$pg" 2>/dev/null
+  wait "$job" 2>/dev/null
+  return 0
+}
+# Redirect only the child: redirecting the function would also divert a signal
+# trap's protocol status into the phase's private output file.
+run_phase_io() {
+  phase_out="$1"; phase_err="$2"; phase_in="$3"
+  shift 3
+  rm -f -- "$timeoutbase.pgid"
+  (
+    exec 9>&-
+    [ "$phase_in" = - ] || exec <"$phase_in"
+    [ "$phase_out" = - ] || exec >"$phase_out"
+    [ "$phase_err" = - ] || exec 2>"$phase_err"
+    exec setsid sh -c 'printf "%s\n" "$$" >"$1" || exit 90; shift; exec "$@"' rexec-phase "$timeoutbase.pgid" "$@"
+  ) &
+  job=$!
+  wait "$job"; phase_rc=$?
+  job=
+  rm -f -- "$timeoutbase.pgid"
+  return "$phase_rc"
+}
+run_phase() { run_phase_io - - /dev/null "$@"; }
+stop_watchdog() {
+  [ -n "$watchdog" ] || return 0
+  kill -TERM "$watchdog" 2>/dev/null
+  wait "$watchdog" 2>/dev/null
+  watchdog=
+  return 0
+}
+cleanup_deadline() {
+  stop_watchdog
+  rm -f -- "$timeoutbase.timeout" "$timeoutbase.pgid" "$timeoutbase.df"
+}
 
 emit_receipt() { printf 'rexec-receipt %s %s\n' "$dg" "$(base64 < "$recpath" | tr -d '\n')"; }
 fail() {
+  # Once publication starts, any failure must withdraw its receipt, including
+  # a timeout racing the final rename. Older warm receipts are never owned here.
+  if [ "$publishing" = 1 ]; then
+    rm -f -- "$recpath" "$receipts/.$dg.tmp" 2>/dev/null || :
+  fi
   if [ "$installer" = uv ]; then
     # Only a final tree acquired under the lock belongs to this transaction.
     # Preflight and lock failures must not delete a previously published tree.
@@ -403,6 +473,23 @@ printf 'rexec-lock waiting\n'
 flock 9 || fail lock_error 6
 printf 'rexec-lock acquired\n'
 
+# The watchdog covers validation, the client's receipt response, and publication
+# as well as installation. wait and read are shell builtins, so TERM interrupts
+# them immediately; foreground external commands instead run through run_phase.
+trap cleanup_deadline 0
+trap 'terminate_install; stop_watchdog; if [ -f "$timeoutbase.timeout" ]; then fail timeout 3; else fail signalled 75; fi' HUP INT TERM
+(
+  exec 9>&-
+  napping=
+  trap '[ -n "$napping" ] && kill "$napping" 2>/dev/null; exit 0' TERM
+  sleep "$deadline" & napping=$!
+  wait "$napping"
+  napping=
+  : >"$timeoutbase.timeout"
+  kill -TERM "$holder"
+) &
+watchdog=$!
+
 if [ "$force" = "0" ] && [ -f "$recpath" ]; then printf 'rexec-status warm\n'; emit_receipt; exit 0; fi
 if [ "$force" = "1" ]; then
   [ -f "$recpath" ] || { printf 'rexec-status stale\n'; exit 10; }
@@ -410,14 +497,16 @@ if [ "$force" = "1" ]; then
   [ "$current" = "$snapshot" ] || { printf 'rexec-status stale\n'; exit 10; }
 fi
 
-avail=$(df -Pk -- "$tools" 2>/dev/null | awk 'NR==2 {print $4}')
+run_phase_io "$timeoutbase.df" /dev/null /dev/null df -Pk -- "$tools" || fail capacity 5
+avail=$(awk 'NR==2 {print $4}' "$timeoutbase.df")
 case "$avail" in ''|*[!0-9]*) fail capacity 5 ;; esac
 [ "$avail" -ge "$minfree" ] || fail capacity 5
 
 work="$tmp/$dg.$$"
-rm -rf -- "$work"
-mkdir -p -- "$work/data" || fail install_failed 4
-printf '%s' "$cfg64" | base64 -d > "$work/mise.toml" || fail protocol_error 7
+run_phase rm -rf -- "$work" || fail install_failed 4
+run_phase mkdir -p -- "$work/data" || fail install_failed 4
+printf '%s' "$cfg64" >"$work/config.base64"
+run_phase_io "$work/mise.toml" - "$work/config.base64" base64 -d || fail protocol_error 7
 data="$work/data"
 if [ "$installer" = uv ]; then
   [ -n "$pydg" ] && [ -n "$uvdg" ] || fail protocol_error 7
@@ -430,66 +519,27 @@ if [ "$installer" = uv ]; then
   [ -x "$pybin/python3" ] && [ -x "$uvbin/uv" ] || fail install_failed 4
   [ -f "$receipts/$pydg.json" ] && [ -f "$receipts/$uvdg.json" ] || fail install_failed 4
   data="$tools/$dg"
-  if [ "$force" = "1" ]; then rm -f -- "$recpath" || fail install_failed 4; fi
-  rm -rf -- "$data" || fail install_failed 4
-  mkdir -p -- "$data" || fail install_failed 4
+  if [ "$force" = "1" ]; then run_phase rm -f -- "$recpath" || fail install_failed 4; fi
+  run_phase rm -rf -- "$data" || fail install_failed 4
+  run_phase mkdir -p -- "$data" || fail install_failed 4
   owned=1
 fi
 
-install_pgid() {
-  [ -s "$work/install.pgid" ] || return 0
-  IFS= read -r pg < "$work/install.pgid" || return 0
-  case "$pg" in ''|*[!0-9]*) return 0 ;; esac
-  printf '%s' "$pg"
-}
-terminate_install() {
-  pg=$(install_pgid)
-  if [ -z "$pg" ]; then kill -TERM "$job" 2>/dev/null; return 0; fi
-  kill -TERM -"$pg" 2>/dev/null
-  waited=0
-  while [ "$waited" -lt "$grace" ] && kill -0 -"$pg" 2>/dev/null; do
-    sleep 1
-    waited=$(( waited + 1 ))
-  done
-  kill -KILL -"$pg" 2>/dev/null
-  return 0
-}
-(
-  exec 9>&-
-  cd -- "$work" || exit 90
-  MISE_LOG_LEVEL=debug MISE_YES=1 MISE_DATA_DIR="$data" MISE_CACHE_DIR="$cache" MISE_CONFIG_FILE="$work/mise.toml"
-  if [ "$installer" = uv ]; then
-    PATH="$pybin:$uvbin:$PATH" UV_PYTHON="$pybin/python3" UV_PYTHON_DOWNLOADS=never
-    export PATH UV_PYTHON UV_PYTHON_DOWNLOADS
-  fi
-  export MISE_LOG_LEVEL MISE_YES MISE_DATA_DIR MISE_CACHE_DIR MISE_CONFIG_FILE
-  exec setsid sh -c 'printf "%s\n" "$$" >"$1/install.pgid" || exit 90; exec mise install --yes' rexec-install "$work"
-) >"$work/install.out" 2>"$work/install.err" &
-job=$!
-(
-  exec 9>&-
-  napping=
-  trap '[ -n "$napping" ] && kill "$napping" 2>/dev/null; exit 0' TERM
-  sleep "$deadline" & napping=$!
-  wait "$napping"
-  napping=
-  : >"$work/timeout"
-  terminate_install
-) &
-watchdog=$!
-stop_watchdog() { kill -TERM "$watchdog" 2>/dev/null; return 0; }
-trap 'terminate_install; stop_watchdog; fail signalled 75' HUP INT TERM
-wait "$job"; rc=$?
-stop_watchdog
-wait "$watchdog" 2>/dev/null
-trap - HUP INT TERM
+cd -- "$work" || fail install_failed 4
+MISE_LOG_LEVEL=debug MISE_YES=1 MISE_DATA_DIR="$data" MISE_CACHE_DIR="$cache" MISE_CONFIG_FILE="$work/mise.toml"
+if [ "$installer" = uv ]; then
+  PATH="$pybin:$uvbin:$PATH" UV_PYTHON="$pybin/python3" UV_PYTHON_DOWNLOADS=never
+  export PATH UV_PYTHON UV_PYTHON_DOWNLOADS
+fi
+export MISE_LOG_LEVEL MISE_YES MISE_DATA_DIR MISE_CACHE_DIR MISE_CONFIG_FILE
+run_phase_io "$work/install.out" "$work/install.err" /dev/null mise install --yes; rc=$?
 
 emit_evidence
-[ -f "$work/timeout" ] && fail timeout 3
+[ -f "$timeoutbase.timeout" ] && fail timeout 3
 [ "$rc" -eq 0 ] || fail install_failed 4
 
-where=$(cd -- "$work" && MISE_DATA_DIR="$data" MISE_CACHE_DIR="$cache" \
-  MISE_CONFIG_FILE="$work/mise.toml" mise where "$key@$ver" 2>/dev/null)
+run_phase_io "$work/where.out" /dev/null /dev/null mise where "$key@$ver" || fail install_failed 4
+where=$(cat -- "$work/where.out")
 case "$where" in
   "$data"/*) ;;
   *) fail install_failed 4 ;;
@@ -501,12 +551,12 @@ case "$resolved" in
   *) fail install_failed 4 ;;
 esac
 if [ "$installer" = uv ]; then
-  launcher_hash=$(REXEC_GIT_WHERE="$where" REXEC_GIT_PACKAGE="$package" REXEC_GIT_PACKAGE_VERSION="$package_version" \
+  run_phase_io "$work/launcher.out" /dev/null /dev/null env REXEC_GIT_WHERE="$where" REXEC_GIT_PACKAGE="$package" REXEC_GIT_PACKAGE_VERSION="$package_version" \
     REXEC_GIT_EXECUTABLE="$executable" REXEC_GIT_SOURCE="$source_url" REXEC_GIT_COMMIT="$ver" \
-    REXEC_GIT_PYTHON="$pybin/python3" "$pybin/python3" -c "$validation" 2>/dev/null) || fail install_failed 4
+    REXEC_GIT_PYTHON="$pybin/python3" "$pybin/python3" -c "$validation" || fail install_failed 4
+  launcher_hash=$(cat -- "$work/launcher.out")
   printf 'rexec-git-launcher %s\n' "$launcher_hash"
   printf 'rexec-evidence:git_commit_observed\n'
-  rm -rf -- "$work" || fail install_failed 4
 fi
 hasbin=false
 [ -d "$resolved/bin" ] && hasbin=true
@@ -518,17 +568,22 @@ IFS= read -r rec64 || fail protocol_error 7
 [ -n "$rec64" ] || fail protocol_error 7
 
 if [ "$installer" != uv ]; then
-  if [ "$force" = "1" ]; then rm -f -- "$recpath" || fail install_failed 4; fi
-  rm -rf -- "$tools/$dg"
-  mv -T -- "$work/data" "$tools/$dg" || fail install_failed 4
+  publishing=1
+  if [ "$force" = "1" ]; then run_phase rm -f -- "$recpath" || fail install_failed 4; fi
+  run_phase rm -rf -- "$tools/$dg" || fail install_failed 4
+  run_phase mv -T -- "$work/data" "$tools/$dg" || fail install_failed 4
 fi
 # The relative link is created only at the final immutable address. Pointing it
 # at the resolved tree avoids retaining an archive backend's absolute scratch
 # link, while the still-absent receipt keeps this tree inactive.
-ln -s -- "$resolved_rel" "$tools/$dg/.rexec-contribution" || fail install_failed 4
+publishing=1
+run_phase ln -s -- "$resolved_rel" "$tools/$dg/.rexec-contribution" || fail install_failed 4
 [ -d "$tools/$dg/.rexec-contribution" ] || fail install_failed 4
-printf '%s' "$rec64" | base64 -d >"$receipts/.$dg.tmp" || fail install_failed 4
-mv -- "$receipts/.$dg.tmp" "$recpath" || fail install_failed 4
+printf '%s' "$rec64" >"$work/receipt.base64"
+run_phase_io "$receipts/.$dg.tmp" - "$work/receipt.base64" base64 -d || fail install_failed 4
+run_phase mv -- "$receipts/.$dg.tmp" "$recpath" || fail install_failed 4
+stop_watchdog
+trap - HUP INT TERM
 rm -rf -- "$work"
 printf 'rexec-status installed\n'
 emit_receipt

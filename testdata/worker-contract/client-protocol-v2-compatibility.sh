@@ -29,7 +29,6 @@ printf 'cpu_quota=%s\n' "$quota"
 tools=$(sed -n 's/^root_tools=//p' -- "$manifest" | head -n1)
 avail=0
 if [ -n "$tools" ]; then
-  mkdir -p -- "$tools" 2>/dev/null
   avail=$(df -Pk -- "$tools" 2>/dev/null | awk 'NR==2 {print $4}')
 fi
 case "$avail" in ''|*[!0-9]*) avail=0 ;; esac

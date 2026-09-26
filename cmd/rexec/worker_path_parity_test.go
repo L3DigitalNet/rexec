@@ -20,7 +20,7 @@ import (
 type reviewWarmTransport struct{ output string }
 
 func (r reviewWarmTransport) Run(_ context.Context, op worker.Op) (int, error) {
-	if op.Name == "git-warm-validate" {
+	if op.Name == "git-warm-validate" || op.Name == "activation-bins-validate" {
 		return 0, nil
 	}
 	if op.Name != "warm" {

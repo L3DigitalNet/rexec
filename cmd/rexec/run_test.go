@@ -162,6 +162,14 @@ func (w *fakeWorker) Run(ctx context.Context, op worker.Op) (int, error) {
 		return 0, errors.New("fake worker: channel lost")
 	}
 	switch op.Name {
+	case "activation-bins-validate":
+		for _, bin := range op.Argv[4:] {
+			info, err := os.Stat(bin)
+			if err != nil || !info.IsDir() {
+				return 1, nil
+			}
+		}
+		return 0, nil
 	case "compatibility":
 		_, _ = io.WriteString(op.Stdout, w.compatRecord())
 		return 0, nil
