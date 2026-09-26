@@ -227,12 +227,21 @@ OPTIONS
                       relative to the repository root; .. is rejected.
   --no-wait           Fail immediately when another rexec invocation holds this
                       workspace, instead of waiting for it. Valid for run, sync and clean.
-  -v, -vv             Diagnostics on stderr at info and debug level. Never mixed into
-                      the command's own output.
+  -v, -vv             Diagnostics on stderr at info and debug level. Run and sync also
+                      show phase progress; it is never mixed into command output.
   --version           Print the rexec version and exit.
   -h, --help          Print help and exit. Also valid after a subcommand.
 
   Options must appear before --; everything after it belongs to your command.
+
+  With -v or -vv, run and sync write newline-delimited phase records to stderr: beginning,
+  end, and at most one coalesced snapshot every five seconds. Snapshots use fixed phase,
+  pass and elapsed fields. Transfer snapshots add pass-local processed_bytes and
+  since_progress; they never provide a percentage, ETA, wire-byte count or overall total.
+  An unchanged counter means only that no new rsync transfer progress was observed. The
+  command-execution-starting boundary is an attempt, not confirmation that your command
+  started; timer progress is silent while the wrapped command runs. An unsupported rsync
+  capability probe leaves synchronization running with explicit phase-only progress.
 
   The v0.1 options --local, --remote-only and the fallback switches are removed. Each is
   rejected by name with the reason, rather than reported as an unknown flag.
@@ -391,11 +400,21 @@ held for the transfer, exactly as it is during a run.
   -v, -vv     Diagnostics on stderr at info and debug level.
 
 Prints the mirror path on the worker and the number of rsync passes it took to reach a
-quiescent tree. Exact paths in the ordered [sync].preserve list are hidden from upload and
-protected from receiver deletion, so worker-generated state remains even when absent
-locally; ordinary [sync].exclude patterns remain perishable. With [sync].git_context
-enabled, sync also materializes and proves the Git context, exiting 22 if the proof fails,
-so a later rexec run pays no extra cost for it.
+quiescent tree. With -v or -vv, stderr records each phase's beginning and end and no more
+than one coalesced snapshot every five seconds. A transfer snapshot has fixed phase, pass,
+elapsed, processed_bytes and since_progress fields. processed_bytes is cumulative processed
+or reconstructed rsync bytes for that pass, never a percentage, ETA, wire-byte count or
+whole-invocation total. A counter that does not change only says that rsync reported no new
+transfer progress; scanning and checksumming can continue. If the local rsync rejects the
+capability probe, sync continues normally with an explicit phase-only notice and no counters.
+
+Progress is stderr-only, works with logging disabled, adds no filenames, command arguments
+or environment values, and is not diagnostic history by default. A progress-sink error stops
+progress without changing the command's status. Exact paths in the ordered [sync].preserve
+list are hidden from upload and protected from receiver deletion, so worker-generated state
+remains even when absent locally; ordinary [sync].exclude patterns remain perishable. With
+[sync].git_context enabled, sync also materializes and proves the Git context, exiting 22 if
+the proof fails, so a later rexec run pays no extra cost for it.
 `
 
 const helpPath = `usage: rexec path [-v|-vv]

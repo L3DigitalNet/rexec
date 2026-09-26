@@ -342,7 +342,7 @@ The pipeline is: validate configuration, validate worker compatibility, converge
 | `--shell 'expr'` | Run `expr` through the worker's shell instead of an argv after `--`. |
 | `--pull path` | Copy a worker artifact back after execution (repeatable). `.git` and paths beneath it are always refused. |
 | `--no-wait` | Fail immediately when the workspace lock is held; valid for run, `sync`, and `clean`. |
-| `-v`, `-vv` | Info- and debug-level diagnostics on stderr. |
+| `-v`, `-vv` | Info- and debug-level diagnostics on stderr. For `run` and `sync`, both also show phase progress. |
 | `--version` | Print the rexec version and exit. |
 | `-h`, `--help` | Print the built-in manual on stdout and exit `0`; also valid after a subcommand. |
 
@@ -365,6 +365,16 @@ A failed reachability check (`ssh` never reaching the worker) appends a `— tai
 ### `rexec sync`
 
 Converges the declared tool environment and synchronizes the workspace without executing a command. It takes the normal workspace lock and prints the mirror path and convergence-pass count; `--no-wait` is supported. With `[sync] git_context` enabled, `rexec sync` also materializes and proves the Git context, exiting `22` if the proof fails, so a later `rexec -- <command>` never pays for that materialization itself.
+
+### Verbose progress
+
+Use `rexec -v -- <command>` (or `-vv`) to see progress for a remote command, and `rexec sync -v` (or `-vv`) to see it for synchronization alone. Progress is newline-delimited stderr output: it emits a begin and end record for each phase and, while a phase is active, at most one coalesced snapshot every five seconds. The records use fixed phase, pass, and elapsed fields. Transfer snapshots also report `processed_bytes`, the cumulative reconstructed or processed rsync bytes within that pass, and `since_progress`, the time since rsync last reported transfer progress.
+
+The phase field distinguishes compatibility checks, tool convergence, workspace-lock waiting, worker-worktree exclusion, mirror transfer, synchronization verification and recovery, Git-context proof, the boundary before command execution, and artifact pull. The command boundary is `command-execution-starting`: it says rexec is about to attempt the wrapper, not that the requested command started. The reporter stays silent while the wrapped command runs, so the absence of timer records does not establish a healthy, stalled, started, or completed command.
+
+`processed_bytes` is not a percentage, an estimate, wire traffic, or a total for the whole invocation. An unchanged counter only means that no new transfer progress was observed; rsync can still be scanning or checksumming. If the local rsync rejects the capability probe, rexec says so explicitly and continues synchronization normally with phase-only progress and no transfer counters.
+
+Progress works when repository logging is disabled. It is written only to stderr and is not added to diagnostic history by default. Progress records do not add filenames, command arguments, or environment values; ordinary verbose diagnostics remain separate and can include paths. If a stderr consumer stops reading, normal pipe backpressure can delay the process. A progress-sink error disables further progress without changing the requested command's exit status. `rexec status` remains a local view of the workspace-lock holder, not a live transfer monitor.
 
 ### `rexec path`
 
