@@ -1,16 +1,60 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/L3DigitalNet/rexec/internal/config"
+	"github.com/L3DigitalNet/rexec/internal/lock"
 	"github.com/L3DigitalNet/rexec/internal/runlog"
 )
+
+func TestReviewRecorderPersistsEffectiveArgvCount(t *testing.T) {
+	root := t.TempDir()
+	r := newRecorderIn(recorderEnv{repoRoot: root, logging: config.RootDefaults().Logging, level: slog.LevelWarn}, runlog.Record{Mode: runlog.ModeRemote})
+	defer r.close()
+	r.observeCommand([]string{"/usr/bin/go", "test", "-p", "24", "./..."})
+	r.finish(0, nil)
+	data, err := os.ReadFile(filepath.Join(root, runlog.DirName, runlog.HistoryName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec runlog.Record
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"go", "<4 arguments redacted>"}; !slices.Equal(rec.Argv, want) {
+		t.Fatalf("persisted effective argv = %q, want %q", rec.Argv, want)
+	}
+}
+
+func TestReviewHolderDoesNotPersistCallerNumericMarker(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "workspace.lock")
+	holder := lock.NewHolder("review", "run", "argv", runlog.SafeArgv([]string{"true", "<123456 arguments redacted>"}))
+	held, err := lock.AcquireNotify(context.Background(), path, false, holder, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := held.Release(); err != nil {
+			t.Error(err)
+		}
+	}()
+	data, err := os.ReadFile(path + holderSidecarSuffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "123456") || !strings.Contains(string(data), "1 arguments redacted") {
+		t.Fatalf("holder = %s, want derived argument count without caller marker", data)
+	}
+}
 
 // These tests use the package's isolated repository/fake transport harness;
 // they never contact a configured worker or retain genuine credential material.
