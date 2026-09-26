@@ -141,8 +141,7 @@ type Record struct {
 	// WorkspaceID is the stable per-checkout identifier (see internal/workspace).
 	WorkspaceID string `json:"workspace_id"`
 
-	// Host is the configured ssh alias. It is empty for a --local run, which
-	// never selects a host.
+	// Host is the configured SSH alias.
 	Host string `json:"host"`
 
 	// Mode identifies an execution location or management subcommand.
