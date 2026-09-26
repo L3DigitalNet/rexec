@@ -364,9 +364,10 @@ func TestHelpDocumentsDurableToolHealth(t *testing.T) {
 	if !strings.Contains(tools, "requires both that receipt and a healthy,\nself-contained contribution") {
 		t.Error("tools help makes receipt presence sufficient without contribution health")
 	}
-	if !strings.Contains(helpDoctor, "A broken contribution is [fail], never active") ||
-		!strings.Contains(helpDoctor, "doctor is read-only") {
-		t.Error("doctor help does not fail broken contributions without promising repair")
+	if !strings.Contains(helpDoctor, "Doctor reports repair attempts for rejected existing identities") ||
+		!strings.Contains(helpDoctor, "Missing tools remain absent") ||
+		!strings.Contains(helpDoctor, "Failed repair makes the") {
+		t.Error("doctor help does not state repair scope and failed-repair readiness")
 	}
 }
 

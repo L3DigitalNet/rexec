@@ -29,8 +29,8 @@ import (
 //
 // The negative controls are the point of most of these tests: a remedy that
 // would create a file if it were ever executed, a live-owned residue directory
-// that must survive reclamation, a doctor run that must issue no mutation at
-// all, and a worker below the capacity floor that must not reach apt.
+// that must survive reclamation, missing tools that doctor must not install,
+// and a worker below the capacity floor that must not reach apt.
 
 // debianWorker points the fake host's /etc/os-release at Debian, which is the
 // only family schema 1 declares packages for.
@@ -359,9 +359,8 @@ func TestDoctorReportsAUserConfigurationAsPresentButInactive(t *testing.T) {
 	}
 }
 
-// AW-002: doctor performs applicable checks without installing, upgrading,
-// cleaning, or executing anything.
-func TestDoctorMutatesNothing(t *testing.T) {
+// Missing tools and unrelated package or residue drift do not authorize repair.
+func TestDoctorMissingToolsMutatesNothing(t *testing.T) {
 	p := newInproc(t)
 	p.rootConfig(t, "\n[tools]\ngo = \"1.26.5\"\n\n[provision.debian]\npackages = [\"cmake\"]\n")
 	w := installFakeWorker(t)
@@ -381,6 +380,83 @@ func TestDoctorMutatesNothing(t *testing.T) {
 	}
 	if _, err := os.Stat(orphan); err != nil {
 		t.Errorf("doctor removed inactive residue: %v", err)
+	}
+}
+
+func TestDoctorRepairsRejectedToolsAndKeepsMissingToolsAbsent(t *testing.T) {
+	for _, tc := range []struct {
+		name                                    string
+		args                                    []string
+		failRepair, missing, warm, incompatible bool
+		wantCode, wantInstalls                  int
+	}{
+		{name: "damaged", args: []string{"doctor"}, wantInstalls: 1},
+		{name: "missing_sibling", args: []string{"doctor"}, missing: true, wantCode: statusClientOrCancelled, wantInstalls: 1},
+		{name: "failed_repair", args: []string{"doctor"}, failRepair: true, wantCode: statusClientOrCancelled},
+		{name: "warm", args: []string{"doctor"}, warm: true},
+		{name: "setup_check", args: []string{"setup", "--check"}, wantCode: statusCheckDrift},
+		{name: "incompatible", args: []string{"doctor"}, incompatible: true, wantCode: statusClientOrCancelled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newInproc(t)
+			tools := "\n[tools]\ngo = \"1.26.5\"\n"
+			if tc.missing {
+				tools += "node = \"22.0.0\"\n"
+			}
+			p.rootConfig(t, tools)
+			w := installFakeWorker(t)
+			workerDirs(t, w)
+			baselineDebianWorker(t)
+			rc, err := newRunContext()
+			if err != nil {
+				t.Fatal(err)
+			}
+			view, err := rc.openWorker(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, err := rc.toolRequest(view)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range req.Identities {
+				if id.Name == "go" {
+					w.receipts[id.Digest()] = "bm90LWpzb24="
+				}
+			}
+			if tc.warm {
+				if _, err := rc.converger(view).Converge(context.Background(), req); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := w.coldInstalls()
+			w.ops = nil
+			w.abortConverge = tc.failRepair
+			if tc.incompatible {
+				w.compatOverrides = map[string]string{"mise_version": "2020.1.1"}
+			}
+			code := run(tc.args)
+			stdout, stderr := p.output()
+			if code != tc.wantCode {
+				t.Errorf("run(%v) = %d, want %d\n%s\n%s", tc.args, code, tc.wantCode, stdout, stderr)
+			}
+			if got := w.coldInstalls() - before; got != tc.wantInstalls {
+				t.Errorf("run(%v) installs = %d, want %d", tc.args, got, tc.wantInstalls)
+			}
+			if tc.name == "damaged" || tc.missing {
+				for _, want := range []string{"repairing declared tool", "declared tool repair succeeded"} {
+					if !strings.Contains(stdout, want) {
+						t.Errorf("doctor output = %q, want %q", stdout, want)
+					}
+				}
+			}
+			if tc.failRepair && !strings.Contains(stdout, "declared tool repair failed") {
+				t.Errorf("doctor output = %q, want failed repair report", stdout)
+			}
+			if (tc.warm || tc.incompatible || tc.name == "setup_check") && w.sawOp("converge") {
+				t.Errorf("run(%v) attempted forbidden convergence", tc.args)
+			}
+		})
 	}
 }
 
