@@ -550,6 +550,40 @@ func (c *Client) ResolveUnderRoot(ctx context.Context, root, target string) (str
 	return resolved, nil
 }
 
+// ArtifactIsDirUnderRoot reports whether a contained, existing artifact is a
+// directory. Pull uses this with ResolveUnderRoot's canonical source when a
+// symlink changes the basename and rsync needs an exact destination name.
+func (c *Client) ArtifactIsDirUnderRoot(ctx context.Context, root, target string) (bool, error) {
+	// Keep the root-relative request: a canonical absolute source may be
+	// lexically outside an aliased root before ResolveUnderRoot resolves it.
+	resolved, err := c.ResolveUnderRoot(ctx, root, target)
+	if err != nil {
+		return false, err
+	}
+	var stdout, stderr strings.Builder
+	code, err := c.RunControl(ctx, "artifact-type", Command{
+		Argv:   []string{"sh", "-c", `if [ -d "$1" ]; then printf 'directory\n'; elif [ -e "$1" ]; then printf 'file\n'; else exit 1; fi`, "rexec-artifact-type", resolved},
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if err != nil {
+		return false, err
+	}
+	if code != 0 {
+		return false, &Error{Kind: RemoteExit, Op: "artifact-type", Host: c.Host,
+			Err: fmt.Errorf("remote command exited %d%s", code, detail(stderr.String()))}
+	}
+	switch stdout.String() {
+	case "directory\n":
+		return true, nil
+	case "file\n":
+		return false, nil
+	default:
+		return false, &Error{Kind: ControlFailure, Op: "artifact-type", Host: c.Host,
+			Err: errors.New("remote artifact type resolver returned an invalid type")}
+	}
+}
+
 const resolveUnderRootScript = `root=$(realpath -e -- "$1") || exit 1
 target=$(realpath -e -- "$2") || exit 1
 case "$target" in

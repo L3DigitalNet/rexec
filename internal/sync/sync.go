@@ -219,6 +219,11 @@ type Syncer struct {
 	// perform the equivalent check directly on the local filesystem.
 	ResolveRemotePath ResolveRemotePathFunc
 
+	// RemoteArtifactIsDir classifies the same root-relative artifact when its
+	// canonical basename differs from the requested destination name. It must
+	// reject missing paths and paths outside root, matching ResolveRemotePath.
+	RemoteArtifactIsDir func(ctx context.Context, root, relative string) (bool, error)
+
 	// RemoveRemote deletes root-relative paths from the mirror, in one round
 	// trip, on behalf of the nested-worktree purge and the divergence recovery
 	// (see mirror.go). root is the remote worktree and rels are validated,

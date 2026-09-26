@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	osexec "os/exec"
 	"path"
 	"path/filepath"
 	"slices"
@@ -14,6 +15,131 @@ import (
 	"github.com/L3DigitalNet/rexec/internal/exec"
 	"github.com/L3DigitalNet/rexec/internal/safety"
 )
+
+func TestReviewArtifactCanonicalBasename(t *testing.T) {
+	for _, directory := range []bool{false, true} {
+		t.Run(fmt.Sprintf("directory=%t", directory), func(t *testing.T) {
+			if _, err := osexec.LookPath(DefaultRsyncPath); err != nil {
+				t.Fatalf("rsync required for destination regression: %v", err)
+			}
+			local, remote := t.TempDir(), t.TempDir()
+			canonical := filepath.Join(remote, "build", "versioned")
+			if directory {
+				writeFile(t, filepath.Join(canonical, "payload.txt"), "artifact bytes")
+			} else {
+				writeFile(t, canonical, "artifact bytes")
+			}
+			if err := os.Symlink(canonical, filepath.Join(remote, "latest")); err != nil {
+				t.Fatal(err)
+			}
+			s := &Syncer{LocalRoot: local, RemoteWorktree: remote}
+			for iteration := range 2 {
+				if directory && iteration == 1 {
+					writeFile(t, filepath.Join(local, "latest", "local-only.txt"), "keep")
+				}
+				if err := s.Pull(t.Context(), []string{"latest"}, ""); err != nil {
+					t.Fatalf("Pull(latest): %v", err)
+				}
+				payload := filepath.Join(local, "latest")
+				if directory {
+					payload = filepath.Join(payload, "payload.txt")
+				}
+				got, err := os.ReadFile(payload)
+				if err != nil || string(got) != "artifact bytes" {
+					t.Fatalf("Pull(latest) payload = %q, error = %v, want artifact bytes at %s", got, err, payload)
+				}
+				if directory && iteration == 1 {
+					got, err := os.ReadFile(filepath.Join(local, "latest", "local-only.txt"))
+					if err != nil || string(got) != "keep" {
+						t.Errorf("Pull(latest) local-only payload = %q, error = %v, want keep", got, err)
+					}
+				}
+			}
+			if _, err := os.Lstat(filepath.Join(local, "versioned")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("Pull(latest) canonical basename exists, stat error = %v, want absent", err)
+			}
+		})
+	}
+}
+
+func TestPullRenamedRemoteArtifact(t *testing.T) {
+	for _, directory := range []bool{false, true} {
+		t.Run(fmt.Sprintf("directory=%t", directory), func(t *testing.T) {
+			f := &fakeRunner{passes: []pass{{code: 23}}}
+			s, local := newPullSyncer(t, f)
+			s.ResolveRemotePath = func(context.Context, string, string) (string, error) {
+				return "/srv/rexec/wt/versioned", nil
+			}
+			s.RemoteArtifactIsDir = func(_ context.Context, root, relative string) (bool, error) {
+				if root != s.RemoteWorktree || relative != "latest" {
+					t.Fatalf("artifact type inputs = (%q, %q), want worktree and requested relative path", root, relative)
+				}
+				return directory, nil
+			}
+			if err := s.Pull(t.Context(), []string{"latest"}, ""); err == nil {
+				t.Fatal("Pull(latest) with partial transfer = nil, want error")
+			}
+			argv := f.calls[0]
+			wantSource, wantDest := "worker:/srv/rexec/wt/versioned", filepath.Join(local, "latest")
+			if directory {
+				wantSource += "/"
+				wantDest += "/"
+			}
+			if got := argv[len(argv)-2:]; !slices.Equal(got, []string{wantSource, wantDest}) {
+				t.Errorf("Pull(latest) operands = %q, want %q", got, []string{wantSource, wantDest})
+			}
+			if slices.Contains(argv, "--delete") {
+				t.Errorf("Pull(latest) argv = %q, want no deletion", argv)
+			}
+		})
+	}
+}
+
+func TestPullRenamedFileRejectsDirectoryDestination(t *testing.T) {
+	f := &fakeRunner{}
+	s, local := newPullSyncer(t, f)
+	s.ResolveRemotePath = func(context.Context, string, string) (string, error) {
+		return "/srv/rexec/wt/versioned", nil
+	}
+	s.RemoteArtifactIsDir = func(context.Context, string, string) (bool, error) {
+		return false, nil
+	}
+	if err := os.Mkdir(filepath.Join(local, "latest"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Pull(t.Context(), []string{"latest"}, ""); err == nil || len(f.calls) != 0 {
+		t.Errorf("Pull(latest file into directory) = %v, rsync calls = %d, want error and zero calls", err, len(f.calls))
+	}
+}
+
+func TestReviewArtifactOrdinaryDestinations(t *testing.T) {
+	if _, err := osexec.LookPath(DefaultRsyncPath); err != nil {
+		t.Fatalf("rsync required for destination mapping: %v", err)
+	}
+	local, remote := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(remote, "out", "file.txt"), "file bytes")
+	writeFile(t, filepath.Join(remote, "dist", "nested", "file.txt"), "directory bytes")
+	writeFile(t, filepath.Join(local, "dist", "local-only.txt"), "local bytes")
+	s := &Syncer{LocalRoot: filepath.Join(local, "ignored"), RemoteWorktree: remote}
+	for range 2 {
+		if err := s.Pull(t.Context(), []string{"out/file.txt/", "dist/"}, local); err != nil {
+			t.Fatalf("Pull(out/file.txt/, dist/, explicit root): %v", err)
+		}
+	}
+	for relative, want := range map[string]string{
+		"out/file.txt":         "file bytes",
+		"dist/nested/file.txt": "directory bytes",
+		"dist/local-only.txt":  "local bytes",
+	} {
+		got, err := os.ReadFile(filepath.Join(local, relative))
+		if err != nil || string(got) != want {
+			t.Errorf("Pull payload %s = %q, error = %v, want %q", relative, got, err, want)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(local, "dist", "dist")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Pull(dist/) nested dist exists, stat error = %v, want absent", err)
+	}
+}
 
 func newPullSyncer(t *testing.T, f *fakeRunner) (*Syncer, string) {
 	t.Helper()

@@ -91,9 +91,26 @@ func (s *Syncer) pullOne(ctx context.Context, requested, destRoot string) error 
 		return err
 	}
 
-	// rsync is handed the parent directory, not the target itself; see
-	// BuildPullArgs for why that is the only file/directory-agnostic form.
-	argv := BuildPullArgs(s.rsyncPath(), source, withTrailingSlash(parent), s.RemoteShell)
+	destination := withTrailingSlash(parent)
+	if path.Base(sourcePath) != path.Base(rel) {
+		// A canonicalized symlink can change the basename. The parent-only
+		// pairing would then silently write the canonical name instead of the
+		// requested name, so this case needs an exact, type-aware destination.
+		isDir, typeErr := s.pullSourceIsDir(ctx, rel, sourcePath)
+		if typeErr != nil {
+			return typeErr
+		}
+		destination = localTarget
+		if isDir {
+			source = withTrailingSlash(source)
+			destination = withTrailingSlash(localTarget)
+		} else if info, statErr := os.Lstat(localTarget); statErr == nil && info.IsDir() {
+			return fmt.Errorf("artifact file destination %s is a directory", localTarget)
+		} else if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+			return fmt.Errorf("inspect artifact file destination %s: %w", localTarget, statErr)
+		}
+	}
+	argv := BuildPullArgs(s.rsyncPath(), source, destination, s.RemoteShell)
 	_, code, err := s.runProgress(ctx, exec.Cmd{Argv: argv, Stderr: s.Stderr}, "artifact-pull")
 	if err != nil {
 		return err
@@ -104,6 +121,20 @@ func (s *Syncer) pullOne(ctx context.Context, requested, destRoot string) error 
 		return &RsyncError{Argv: argv, Code: code}
 	}
 	return nil
+}
+
+func (s *Syncer) pullSourceIsDir(ctx context.Context, relative, canonical string) (bool, error) {
+	if s.Host != "" {
+		if s.RemoteArtifactIsDir == nil {
+			return false, errors.New("remote artifact type resolver is required for renamed pulls")
+		}
+		return s.RemoteArtifactIsDir(ctx, s.RemoteWorktree, relative)
+	}
+	info, err := os.Stat(canonical)
+	if err != nil {
+		return false, fmt.Errorf("inspect artifact %s: %w", canonical, err)
+	}
+	return info.IsDir(), nil
 }
 
 func (s *Syncer) resolvePullSource(ctx context.Context, rel string) (string, error) {

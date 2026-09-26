@@ -288,6 +288,40 @@ func TestRemoveUnderRootMissingPathSemantics(t *testing.T) {
 	}
 }
 
+func TestArtifactIsDirUnderRoot(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "directory"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "file"), []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client := testClient(shRunner{})
+	rootAlias := filepath.Join(t.TempDir(), "root-alias")
+	if err := os.Symlink(root, rootAlias); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := client.ArtifactIsDirUnderRoot(t.Context(), rootAlias, "directory"); err != nil || !got {
+		t.Errorf("ArtifactIsDirUnderRoot(aliased root, directory) = (%t, %v), want (true, nil)", got, err)
+	}
+	for relative, want := range map[string]bool{"directory": true, "file": false} {
+		got, err := client.ArtifactIsDirUnderRoot(t.Context(), root, filepath.Join(root, relative))
+		if err != nil || got != want {
+			t.Errorf("ArtifactIsDirUnderRoot(%s) = (%t, %v), want (%t, nil)", relative, got, err, want)
+		}
+	}
+	if _, err := client.ArtifactIsDirUnderRoot(t.Context(), root, filepath.Join(root, "missing")); KindOf(err) != RemoteExit {
+		t.Errorf("ArtifactIsDirUnderRoot(missing) error = %v, want RemoteExit", err)
+	}
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "outside")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ArtifactIsDirUnderRoot(t.Context(), root, filepath.Join(root, "outside")); KindOf(err) != RemoteExit {
+		t.Errorf("ArtifactIsDirUnderRoot(outside) error = %v, want RemoteExit", err)
+	}
+}
+
 func TestResolveUnderRootUsesCanonicalContainment(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no POSIX shell available")
