@@ -7,8 +7,9 @@
 - The installed Linux asset and `bin/rexec` both hash to `853aebc1517a1b6670174464eaee5505277e55d5ff2d009b305bedb419eb2631`.
 - The installed v0.8.0 client and `doctor` pass. Released #21 cleanup JSON and named-reclaim acceptance pass, as do web setup and legacy tooling 5.29.0.
 - v0.8.0 ships #21 structured cleanup and guarded named reclaim, #22 additive Debian packages, and #23 immutable Git-sourced `pipx` receipts.
-- Full gates passed: cold/warm/corruption repair, 179 unit tests, 309 end-to-end checks, and production audit zero.
-- GitHub #21, #22, and #23 are resolved by v0.8.0; closure receipts are being recorded.
+- Rexec's Go, race, vulnerability, and specification gates passed; live Git cold/warm/corruption repair passed.
+- The web consumer passed 179 unit tests, 309 browser checks, and its production dependency audit with zero findings.
+- GitHub #21, #22, and #23 are closed with v0.8.0 release and deployment evidence.
 - The `SV-APX-FULLONLY` specification finding is resolved by moving standard-profile content to §18.2.1.
 - Sample-config helper PR #96 remains in its final documentation gates.
 - Repository and module renamed 2026-09-02: `L3DigitalNet/remote-execution` -> `L3DigitalNet/rexec`, module path `github.com/L3DigitalNet/rexec` (`rev-108`, 82 files).
@@ -21,7 +22,6 @@
 - Remediation removed the abandoned pre-v0.2 storage roots (`~/.local/state/rexec` 1.6 GiB/22 workspaces/125558 files, `~/.cache/rexec` 64 MiB).
   - Also removed 199 positively-attributed orphaned workspaces; `/srv/rexec/store-v1` (987 MiB) was deliberately kept.
   - Detail: `docs/handoff/bugs/014-orphaned-worktree-workspaces-outran-reclaim.md`.
-- `rexec` v0.7.1 is released and deployed 2026-09-02: identity/packaging patch (module path fix), no behavior change; evidence is under `docs/evidence/rexec-v0.7.1/`.
 - `rexec` v0.7.0 is released and deployed 2026-09-02; evidence is under `docs/evidence/rexec-v0.7.0/`.
 - v0.7.0 closes GitHub #18 (contained contribution archive), #19 (exact preserve rules), and #20 (compact worker scratch).
 - Signed tag `v0.7.0` points to `rev-002`; self-hosted Release run 33590754032 published the verified assets.

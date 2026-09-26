@@ -28,10 +28,6 @@ Recommendations 1-5, 7, 8 (version-alias and history reader), 9-12, plus follow-
 
 - Operator reclaim-cadence item retired 2026-09-01: v0.6.0 (#16 dedup) ends the storage growth this stopgap covered; `reclaim` remains for idle cleanup only.
 
-### From v0.6.0 (GitHub #16, #17), released and deployed 2026-09-01
-
-- Worker hygiene: golangci-lint's shared cache can replay another workspace's findings into a rexec Go gate; `cache clean` on the worker clears it.
-
 ### External follow-through
 
 - Sample-config helper PR #96 remains in final documentation gates; merge its teardown integration, JSON consumption, and durable record correction when green.
