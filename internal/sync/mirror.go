@@ -121,8 +121,9 @@ const undeletableMarker = "delete non-empty directory: "
 // tracked file whose *name* contains the phrase would otherwise be reported as
 // an itemize entry and hand recovery a path the developer still wants.
 //
-// Everything after the marker is the path, byte for byte: the marker's own
-// trailing space is the protocol separator and the only whitespace stripped.
+// Everything after the marker is the displayed path, decoded from rsync's
+// byte escapes. The marker's trailing space is the protocol separator and
+// the only whitespace stripped.
 // Trimming further was a defect — a leading or trailing space is a legal
 // filename byte, so a refusal for " dir" or "dir " would have been answered by
 // removing the unrelated "dir" instead.
@@ -138,7 +139,7 @@ func UndeletablePaths(out string) []string {
 			continue
 		}
 		if rel != "" {
-			paths = append(paths, rel)
+			paths = append(paths, decodeRsyncPath(rel))
 		}
 	}
 	return paths

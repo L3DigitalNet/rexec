@@ -240,7 +240,7 @@ func TestProgressParserUnexpectedCRRecords(t *testing.T) {
 			if out != want {
 				t.Fatalf("evidence differs for diagnostic length %d: got length %d, want %d", len(diagnostic), len(out), len(want))
 			}
-			if CountItemizedChanges(out) != 1 || !slices.Equal(ItemizedPaths(out), []string{"canary\\#015name"}) {
+			if CountItemizedChanges(out) != 1 || !slices.Equal(ItemizedPaths(out), []string{"canary\rname"}) {
 				t.Fatalf("itemized evidence lost: %q", out)
 			}
 		})

@@ -483,10 +483,11 @@ func (s *Syncer) Converge(ctx context.Context) (int, error) {
 		lastSnap = s.snapshotLocal(last.paths, last.deleting)
 
 		// The pass right after a recovery re-transfers whatever was removed, so
-		// its report describes rexec's own repair rather than a mirror that will
-		// not converge. Comparing it against the pre-recovery pass would
-		// diagnose the repair as the defect.
-		var held []string
+		// its itemized report describes rexec's own repair rather than a mirror
+		// that will not converge. Comparing it against the pre-recovery pass would
+		// diagnose the repair as the defect. Undeletable reports still identify
+		// divergence independently of those retransfers.
+		held := last.undeletable
 		if skipCompare {
 			skipCompare = false
 		} else {
@@ -537,7 +538,10 @@ func (s *Syncer) Converge(ctx context.Context) (int, error) {
 			skipCompare = true
 			continue
 		}
-		if !last.changed {
+		if len(last.undeletable) > 0 && !s.canRepairMirror() {
+			return passes, &MirrorError{Passes: itemized, Paths: dedupePaths(diverged, held)}
+		}
+		if !last.changed && len(last.undeletable) == 0 {
 			return passes, nil
 		}
 		diverged = dedupePaths(diverged, held)
@@ -683,7 +687,8 @@ func CountItemizedChanges(out string) int {
 // An entry is a flag field, one separator space, and the root-relative path:
 // ">f.st...... src/main.go", "*deleting   src/old.go". [itemizeEntry] owns the
 // split; paths keep every byte after the separator, including leading, trailing
-// and interior spaces, which rsync does not escape here.
+// and interior spaces, which rsync does not escape here. Display byte escapes
+// are decoded once so local probing and recovery use the filesystem name.
 //
 // Lines with no path at all are skipped rather than reported as an empty path:
 // they would name nothing excludable, and the count for the same report still
@@ -763,14 +768,14 @@ func itemizeEntry(line string) (field, path string, ok bool) {
 	if len(line) > itemizeFieldWidth+1 && line[itemizeFieldWidth] == ' ' {
 		candidate := strings.TrimRight(line[:itemizeFieldWidth], " ")
 		if !strings.Contains(candidate, " ") && isItemizeField(candidate) {
-			return candidate, line[itemizeFieldWidth+1:], true
+			return candidate, decodeRsyncPath(line[itemizeFieldWidth+1:]), true
 		}
 	}
 	candidate, rest, cut := strings.Cut(line, " ")
 	if !cut || rest == "" || strings.HasPrefix(rest, " ") || !isItemizeField(candidate) {
 		return "", "", false
 	}
-	return candidate, rest, true
+	return candidate, decodeRsyncPath(rest), true
 }
 
 // itemizeFieldWidth is the width rsync pads the --itemize-changes flag field to
@@ -857,4 +862,23 @@ func withTrailingSlash(p string) string {
 		return p
 	}
 	return p + "/"
+}
+
+// decodeRsyncPath reverses rsync's display-only \#ooo byte escapes. Decode
+// once: a literal escape-looking filename has its backslash escaped itself,
+// and recursively decoding it would identify a different filesystem entry.
+func decodeRsyncPath(display string) string {
+	var decoded strings.Builder
+	for i := 0; i < len(display); i++ {
+		if display[i] == '\\' && i+4 < len(display) && display[i+1] == '#' &&
+			display[i+2] >= '0' && display[i+2] <= '3' &&
+			display[i+3] >= '0' && display[i+3] <= '7' &&
+			display[i+4] >= '0' && display[i+4] <= '7' {
+			decoded.WriteByte((display[i+2]-'0')*64 + (display[i+3]-'0')*8 + display[i+4] - '0')
+			i += 4
+			continue
+		}
+		decoded.WriteByte(display[i])
+	}
+	return decoded.String()
 }
