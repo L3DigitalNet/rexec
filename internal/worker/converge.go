@@ -279,6 +279,17 @@ func (c *Converger) warmDetailed(ctx context.Context, req Request) (map[string]R
 // while multiplying the channels that can be lost mid-transaction (FR-006,
 // D-004).
 func (c *Converger) Converge(ctx context.Context, req Request) (Result, error) {
+	return c.converge(ctx, req, false)
+}
+
+// Repair repairs rejected existing identities through the same locked
+// transactions as Converge. Absent identities are omitted from the result and
+// never installed; the complete request retains Git runtime dependency context.
+func (c *Converger) Repair(ctx context.Context, req Request) (Result, error) {
+	return c.converge(ctx, req, true)
+}
+
+func (c *Converger) converge(ctx context.Context, req Request, repairOnly bool) (Result, error) {
 	result := Result{Schema: ResultSchema, RequestID: req.RequestID}
 	warm, rejected, snapshots, err := c.warmDetailed(ctx, req)
 	if err != nil {
@@ -291,6 +302,12 @@ func (c *Converger) Converge(ctx context.Context, req Request) (Result, error) {
 		for staleRetries := 0; ; staleRetries++ {
 			if receipt, ok := warm[digest]; ok {
 				result.Entries = append(result.Entries, c.entryFor(id, receipt, StatusWarm))
+				break
+			}
+			// A stale repair snapshot may become absent on the retry. Keep the
+			// repair boundary on every fresh observation, never install a missing
+			// identity just because its earlier receipt was damaged.
+			if repairOnly && rejected[digest] == "" {
 				break
 			}
 			receipt, wasWarm, coldErr := c.cold(ctx, req, id, rejected[digest] != "", snapshots[digest])

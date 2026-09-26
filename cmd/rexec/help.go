@@ -361,9 +361,9 @@ carries git metadata, which it does only when [sync] git_context is enabled.
 
 The report ends in "ready" and exit 0, or "not ready" and a non-zero exit. A [warn] line
 is advisory capacity guidance — low free space or workspaces holding a large share of the
-worker volume — and leaves both the verdict and the exit status alone. Nothing here
-mutates anything, on either machine. A failed ssh or baseline check skips the checks that
-depend on it rather than reporting each of them as a separate failure.
+worker volume — and leaves both the verdict and the exit status alone. Doctor repairs
+damaged existing declared tools after baseline validation. A failed ssh or baseline check
+skips the checks that depend on it rather than reporting each as a separate failure.
 
 Each name in [project] executables is resolved with "command -v" on the worker, under the
 same PATH a command would run with. rexec never installs one: the list states what the
@@ -371,8 +371,10 @@ worker must already provide, so a missing name is reported with the places that 
 provide it. That check is what turns a mid-run exit 127 into a "not ready" verdict.
 
 A declared tool is [ok] only when its receipt and self-contained contribution are both
-healthy. A broken contribution is [fail], never active, and makes the report "not ready";
-doctor is read-only and leaves repair to rexec setup.
+healthy. Doctor reports repair attempts for rejected existing identities, repairs them
+under the worker-wide lock, and checks fresh health afterwards. Failed repair makes the
+report "not ready". Missing tools remain absent; use rexec setup to install them.
+Doctor does not install or upgrade Debian packages, or reclaim unrelated residue.
 
 When [provision.debian] packages is left at the compiled worker baseline and the worker is
 not Debian, the package check is skipped rather than failed: the baseline is rexec's own
@@ -826,9 +828,9 @@ invocation on any repository that declares the same healthy identity reuses thos
 without taking the worker's mutation lock. Changing any field of a declaration is a
 different identity and therefore different bytes: nothing is ever installed over anything.
 
-rexec setup converges the same environment ahead of time. setup --check and rexec doctor
-perform the same health decision without mutation and report a broken contribution as
-drift or not ready; ordinary setup repairs it under the worker-wide lock.
+rexec setup converges the same environment ahead of time. setup --check reports unhealthy
+tools as drift without mutation. Doctor repairs damaged existing declared tools under the
+worker-wide lock, then checks fresh health; missing tools still require rexec setup.
 `, config.MiseVersion, strings.Join(config.CoreTools(), ", "), strings.Join(qualifiedBackendNames, ", "))
 }
 

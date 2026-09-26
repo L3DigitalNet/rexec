@@ -31,10 +31,10 @@ import (
 // Four ownership rules govern everything below, and each is a requirement
 // rather than a style choice:
 //
-//  1. Only `setup` and `setup --upgrade` may change Debian packages. `doctor`,
-//     `setup --check`, `config show`, `path` and every ordinary run are
-//     read-only: nothing outside [setupApply] builds a privileged command, and
-//     nothing outside it creates, removes or installs anything.
+//  1. Only `setup` and `setup --upgrade` may change Debian packages; nothing
+//     outside [setupApply] builds a privileged package command. Doctor repairs
+//     damaged declared tools through the shared convergence transaction, while
+//     `setup --check`, `config show` and `path` remain read-only.
 //  2. The worker owns its roots. Every worker path here comes from the
 //     compatibility record; the client contributes validated workspace and
 //     invocation identities, rendered only as contained fixed-alphabet
@@ -1500,12 +1500,12 @@ func (c *checklist) skip(format string, a ...any) {
 	c.write("[skip] %s\n", fmt.Sprintf(format, a...))
 }
 
-// cmdDoctorTarget runs the read-only readiness checklist.
+// cmdDoctorTarget runs the readiness checklist and repairs damaged declared tools.
 //
 // It degrades rather than aborts: a failed check still lets the remaining
 // independent checks run, and a check whose prerequisites are missing is
 // reported as skipped, so the report always explains why the later answers are
-// absent. Nothing here mutates anything at all (AW-002).
+// absent. Tool repairs start only after baseline compatibility is established.
 func cmdDoctorTarget(ctx context.Context, inv targetInvocation) (int, error) {
 	c := &checklist{out: os.Stdout}
 	rc, cfgErr := newRunContext()
@@ -1667,9 +1667,9 @@ func doctorStorage(ctx context.Context, rc *runContext, c *checklist, view worke
 	}
 }
 
-// doctorTools reports the declared environment from published receipts only.
-// The lookup is the read-only warm path, so it takes no lock and installs
-// nothing (FR-008, NFR-003).
+// doctorTools checks published receipts, repairs rejected existing identities
+// through Converger.Repair, then checks fresh warm state. Missing tools remain
+// setup's responsibility; healthy tools retain their lock-free warm path.
 // The returned PATH entries are what a command would actually run under, and
 // feed doctorExecutables: a [tools]-provided executable is on PATH only after
 // activation prepends the store, so probing without them would report a
@@ -1686,10 +1686,38 @@ func doctorTools(ctx context.Context, rc *runContext, c *checklist, view workerV
 		c.fail("declared tools: %v", err)
 		return nil
 	}
-	found, _, err := rc.converger(view).Warm(ctx, req)
+	converger := rc.converger(view)
+	found, rejected, err := converger.Warm(ctx, req)
 	if err != nil {
 		c.fail("declared tools: %v", err)
 		return nil
+	}
+	if len(rejected) > 0 {
+		for _, id := range req.Identities {
+			if reason, ok := rejected[id.Digest()]; ok {
+				c.warn("repairing declared tool %s (%s)", id.Canonical(), reason)
+			}
+		}
+		if _, repairErr := converger.Repair(ctx, req); repairErr != nil {
+			c.fail("declared tool repair failed: %v", repairErr)
+		}
+		// A transaction result alone is not readiness evidence: another caller
+		// may have changed the store before the executable checks use its PATH.
+		found, _, err = converger.Warm(ctx, req)
+		if err != nil {
+			c.fail("declared tools after repair: %v", err)
+			return nil
+		}
+		for _, id := range req.Identities {
+			if _, wasRejected := rejected[id.Digest()]; !wasRejected {
+				continue
+			}
+			if _, healthy := found[id.Digest()]; healthy {
+				c.ok("declared tool repair succeeded: %s", id.Canonical())
+			} else {
+				c.fail("declared tool repair failed: %s is not healthy", id.Canonical())
+			}
+		}
 	}
 	var missing []string
 	for _, id := range req.Identities {
