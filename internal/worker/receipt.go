@@ -3,6 +3,7 @@ package worker
 import (
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"path"
 	"slices"
 	"strings"
@@ -82,6 +83,12 @@ func DecodeReceipt(raw []byte) (Receipt, error) {
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&r); err != nil {
+		return Receipt{}, failf(ReasonReceiptMalformed, "receipt", "", "receipt is not a valid %s document", ReceiptSchema)
+	}
+	// Decode accepts a stream of JSON values; a published receipt must contain
+	// exactly one document so appended data cannot escape integrity validation.
+	var trailing json.RawMessage
+	if err := dec.Decode(&trailing); err != io.EOF {
 		return Receipt{}, failf(ReasonReceiptMalformed, "receipt", "", "receipt is not a valid %s document", ReceiptSchema)
 	}
 	return r, nil

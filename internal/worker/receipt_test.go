@@ -43,7 +43,7 @@ func TestDecodeReceiptRequiresOneCompleteDocument(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
-	for _, tail := range []string{"{}", "null", "garbage"} {
+	for _, tail := range []string{"{}", "null", "[]", "true", "123", `"text"`, "garbage", " \t\r\n{}", " \t\r\ngarbage"} {
 		t.Run(tail, func(t *testing.T) {
 			_, err := DecodeReceipt(append(append([]byte(nil), raw...), tail...))
 			if got := ReasonOf(err); got != ReasonReceiptMalformed {
