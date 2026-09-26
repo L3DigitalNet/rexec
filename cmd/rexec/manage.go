@@ -386,18 +386,20 @@ func cmdPathTarget(ctx context.Context, _ targetInvocation) (int, error) {
 // mirror without running a requested command (AW-003).
 func cmdSyncTarget(ctx context.Context, inv targetInvocation) (int, error) {
 	return runManaged(ctx, inv, runlog.ModeSync, func(ctx context.Context, rc *runContext, rec *runRecorder) (int, error) {
-		rec.enterPhase(phaseCompatibility)
+		rc.progress = newProgressReporter(ctx, os.Stderr, inv.opts.verbose || inv.opts.veryVerbose)
+		defer rc.progress.close()
+		rc.enterPhase(rec, phaseCompatibility)
 		view, err := rc.openWorker(ctx)
 		if err != nil {
 			return rc.failWorker(ctx, rec, phaseCompatibility, err)
 		}
 
-		rec.enterPhase(phaseConvergence)
+		rc.enterPhase(rec, phaseConvergence)
 		if _, err := rc.prewarmTools(ctx, view, rec); err != nil {
 			return rc.failWorker(ctx, rec, phaseConvergence, err)
 		}
 
-		rec.enterPhase(phaseLock)
+		rc.enterPhase(rec, phaseLock)
 		release, err := rc.holdWorkspaceLock(ctx, inv, rec, "sync")
 		if err != nil {
 			if cancelled := rc.cancellation(ctx, rec, phaseLock); cancelled != nil {
@@ -418,7 +420,7 @@ func cmdSyncTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		// It precedes EnsureWorkspace because the holder performs the arbitrated
 		// bootstrap itself when the object is absent; EnsureWorkspace stays
 		// after it for the stamp refresh, its mkdir being idempotent by then.
-		rec.enterPhase(phaseLayout)
+		rc.enterPhase(rec, phaseLayout)
 		span, err := rc.acquireSpan(ctx, view.compat.Layout.Workspaces, spanPaths(view))
 		if err != nil {
 			if cancelled := rc.cancellation(ctx, rec, phaseLayout); cancelled != nil {
@@ -443,7 +445,7 @@ func cmdSyncTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		}
 		logNestedWorktrees(syncer)
 
-		rec.enterPhase(phaseSync)
+		rc.enterPhase(rec, phaseSync)
 		start := time.Now()
 		passes, err := syncer.Converge(ctx)
 		rec.observeSync(passes, time.Since(start))
@@ -479,7 +481,7 @@ func cmdSyncTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		// requires; skipping it here would make the first command after a sync
 		// pay for a materialization the sync was supposed to have done.
 		if rc.root.Sync.GitContext {
-			rec.enterPhase(phaseGitContext)
+			rc.enterPhase(rec, phaseGitContext)
 			gitContextStart := time.Now()
 			err := rc.materializeGitContext(ctx, syncer, view.worktree)
 			// Timed on both the success and failure paths, so a sync that

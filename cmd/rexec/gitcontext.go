@@ -137,6 +137,7 @@ func (rc *runContext) materializeGitContext(ctx context.Context, syncer *sync.Sy
 	if err := syncer.PushGitContext(ctx, gc, rc.gitContextReference(ctx, gc, worktree)); err != nil {
 		return err
 	}
+	rc.progress.phase("git-context-proof")
 
 	// Re-reading HEAD after the transfer is the whole point of reading it
 	// twice: objects and refs were captured at the start of the transfer and

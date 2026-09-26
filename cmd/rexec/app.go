@@ -117,7 +117,8 @@ type runContext struct {
 	// reports it or when no source was positive.
 	cpus int
 
-	client *remote.Client
+	client   *remote.Client
+	progress *progressReporter
 }
 
 // newRunContext discovers the repository and loads its root configuration.

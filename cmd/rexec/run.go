@@ -100,7 +100,7 @@ func cmdRunTarget(ctx context.Context, inv targetInvocation) (int, error) {
 		// partially built context precisely so that this path can write one.
 		rec := rc.newRecorder(inv, argv)
 		defer rec.close()
-		rec.enterPhase(phaseConfiguration)
+		rc.enterPhase(rec, phaseConfiguration)
 		code, err := rc.fail(rec, reasonClientConfig, cfgErr)
 		rec.finish(code, err)
 		return code, err
@@ -108,6 +108,8 @@ func cmdRunTarget(ctx context.Context, inv targetInvocation) (int, error) {
 
 	rec := rc.newRecorder(inv, argv)
 	defer rec.close()
+	rc.progress = newProgressReporter(ctx, os.Stderr, inv.opts.verbose || inv.opts.veryVerbose)
+	defer rc.progress.close()
 	// Restated after the recorder attaches, so diagnostics.log opens with the
 	// run's identity even though discovery necessarily preceded it.
 	slog.Debug("run", "host", rc.root.Remote.Host, "workspace_id", rc.workspaceID, "repo_root", rc.ws.Root, "argv", argv)
@@ -120,7 +122,7 @@ func cmdRunTarget(ctx context.Context, inv targetInvocation) (int, error) {
 // lifecycle is cmdRunTarget's body, separated so that every exit path passes
 // through the recorder exactly once.
 func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv []string, rec *runRecorder) (int, error) {
-	rec.enterPhase(phaseCompatibility)
+	rc.enterPhase(rec, phaseCompatibility)
 	transport := newWorkerTransport(rc.client)
 	convergeStart := time.Now()
 	compat, err := worker.Probe(ctx, transport, worker.RequiredBackends(rc.root.Tools))
@@ -129,7 +131,7 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 		return rc.failWorker(ctx, rec, phaseCompatibility, err)
 	}
 
-	rec.enterPhase(phaseConvergence)
+	rc.enterPhase(rec, phaseConvergence)
 	activation, result, err := rc.converge(ctx, transport, compat)
 	rec.observeConverge(time.Since(convergeStart))
 	rec.observeTools(result)
@@ -157,19 +159,19 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 
 	scratch, err := compat.Layout.ScratchPath(rc.workspaceID, rc.invocationID)
 	if err != nil {
-		rec.enterPhase(phaseLayout)
+		rc.enterPhase(rec, phaseLayout)
 		return rc.fail(rec, reasonClientConfig, err)
 	}
 	paths, err := workerPaths(activation, rc.ws.RelDir, scratch)
 	if err != nil {
-		rec.enterPhase(phaseLayout)
+		rc.enterPhase(rec, phaseLayout)
 		return rc.fail(rec, reasonClientConfig, err)
 	}
 
 	// The lock spans synchronization, execution and artifact retrieval, so no
 	// second invocation can move the mirror underneath a running command
 	// (NFR-003).
-	rec.enterPhase(phaseLock)
+	rc.enterPhase(rec, phaseLock)
 	lockFile, err := rc.lockPath()
 	if err != nil {
 		return rc.fail(rec, reasonClientConfig, err)
@@ -216,7 +218,7 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 	//
 	// The holder also bootstraps the workspace under the root arbitration lock,
 	// so it must precede EnsureWorkspace rather than follow it.
-	rec.enterPhase(phaseLayout)
+	rc.enterPhase(rec, phaseLayout)
 	span, err := rc.acquireSpan(ctx, compat.Layout.Workspaces, paths)
 	if err != nil {
 		if cancelled := rc.cancellation(ctx, rec, phaseLayout); cancelled != nil {
@@ -250,7 +252,7 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 	}
 	logNestedWorktrees(syncer)
 
-	rec.enterPhase(phaseSync)
+	rc.enterPhase(rec, phaseSync)
 	syncStart := time.Now()
 	passes, err := syncer.Converge(ctx)
 	rec.observeSync(passes, time.Since(syncStart))
@@ -274,7 +276,7 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 	// start: a gate that reads history must never run against a stale or
 	// foreign repository and report a clean result.
 	if rc.root.Sync.GitContext {
-		rec.enterPhase(phaseGitContext)
+		rc.enterPhase(rec, phaseGitContext)
 		gitContextStart := time.Now()
 		err := rc.materializeGitContext(ctx, syncer, paths.worktree)
 		// Timed on both the success and failure paths, so a run that fails
@@ -455,7 +457,7 @@ func (rc *runContext) execute(
 	slog.Info("executing remotely",
 		"host", rc.root.Remote.Host, "dir", paths.workDir, "jobs", jobs.Count, "tools", len(activation.PathEntries))
 
-	rec.enterPhase(phaseExecute)
+	rc.enterPhase(rec, phaseExecute)
 	execStart := time.Now()
 	// The identity triple the span holder reported, carried to the wrapper on
 	// its stdin so the wrapper can prove it holds the same object this span
@@ -1541,7 +1543,7 @@ func (rc *runContext) pull(
 		return code, nil
 	}
 	slog.Info("pulling artifacts", "paths", inv.opts.pull, "dest", rc.ws.Root)
-	rec.enterPhase(phasePull)
+	rc.enterPhase(rec, phasePull)
 	pullStart := time.Now()
 	// EC-031 requires the retrieval to be aborted AT ONCE when the hold ends
 	// under it, which a check between transfers cannot do: the watcher cancels
@@ -2151,6 +2153,18 @@ func (rc *runContext) newSyncer(worktree string) (*sync.Syncer, error) {
 	syncer.RemoveRemote = rc.client.RemoveManyUnderRoot
 	syncer.VerifyRemotePath = rc.client.VerifyContainedPath
 	syncer.Stderr = os.Stderr
+	if rc.progress != nil {
+		syncer.Progress = func(event sync.ProgressEvent) {
+			if event.HasBytes {
+				rc.progress.observeBytes(event.Bytes)
+				return
+			}
+			rc.progress.phase(event.Phase)
+			if event.PhaseOnly {
+				rc.progress.phaseOnly()
+			}
+		}
+	}
 	return syncer, nil
 }
 
