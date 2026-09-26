@@ -1,4 +1,4 @@
-# Rexec Comprehensive Reliability Review — Final Evidence Pending
+# Rexec Comprehensive Reliability Review
 
 Date: 2026-09-26
 
@@ -12,17 +12,17 @@ The review challenged execution certainty, subprocess cancellation, worker-sessi
 
 The original `main` baseline passed. Deterministic tests confirmed 21 defects: 0 P0, 9 P1, 10 P2, and 2 P3. All repairs are integrated and verified; RCR-014's helper-boundary RED is now GREEN across its helper matrix.
 
-No branch has been pushed, merged, tagged, released, deployed, or used to alter worker configuration. The installed `bin/rexec` was not rebuilt.
+All repairs were integrated locally. No push, external merge, tag, release, deployment, or worker-configuration change occurred. The installed `bin/rexec` was not rebuilt.
 
-## 2. Scope and exact reviewed commit
+## 2. Scope and exact reviewed commits
 
-- Local branch: clean `main` at session start.
-- Local and upstream `main`: `rev-223`.
+- Original review baseline: clean `main` aligned with `origin/main` at `rev-223`.
+- Continuation started at local checkpoint `rev-131` with preserved review branches.
+- Final reviewed and Go-verified source: `rev-268`; subsequent commits change documentation only.
 - Signed `v0.9.0` tag object: `archived-tag`.
 - `v0.9.0` peeled commit: `rev-390`.
 - `v0.8.0` peeled commit: `rev-309`.
-- Working tree at start: clean and aligned with `origin/main`.
-- Inventory: 264 tracked paths, including 80 production Go files, 79 Go test files, 60 documents, five workflows, and 11 worker-contract fixtures.
+- Original baseline inventory: 264 tracked paths, including 80 production Go files, 79 Go test files, 60 documents, five workflows, and 11 worker-contract fixtures.
 - Recent history and all 12 commits in `v0.8.0..v0.9.0` were inventoried. Current progress implementation and its correction commit were inspected.
 - All numbered bug records 001–014 and both normative specifications were reviewed. The large client specification received complete requirement/status indexing plus targeted reading of the governing sections; it did not receive an independent byte-for-byte prose review.
 
@@ -56,7 +56,7 @@ Baseline logs remain in ignored orchestration state at `.workflow/review/baselin
 
 ## 5. Confirmed findings
 
-The severity totals below are checkpoint classifications. Reassess them during integration if a reproduced consequence changes.
+Final classification: 9 P1, 10 P2, and 2 P3 findings, all corrected in the reviewed source.
 
 ### RCR-001 — P1 — persistent receiver refusal could be reported as convergence
 
@@ -92,7 +92,7 @@ The severity totals below are checkpoint classifications. Reassess them during i
 - Regression: `cmd/rexec/execution_boundary_test.go` on `review-execution`.
 - Root cause: generic transport classification overrode the observed protocol boundary.
 - Fix: classify pre-go failure as worker unavailable with not-started certainty; retain post-go uncertainty.
-- Residual risk: two separate local subprocess lifetime defects remain below.
+- Related defects: the separate subprocess lifetime findings RCR-017 and RCR-018 are also corrected below.
 
 ### RCR-004 — P2 — cancellation before SSH start used a configuration reason
 
@@ -126,7 +126,8 @@ The severity totals below are checkpoint classifications. Reassess them during i
 - Proof: three deterministic canary tests failed before the fixes.
 - Regressions: `cmd/rexec/metadata_review_test.go` and `internal/runlog/review_test.go` on `review-metadata`.
 - Root causes: free-form error text reached history; redaction trusted caller-shaped text; decision prose interpolated a raw option.
-- Fixes: typed value-free reasons, canonical summary reconstruction, and value-free parallelism reasons.
+- Fixes: typed value-free reasons, value-free parallelism reasons, and `Record.SetArgv` with a private copy proving summary provenance. `SafeArgv` always treats its input as raw; modifying a derived public slice removes its trusted status.
+- Independent review: the first correction still trusted numeric caller markers. That residual was reproduced in history, diagnostic, and holder sinks, corrected at `rev-220`, and independently reverified.
 - Residual risk: `SafeReason` is structural sanitation, not arbitrary secret detection; callers must continue supplying typed reasons.
 
 ### RCR-009 — P2 — preserve paths accepted parent traversal
@@ -170,18 +171,41 @@ The severity totals below are checkpoint classifications. Reassess them during i
 - Fix: value-aware separator scanning.
 - Residual risk: none found in existing separator tests.
 
-### RCR-013 through RCR-016 — P1/P2/P3 — worker reliability defects, fixes pending
+### RCR-013 — P3 — receipt parsing accepted trailing data
 
-The `review-worker` branch preserves deterministic tests and their RED output:
+- Invariant and path: `internal/worker.DecodeReceipt` accepts exactly one complete JSON document.
+- Trigger and consequence: a valid receipt followed by another document or non-whitespace text was accepted because decoding stopped after the first value.
+- Proof: `TestDecodeReceiptRequiresOneCompleteDocument` failed before the correction and passes with valid trailing JSON whitespace as a negative control.
+- Fix: a second decode must return EOF (`rev-030`).
+- Residual risk: semantic receipt validation remains separately required after decoding.
 
-| ID | Severity | Observed behavior | Pending decision/fix |
-| --- | --- | --- | --- |
-| RCR-013 | P3 | Receipt decoding accepted a valid document followed by another document or trailing text. | Require EOF after one JSON value while allowing JSON whitespace. |
-| RCR-014 | P1 | A post-install lookup completed after a one-second transaction deadline and still published success. | Extend the transaction deadline across validation and publication; protocol script bytes are golden-pinned. |
-| RCR-015 | P1 | Warm lookup accepted a receipt after its declared bin directory was removed. | Validate the activation directory during warm lookup; protocol script bytes are golden-pinned. |
-| RCR-016 | P2 | Compatibility probing recreated a missing tools root. | Make the probe read-only or explicitly revise the contract; protocol script bytes are golden-pinned. |
+### RCR-014 — P1 — the transaction deadline omitted blocking phases
 
-The PATH reconstruction parity test passed for both supported platforms and binless/binful receipts.
+- Invariant and path: `internal/worker`'s cold transaction stays bounded from acquired mutation lock through validation, publication, and receipt response.
+- Trigger and consequence: post-install lookup could exceed the deadline and still publish success because the watchdog originally covered only installation.
+- Initial proof: `TestReviewTransactionDeadlineIncludesWhere`, `TestReviewTransactionTimeoutIncludesClientReceiptResponse`, and `TestReviewTransactionTimeoutIncludesPublication` exercise blocked lookup, handshake, publication, child cleanup, and lock release.
+- Independent-review residual: the first repair left foreground utilities outside owned phases. A blocked evidence `grep` or snapshot `base64` delayed timeout classification to about ten seconds despite a one-second deadline and one-second grace; the deterministic six-second bound failed.
+- Final fix: `rev-098` and `rev-268` supervise transaction helpers in explicit process groups, keep the watchdog active through receipt emission, bound failure cleanup, and withdraw newly published receipts on failure without deleting older receipts not owned by the transaction.
+- Final proof: `TestReviewTransactionTimeoutIncludesForegroundHelpers` covers `grep`, `awk`, `tr`, snapshot `base64`, and final receipt encoding; it checks timeout classification, child termination, lock release, receipt withdrawal or old-receipt preservation. `TestReviewCapturePreservesCommandSubstitutionWhitespace` protects output semantics. All pass in the final race-enabled worker suite.
+- Residual risk: these are private Linux worker fixtures, not live candidate acceptance. The v2 script golden was explicitly reviewed; wire markers, schemas, identities, and store addresses are unchanged.
+
+### RCR-015 — P1 — warm lookup accepted missing activation bins
+
+- Invariant and path: `Converger.warmDetailed` cannot activate a receipt declaring `HasBin` when its activation bin directory is absent.
+- Trigger and consequence: deleting that directory left receipt and contribution validation green, allowing an unusable tool to be treated as warm.
+- Proof: `TestReviewWarmRejectsMissingBin` reproduced the defect; its healthy sibling, escaped JSON field spelling, and valid binless controls now pass.
+- Fix: decoded `Receipt.HasBin` selects a read-only batched directory-presence check, with per-identity attribution after a failed batch (`rev-098`). JSON text spelling is not a second parser.
+- Residual risk: the check proves bin-directory presence, not the integrity of every executable. Physical contribution containment remains a separate invariant.
+
+### RCR-016 — P2 — compatibility probing mutated a missing root
+
+- Invariant and path: `compatibilityScript` must inspect the baseline without repairing it.
+- Trigger and consequence: a missing tools root was recreated while probing free space because the probe invoked `mkdir`.
+- Proof: `TestReviewCompatibilityProbeDoesNotCreateTools` failed before the correction and now leaves the missing root absent.
+- Fix: remove root creation from the probe (`rev-098`); missing baseline state remains diagnostic evidence.
+- Residual risk: baseline repair remains operator-owned. No new live baseline change was performed.
+
+`TestReviewDoctorWarmPathMatchesConvergedEntries` also proves PATH reconstruction parity for supported platforms and binless/binful receipts.
 
 ### RCR-017 — P1 — descendants could outlive cancellation
 
@@ -230,17 +254,22 @@ The PATH reconstruction parity test passed for both supported platforms and binl
 
 ## 6. Fixes made
 
-Verified fixes are isolated on local branches:
+All fixes are integrated into local `main`; the `review-*` branches and worktrees are preserved.
 
-| Branch | Commit(s) | State |
+| Scope | Integrated commits | Verification |
 | --- | --- | --- |
-| `review-execution` | `rev-303`, `rev-015` | Clean; focused command/remote race suite passed. |
-| `review-metadata` | `rev-360`, `rev-209`, `rev-430`, `rev-380`, `rev-345`, `rev-301` | Clean; final focused affected-package race set passed. |
-| `review-convergence` | `rev-295` | Clean; full `make go-check` and fuzz run passed. |
-| `review-docs` | `rev-372` | Clean; prescribed formatting, Markdown lint, diff, and handoff checks passed. |
-| `review-worker` | `rev-199` | Clean; test-only checkpoint with four expected RED cases and one GREEN parity case. |
+| Convergence and rsync paths | `rev-079` | Deterministic RED/GREEN, real rsync, race suite, fragmentation fuzz. |
+| Execution certainty and session bounds | `rev-298`, `rev-300`, `rev-398` | Lifecycle and scanner regressions; final command/remote race suites. |
+| Configuration, metadata, CLI, logging | `rev-146`, `rev-404`, `rev-274`, `rev-240`, `rev-106`, `rev-220` | Private canaries, path/FIFO/parser cases, fresh verification. |
+| Pytest parity | `rev-267` | Supported-form grammar comparison. |
+| Worker receipts, deadlines, warm health, probe | `rev-030`, `rev-098`, `rev-268` | Exact EOF, helper fault matrix, binless/escaped-key controls, reviewed v2 goldens. |
+| Linux subprocess lifetime | `rev-086` | Descendant, slow-drain, cancellation-during-drain regressions and repeated runs. |
+| Artifact mapping and cleanup custody | `rev-096`, `rev-072` | Exact requested destinations, non-deleting pulls, deterministic publication race. |
+| Release completeness | `rev-163` | Six fake-GitHub cases and shellcheck. |
+| Doctor repair policy | `rev-417` | Existing-only repair, missing sibling, stale receipt, failed repair, read-only setup checks. |
+| Gate corrections | `rev-170` | Narrow lint corrections; final full Go gate passes. |
 
-Their verified changes are integrated into reviewed source `rev-268`.
+The owner explicitly chose automatic repair during ordinary runs and then requested doctor repair too. Doctor is an approved behavior change, not a twenty-second defect: it repairs rejected existing declared identities after compatibility validation and rechecks readiness. It does not acquire missing tools/packages, execute project remedies, or reclaim unrelated residue. `setup --check` and compatibility probes remain read-only.
 
 ## 7. Regression tests added
 
@@ -256,6 +285,9 @@ Their verified changes are integrated into reviewed source `rev-268`.
 - Typed/value-free persistent diagnostic summaries.
 - Pytest policy/transform recognition parity.
 - Worker receipt, deadline, warm activation, compatibility, and PATH parity probes.
+- Doctor existing-only repair and ordinary-run rejected-receipt replacement.
+- Linux descendant escalation, slow output drain, and cancellation during draining.
+- Requested artifact destinations, absent-workspace cleanup custody, and release completeness.
 
 ## 8. Areas reviewed with no finding
 
@@ -264,7 +296,7 @@ Their verified changes are integrated into reviewed source `rev-268`.
 - Pytest recognition tables agreed over the generated supported grammar corpus.
 - Doctor/execution PATH reconstruction agreed over supported platforms and binless/binful receipt forms.
 - Progress parser evidence and byte observations were invariant under tested fragmentation; 541,597 fuzz executions found no additional defect.
-- Current FR-031 core holder protocol retained lstat/open/flock/identity/generation checks in the inspected paths. Dynamic follow-up of adjacent cleanup paths remains incomplete.
+- Current FR-031 core holder protocol retained lstat/open/flock/identity/generation checks in the inspected paths; the adjacent cleanup race is recorded separately as RCR-020.
 - No production progress-parser change was needed.
 
 ## 9. Historical-bug mutation results
@@ -273,13 +305,13 @@ All records 001–014 were mapped from the original faulty assumption to sibling
 
 ## 10. Concurrency and race review
 
-Focused race suites passed for the committed execution and metadata fixes. The convergence branch passed the repository's full race-enabled gate.
+Focused race suites passed for the execution, metadata, convergence, worker, artifact, cleanup, and doctor fixes. The final integrated `make go-check` passed all 13 race/coverage packages at `rev-268`.
 
 RCR-017 and RCR-018 are corrected: Linux owns process-group escalation and reaping, while ordinary output drain deliberately remains unbounded. Darwin runtime remains unverified.
 
 ## 11. Data-integrity and containment review
 
-Path canonicalization, no-follow operations, cleanup custody, artifact retrieval, scratch ownership, preserve handling, and Git-context hardlink repair were reviewed. Confirmed ordinary defects in preserve validation and rsync recovery identity have branch-local fixes.
+Path canonicalization, no-follow operations, cleanup custody, artifact retrieval, scratch ownership, preserve handling, and Git-context hardlink repair were reviewed. Confirmed ordinary defects in preserve validation and rsync recovery identity have integrated fixes.
 
 RCR-019 through RCR-021 were deterministically reproduced, corrected, and independently confirmed.
 
@@ -289,7 +321,7 @@ The complete v0.8.0-to-v0.9.0 progress history was inspected. The streaming pars
 
 The progress-enabled convergence path did expose RCR-001, which also reproduces with progress disabled. Quiet-mode production code was not changed by the convergence fix. Reporter backpressure at lifecycle boundaries remains the documented behavior; no incorrect consequence was demonstrated.
 
-## 13. Documentation inconsistencies
+## 13. Documentation consistency
 
 Branch `review-docs` corrects current guidance without rewriting historical evidence:
 
@@ -299,12 +331,9 @@ Branch `review-docs` corrects current guidance without rewriting historical evid
 - The fact that each run re-materializes and proves current Git context.
 - Current worker/client specification pointers and deployed v2 worker state.
 
-Remaining documentation work:
+The specification-authoring workflow reconciled current release status, date-qualified legacy duplicate revision labels, added FR-037 progress traceability, and recorded the owner's run/doctor repair decisions. Client revision 0.14 and worker revision 0.8 remain in `review` lifecycle status; the authoring process did not imply approval or live acceptance.
 
-- Reconcile current specification release-status prose and duplicated revision identifiers through the specification-authoring workflow.
-- Decide whether run-time repair of rejected tool contributions is intended; current code repairs while specification wording describes setup-only repair.
-- Update `docs/STATUS.md` package count and stale current-state entries during integration.
-- Add progress-release traceability to the client specification without changing behavior.
+`docs/usage.md` and help describe doctor repair and read-only setup checks. STATUS, TODO, architecture, and specification pointers are current. Bug records 015–023 preserve grouped causes, fixes, and lessons for RCR-001–021. Historical release evidence is retained and not relabeled as proof of these source corrections.
 
 ## 14. Remaining uncertainties and limitations
 
@@ -325,6 +354,12 @@ The source review is complete. Darwin arm64 cross-build passed, but Darwin runti
 | Worker probes | Selected worker/cmd reliability tests recorded in `.workflow/review/worker-red.log` | Exit 1: four intended RED cases; PATH parity GREEN. |
 | Documentation | Prettier and markdownlint over the five changed files | Exit 0. |
 | Documentation handoff checks | `legacy handoff checker validate --repo .` and `drift-check --repo .` in `review-docs` | Exit 0. |
+| Final integrated source | `rexec -- make go-check` at `rev-268` | Exit 0; all 13 race/coverage packages pass, lint 0, module/vet/build/audit gates pass. |
+| Final Darwin arm64 | `rexec -- env CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...` at `rev-268` | Exit 0; build-only evidence. |
+| Release regression | `rexec --shell 'bash testdata/release-workflow-test.sh && shellcheck testdata/release-workflow-test.sh'` | Exit 0; six fake-GitHub cases pass. |
+| Current specifications | `legacy spec checker validate --strict` and `spec lint --strict` on both specification files | Exit 0. |
+| Final handoff | Full and session-boundary `handoff validate`, `drift-check`, `shape-check`, and `size-report` | Exit 0; no residual findings. |
+| Documentation corpus | Locally derive the exact tracked Markdown/JSON/JSONC/YAML file list; run Prettier and markdownlint through rexec | Exit 0; 73 Markdown files, zero lint issues. |
 
 The exact metadata command was:
 
@@ -332,6 +367,8 @@ The exact metadata command was:
 rexec -- go test -race ./internal/config ./internal/runlog ./internal/workspace ./internal/lock ./internal/parallel ./cmd/rexec -run 'TestReview|TestTransformExplicitReason' -count=1 -timeout=90s
 ```
 
-The integrated final gate, Markdown checks over the final combined tree, Darwin cross-build, bug records, and completed handoff remain outstanding by design at this checkpoint.
+The first combined Go gate exited 2 for 18 lint findings, although its race suites passed. The narrow lint corrections and residual deadline correction were followed by the successful final full gate. Govulncheck reported zero called vulnerabilities; it also identified one imported-package and seven required-module vulnerabilities that this code does not call.
 
-Final evidence supersedes that checkpoint: at `rev-268`, `rexec -- make go-check` exited 0 with all 13 package race/coverage checks passing, zero lint/module-tidy/verify/vet/build/audit findings, and zero called vulnerabilities (one imported-package and seven required-module findings were unreachable). The Darwin arm64 cross-build exited 0. The fresh independent verifier confirmed review claims A–H with no remaining concrete defect. Exact tracked formatting and 64-file Markdown lint passed before this documentation revision; the targeted documentation checks below cover this revision.
+Fresh independent verification confirmed claims A–H at `rev-268` with no remaining concrete defect. Those claims cover subprocess lifetime, artifacts, cleanup, doctor, release completeness, worker transactions, summary provenance, and specification consistency. Earlier independent verification covered the remaining initial findings. Verification used source inspection and recorded private-fixture results; the verifier did not execute tests or perform mutations.
+
+Final logs are retained under ignored `.workflow/review/`, including `final-go-check.log`, `final-darwin-build.log`, and `verification-final.md`. This report, committed regression tests, and bug records are the durable evidence index. No live candidate, external publication, or deployment result is inferred from these checks.
