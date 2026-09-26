@@ -10,7 +10,7 @@
 - Rexec's Go, race, vulnerability, and specification gates passed; live Git cold/warm/corruption repair passed.
 - The web consumer passed 179 unit tests, 309 browser checks, and its production dependency audit with zero findings.
 - GitHub #21, #22, and #23 are closed with v0.8.0 release and deployment evidence.
-- GitHub #24 is implemented locally; candidate smoke passed and it awaits push: `-v`/`-vv` provide bounded aggregate bytes and phase notices on stderr.
+- GitHub #24 is implemented in source; candidate smoke passed: `-v`/`-vv` provide bounded aggregate bytes and phase notices on stderr. No new release or deployment.
 - The `SV-APX-FULLONLY` specification finding is resolved by moving standard-profile content to §18.2.1.
 - The external helper change passed CI and was merged.
 - Repository and module renamed 2026-09-02: `L3DigitalNet/remote-execution` -> `L3DigitalNet/rexec`, module path `github.com/L3DigitalNet/rexec` (`rev-108`, 82 files).
