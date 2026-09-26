@@ -332,6 +332,8 @@ type scriptedTransport struct {
 
 func (s *scriptedTransport) Run(_ context.Context, op Op) (int, error) {
 	switch op.Name {
+	case "activation-bins-validate":
+		return statusOK, nil
 	case "warm":
 		if op.Stdout != nil {
 			_, _ = io.WriteString(op.Stdout, s.warmOut)

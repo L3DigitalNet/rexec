@@ -252,6 +252,9 @@ func (c *Converger) warmDetailed(ctx context.Context, req Request) (map[string]R
 		}
 		found[digest] = receipt
 	}
+	if err := c.validateActivationBins(ctx, req, found, rejected); err != nil {
+		return nil, nil, nil, err
+	}
 	for _, id := range req.Identities {
 		if id.Installer != "uv" {
 			continue
@@ -268,6 +271,45 @@ func (c *Converger) warmDetailed(ctx context.Context, req Request) (map[string]R
 		}
 	}
 	return found, rejected, snapshots, nil
+}
+
+func (c *Converger) validateActivationBins(ctx context.Context, req Request, found map[string]Receipt, rejected map[string]Reason) error {
+	var paths, digests []string
+	for _, id := range req.Identities {
+		digest := id.Digest()
+		if receipt, ok := found[digest]; ok && receipt.HasBin {
+			paths = append(paths, c.entryFor(id, receipt, StatusWarm).BinPath)
+			digests = append(digests, digest)
+		}
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	check := func(paths []string) (bool, error) {
+		code, err := c.Transport.Run(ctx, Op{
+			Name: "activation-bins-validate", Argv: activationBinsArgv(paths),
+			Stdout: io.Discard, Stderr: io.Discard,
+		})
+		if err != nil {
+			return false, transportFailure("warm", "", err)
+		}
+		return code == statusOK, nil
+	}
+	healthy, err := check(paths)
+	if err != nil || healthy {
+		return err
+	}
+	for i, bin := range paths {
+		healthy, err := check([]string{bin})
+		if err != nil {
+			return err
+		}
+		if !healthy {
+			delete(found, digests[i])
+			rejected[digests[i]] = ReasonInstallFailed
+		}
+	}
+	return nil
 }
 
 // Converge activates the complete declared environment, installing only what is
