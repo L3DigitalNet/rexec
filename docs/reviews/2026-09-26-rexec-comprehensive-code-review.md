@@ -1,16 +1,16 @@
-# Rexec Comprehensive Reliability Review — Partial Checkpoint
+# Rexec Comprehensive Reliability Review — Final Evidence Pending
 
 Date: 2026-09-26
 
 Reviewed checkout: `rev-223`
 
-Review status: Paused at the user's request; verified work is preserved on local branches and has not been integrated into `main`.
+Review status: complete source review at `rev-268`; independent verification confirmed all reviewed claims.
 
 ## 1. Executive summary
 
 The review challenged execution certainty, subprocess cancellation, worker-session framing, synchronization convergence, rsync evidence parsing, configuration validation, persistent diagnostics, lock-holder reads, repository identity, CLI parsing, tool receipts, worker deadlines, and current documentation.
 
-The original `main` baseline passed. New deterministic tests then confirmed 16 defects: 0 P0, 7 P1, 7 P2, and 2 P3. Twelve have branch-local fixes with focused verification. Four worker defects have deterministic RED tests but no production fix because three touch byte-pinned worker protocol scripts and require an explicit compatibility decision. Two additional subprocess defects are reproduced but need a settled lifecycle design.
+The original `main` baseline passed. Deterministic tests confirmed 21 defects: 0 P0, 9 P1, 10 P2, and 2 P3. All repairs are integrated and verified; RCR-014's helper-boundary RED is now GREEN across its helper matrix.
 
 No branch has been pushed, merged, tagged, released, deployed, or used to alter worker configuration. The installed `bin/rexec` was not rebuilt.
 
@@ -183,6 +183,51 @@ The `review-worker` branch preserves deterministic tests and their RED output:
 
 The PATH reconstruction parity test passed for both supported platforms and binless/binful receipts.
 
+### RCR-017 — P1 — descendants could outlive cancellation
+
+- Invariant: cancellation terminates the owned Linux process group without signalling a recycled group.
+- Path: `internal/exec` Linux wait/reap ownership.
+- Trigger and consequence: a TERM-ignoring descendant survived leader-only escalation and could continue after the caller returned.
+- Proof: deterministic lifecycle tests reproduced the survivor; `internal/exec/lifecycle_linux_test.go` is the regression surface.
+- Root cause and fix: `os/exec` owned only the leader wait path. The candidate retains group identity through TERM, the two-second cancellation grace, group KILL, and reap.
+- Residual risk: normal output drain deliberately has no deadline; an arbitrary caller write can still block. Darwin runtime is unverified.
+
+### RCR-018 — P2 — normal output drain could falsely fail a completed command
+
+- Invariant: ordinary output draining cannot convert an observed command completion into transport failure.
+- Path: `internal/exec` Linux wait/reap ownership.
+- Trigger and consequence: output finishing after `WaitDelay` changed a completed command into a false failure.
+- Proof: the paired lifecycle regression is in `internal/exec/lifecycle_linux_test.go`.
+- Root cause and fix: cancellation escalation and ordinary drain shared one deadline. The candidate applies the grace only to cancellation while ordinary drain completes naturally.
+- Residual risk: deliberately unbounded output draining can wait on a blocked consumer.
+
+### RCR-019 — P2 — canonical artifacts lost their requested basename
+
+- Invariant: a requested relative artifact identity remains its local destination through canonical resolution.
+- Path: `internal/sync/pull.go` and `cmd/rexec/run.go` Syncer wiring.
+- Trigger and consequence: a canonical remote source with a different basename could overwrite or create the wrong local name.
+- Proof: `internal/sync/pull_test.go:TestReviewArtifactCanonicalBasename` reproduced the mismatch and passes on the candidate.
+- Root cause and fix: pull construction retained the canonical source name rather than the requested relative path. The candidate carries both identities and uses the requested one locally.
+- Residual risk: existing containment and no-follow destination checks remain necessary.
+
+### RCR-020 — P1 — absent-workspace cleanup could race a new workspace
+
+- Invariant: scratch removal requires current workspace absence under the root arbiter.
+- Path: `cmd/rexec/manage.go` and `cmd/rexec/reclaim.go` cleanup scripts.
+- Trigger and consequence: a workspace published after an initial absence observation could have its scratch removed as orphaned.
+- Proof: deterministic two-script cases in `cmd/rexec/reclaim_test.go` failed before the candidate and targeted integration exit 0 afterward.
+- Root cause and fix: custody was observed before taking the arbiter. The candidate rechecks absence while holding it.
+- Residual risk: cleanup still fails closed when listing/custody evidence is unusable.
+
+### RCR-021 — P2 — incomplete existing releases could report success
+
+- Invariant: a release succeeds only when required built artifacts exist.
+- Path: `.github/workflows/release.yml`.
+- Trigger and consequence: an existing tag release with missing assets skipped creation/upload and was reported successful.
+- Proof: six fake-GitHub cases in `testdata/release-workflow-test.sh` cover empty, missing, and complete releases; targeted integration exit 0.
+- Root cause and fix: release-view success was treated as asset completeness. The candidate validates required assets and rejects incomplete state.
+- Residual risk: this is source-only fake-CLI evidence, not a live release acceptance.
+
 ## 6. Fixes made
 
 Verified fixes are isolated on local branches:
@@ -195,7 +240,7 @@ Verified fixes are isolated on local branches:
 | `review-docs` | `rev-372` | Clean; prescribed formatting, Markdown lint, diff, and handoff checks passed. |
 | `review-worker` | `rev-199` | Clean; test-only checkpoint with four expected RED cases and one GREEN parity case. |
 
-None of these commits is integrated into `main` at this checkpoint.
+Their verified changes are integrated into reviewed source `rev-268`.
 
 ## 7. Regression tests added
 
@@ -230,18 +275,13 @@ All records 001–014 were mapped from the original faulty assumption to sibling
 
 Focused race suites passed for the committed execution and metadata fixes. The convergence branch passed the repository's full race-enabled gate.
 
-Two reproduced subprocess issues remain unresolved:
-
-- A TERM-ignoring descendant can outlive the current leader-only `WaitDelay` escalation.
-- Ordinary output that finishes draining after the fixed `WaitDelay` can turn a completed command into a false transport failure.
-
-A correct paired fix needs explicit process-group wait/reap ownership that preserves group identity through escalation and separates cancellation grace from ordinary output drain. No partial production change was retained.
+RCR-017 and RCR-018 are corrected: Linux owns process-group escalation and reaping, while ordinary output drain deliberately remains unbounded. Darwin runtime remains unverified.
 
 ## 11. Data-integrity and containment review
 
 Path canonicalization, no-follow operations, cleanup custody, artifact retrieval, scratch ownership, preserve handling, and Git-context hardlink repair were reviewed. Confirmed ordinary defects in preserve validation and rsync recovery identity have branch-local fixes.
 
-High-impact leads in artifact destination mapping and cleanup ownership/custody remain static evidence only in this checkpoint. Resume them as bounded correctness questions with private temporary fixtures and require deterministic reproduction before classification or code changes.
+RCR-019 through RCR-021 were deterministically reproduced, corrected, and independently confirmed.
 
 ## 12. v0.9 progress-specific review
 
@@ -266,22 +306,9 @@ Remaining documentation work:
 - Update `docs/STATUS.md` package count and stale current-state entries during integration.
 - Add progress-release traceability to the client specification without changing behavior.
 
-## 14. Remaining uncertainties and continuation instructions
+## 14. Remaining uncertainties and limitations
 
-Resume this as a **reliability, lifecycle, and data-integrity review**. Keep each question narrow and testable. Avoid broad threat-model framing; use private fixtures and observed product behavior.
-
-1. Confirm `main` is still at or descends from `rev-223` and inspect every preserved branch/worktree before changing it.
-2. Integrate `review-convergence`, `review-execution`, `review-metadata`, and `review-docs` in dependency-neutral order. Use the repository integration helper or cherry-pick, then prove patch equivalence.
-3. Run focused integration tests after each branch and one final `rexec -- make go-check` after all code is integrated.
-4. Resolve the worker protocol decision before changing `internal/worker/protocol.go` or golden fixtures. The receipt EOF fix is independent and can proceed first.
-5. Design and test the paired subprocess lifetime fix; preserve command status and output while bounding cancellation.
-6. Revisit artifact retrieval and cleanup ownership as ordinary path-mapping/custody correctness. Require deterministic temporary-fixture proof before assigning severity or changing code.
-7. Reconcile the run-versus-setup repair contract and current specification status through the owning specification workflow.
-8. Complete Darwin arm64 cross-build; report runtime behavior as unverified unless an actual Darwin host is used.
-9. Create permanent bug records only for integrated, accepted fixes; continue numbering after 014.
-10. Replace this partial checkpoint with the completed review, final severity counts, integrated commit, and exact final gates.
-
-Do not push, merge externally, tag, release, deploy, rebuild the installed binary, alter worker configuration, or change another repository during this continuation.
+The source review is complete. Darwin arm64 cross-build passed, but Darwin runtime was not exercised. No live candidate acceptance, release hash verification, hosted CI, push, installation, deployment, or worker configuration change was performed. Normal output drain deliberately remains unbounded after command completion.
 
 ## 15. Verification commands and exact results
 
@@ -306,3 +333,5 @@ rexec -- go test -race ./internal/config ./internal/runlog ./internal/workspace 
 ```
 
 The integrated final gate, Markdown checks over the final combined tree, Darwin cross-build, bug records, and completed handoff remain outstanding by design at this checkpoint.
+
+Final evidence supersedes that checkpoint: at `rev-268`, `rexec -- make go-check` exited 0 with all 13 package race/coverage checks passing, zero lint/module-tidy/verify/vet/build/audit findings, and zero called vulnerabilities (one imported-package and seven required-module findings were unreachable). The Darwin arm64 cross-build exited 0. The fresh independent verifier confirmed review claims A–H with no remaining concrete defect. Exact tracked formatting and 64-file Markdown lint passed before this documentation revision; the targeted documentation checks below cover this revision.
