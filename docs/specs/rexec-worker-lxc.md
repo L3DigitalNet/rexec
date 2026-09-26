@@ -33,6 +33,8 @@ related:
 
 ## 1. Purpose & Background
 
+Together with [SPEC-IUFN](rexec-tool.md), it fully supersedes the former single-file remote execution specification.
+
 The dedicated rexec worker must make repository-declared tooling available without global version conflicts or per-invocation cold provisioning. The current Debian LXC already has substantial compute, warm language caches, and many globally installed tools, but the installed versions are not selected by each repository and rebuild procedures can drift.
 
 The target is a long-lived, trusted, multi-version worker. It provides an agentless SSH/rsync baseline, one pinned mise contract, a worker-wide immutable exact-tool store, shared safe download/package caches, workspace-isolated mutable dependency state, and explicit Debian package setup. Missing declared user-space tools install automatically under a worker-wide advisory lock before the client starts a command. The LXC remains warm and disposable from the repository's perspective; it is not an ephemeral job runner, resident scheduler, or source authority.
@@ -528,7 +530,25 @@ The worker owns no authoritative source or Git data, so tool stores, caches, and
 - [ ] Record the deployed baseline and release in maintainer handoff.
 - [ ] Keep credential references only; do not copy values into either repository.
 
-> §20 is omitted at the Standard profile; release success is defined by §17 acceptance and the live operational evidence in §18.5.
+### 18.8 Project-Specific Implementation Contract
+
+Cross-spec references qualify the local ID, for example `SPEC-IUFN:FR-001` or `SPEC-8T82:FR-001`.
+
+#### 18.8.1 Implementation Rules
+
+The implementer shall read both linked specifications, preserve the trusted-zone and authority boundaries, treat Must requirements as release-blocking, add requirement-level evidence to §17.3, and record deviations. Infrastructure changes must confirm the exact Proxmox host and LXC before mutation and update owning operations documentation in the same authorized change.
+
+#### 18.8.2 Prohibited Behaviors
+
+The implementer shall not create ephemeral per-run environments, add a rexec daemon, execute arbitrary repository installer scripts, install Debian packages during ordinary execution, publish incomplete tool state, auto-prune shared assets, weaken workspace containment, or treat worker source/cache state as authoritative.
+
+#### 18.8.3 Required Completion Report (verification gate)
+
+The completion report shall identify the exact host and LXC, baseline and schema versions, changed worker/repository/operations files, every implemented requirement with evidence, cold/warm and recovery results, capacity observations, deviations, and rollback proof. Secret values must not appear.
+
+#### 18.8.4 Session Handoff
+
+Record progress, open requirements, blockers and deviations in the [maintainer handoff](../handoff/state.md). Link supporting tests and evidence so the next maintainer can resume the work.
 
 ## 19. Implementation Plan
 
