@@ -6,6 +6,14 @@ Add maintainer requests here with a link to the related issue.
 
 ## Agent tasks
 
+### Comprehensive reliability review checkpoint
+
+Evidence: `docs/reviews/2026-09-26-rexec-comprehensive-code-review.md`.
+
+- Integrate and verify the preserved execution, metadata, convergence, and documentation branches; keep worker tests separate until decisions land.
+- Resolve worker protocol-golden changes, run-versus-setup repair policy, and paired subprocess lifetime behavior before completing the review.
+- Finish the current-spec reconciliation, Darwin cross-build, permanent bug records, final combined gates, and review closeout.
+
 ### From the 2026-08-26 fleet usage review
 
 Evidence: `docs/reviews/2026-08-26-rexec-fleet-usage-review.md`.
