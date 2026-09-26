@@ -28,6 +28,11 @@ Recommendations 1-5, 7, 8 (version-alias and history reader), 9-12, plus follow-
 
 - Operator reclaim-cadence item retired 2026-09-01: v0.6.0 (#16 dedup) ends the storage growth this stopgap covered; `reclaim` remains for idle cleanup only.
 
+### Issue #24 follow-through
+
+- Resolve #24's sync-progress gap; investigation recommends sampled counters and verbose-stderr phase notices.
+- [Published investigation](https://github.com/L3DigitalNet/rexec/issues/24#issuecomment-5846114392).
+
 ### External follow-through
 
 - VS Code Project Manager entry repointed to `/home/dev/projects/rexec`.
