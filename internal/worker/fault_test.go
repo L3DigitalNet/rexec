@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -115,7 +116,7 @@ func TestGitPrelockFailuresPreservePublishedTree(t *testing.T) {
 				}
 				input = base64.StdEncoding.EncodeToString(cfg) + "\n"
 			}
-			argv, err := ConvergeArgv(layout, id, DefaultConvergeParams(), true)
+			argv, err := ConvergeArgv(layout, id, DefaultConvergeParams(), true, "a2VlcA==")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -127,15 +128,117 @@ func TestGitPrelockFailuresPreservePublishedTree(t *testing.T) {
 			if code == 0 {
 				t.Fatalf("%s unexpectedly succeeded: %s", mode, stdout.String())
 			}
-			got, err := os.ReadFile(sentinel)
+			got, err := os.ReadFile(sentinel) //nolint:gosec // fixture path is beneath the private fake-worker root
 			if err != nil || string(got) != "published" {
 				t.Fatalf("%s changed published tree: %q, %v", mode, got, err)
 			}
-			got, err = os.ReadFile(receipt)
+			got, err = os.ReadFile(receipt) //nolint:gosec // fixture path is beneath the private fake-worker root
 			if err != nil || string(got) != "keep" {
 				t.Fatalf("%s changed receipt: %q, %v", mode, got, err)
 			}
 		})
+	}
+}
+
+// The rejected snapshot is checked after flock. A caller that waited while
+// another caller repaired the same identity may not replace the newer tree.
+func TestGitForcedRepairDoesNotDeleteConcurrentPublication(t *testing.T) {
+	w := newFakeWorker(t)
+	id := IdentityFor(config.Tool{Backend: config.BackendPipx, Name: "git+https://example.invalid/tools/example-cli.git", Version: strings.Repeat("a", 40), Mechanism: config.MechanismGitCommit, Package: "example-cli", PackageVersion: "5.29.0", Executable: "example-cli"}, "linux-x86_64")
+	id.PythonDigest = strings.Repeat("b", 64)
+	id.UVDigest = strings.Repeat("c", 64)
+	root, err := w.layout.ToolPath(id.Digest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(root, "published")
+	if err := os.WriteFile(sentinel, []byte("new tree"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(w.layout.Receipts, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := []byte("old rejected receipt")
+	newReceipt := []byte("new published receipt")
+	recpath := filepath.Join(w.layout.Receipts, id.Digest()+".json")
+	if err := os.WriteFile(recpath, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(w.layout.LockPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.OpenFile(w.layout.LockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := lock.Close(); err != nil {
+			t.Errorf("close worker lock: %v", err)
+		}
+	}()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+			t.Errorf("release worker lock: %v", err)
+		}
+	}()
+	argv, err := ConvergeArgv(w.layout, id, DefaultConvergeParams(), true, base64.StdEncoding.EncodeToString(old))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := MiseConfig(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout strings.Builder
+	transport := w.transport()
+	type outcome struct {
+		code int
+		err  error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		code, runErr := transport.Run(t.Context(), Op{Name: "converge", Argv: argv, Stdin: strings.NewReader(base64.StdEncoding.EncodeToString(cfg) + "\n"), Stdout: &stdout, Stderr: io.Discard})
+		done <- outcome{code, runErr}
+	}()
+	deadline := time.After(5 * time.Second)
+	for transport.lastPGID() == 0 {
+		select {
+		case result := <-done:
+			t.Fatalf("forced caller exited before starting: (%d,%v)", result.code, result.err)
+		case <-deadline:
+			t.Fatal("forced caller did not start")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	// The held flock guarantees the forced transaction cannot pass the CAS
+	// while this test publishes newer bytes, regardless of scheduler order.
+	if err := os.WriteFile(recpath, newReceipt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case result := <-done:
+		if result.err != nil || result.code != statusStale {
+			t.Fatalf("forced caller = (%d,%v), want stale; output=%q", result.code, result.err, stdout.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("forced caller did not finish after lock release")
+	}
+	got, err := os.ReadFile(recpath) //nolint:gosec // fixture path is beneath the private fake-worker root
+	if err != nil || string(got) != string(newReceipt) {
+		t.Fatalf("new receipt changed: %q, %v", got, err)
+	}
+	got, err = os.ReadFile(sentinel) //nolint:gosec // fixture path is beneath the private fake-worker root
+	if err != nil || string(got) != "new tree" {
+		t.Fatalf("new tree changed: %q, %v", got, err)
 	}
 }
 

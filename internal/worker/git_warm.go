@@ -13,19 +13,23 @@ tools="$1"; dg="$2"; pydg="$3"; package="$4"; package_version="$5"
 executable="$6"; source_url="$7"; commit="$8"; script="$9"
 shift 9
 expected_hash="$1"
+uvdg="$2"
 root="$tools/$dg/.rexec-contribution"
 python="$tools/$pydg/.rexec-contribution/bin/python3"
-[ -x "$python" ] && [ -d "$root" ] || exit 1
+uvroot="$tools/$uvdg/.rexec-contribution"
+[ -x "$python" ] && [ -d "$root" ] && { [ -x "$uvroot/bin/uv" ] || [ -x "$uvroot/uv" ]; } || exit 1
 observed=$(REXEC_GIT_WHERE="$root" REXEC_GIT_PACKAGE="$package" REXEC_GIT_PACKAGE_VERSION="$package_version" \
   REXEC_GIT_EXECUTABLE="$executable" REXEC_GIT_SOURCE="$source_url" REXEC_GIT_COMMIT="$commit" \
   REXEC_GIT_PYTHON="$python" "$python" -c "$script" 2>/dev/null) || exit 1
 [ "$observed" = "$expected_hash" ]`
 
-const gitWarmPython = `import configparser
+const gitWarmPython = `import ast
+import configparser
 import hashlib
 import json
 import os
 import re
+import shlex
 import sys
 from email.parser import Parser
 from pathlib import Path
@@ -47,6 +51,10 @@ assert info.get("vcs_info", {}).get("commit_id") == os.environ["REXEC_GIT_COMMIT
 entries = configparser.ConfigParser()
 entries.read(direct_path.parent / "entry_points.txt")
 assert os.environ["REXEC_GIT_EXECUTABLE"] in entries["console_scripts"]
+entrypoint = entries["console_scripts"][os.environ["REXEC_GIT_EXECUTABLE"]]
+module, separator, function = entrypoint.partition(":")
+assert separator and all(part.isidentifier() for part in module.split("."))
+assert function.isidentifier()
 venv = direct_path.parents[4]
 assert os.path.samefile(venv / "bin/python", os.environ["REXEC_GIT_PYTHON"])
 command = root / "bin" / os.environ["REXEC_GIT_EXECUTABLE"]
@@ -58,9 +66,33 @@ assert resolved_command == (venv / "bin" / os.environ["REXEC_GIT_EXECUTABLE"]).r
 assert resolved_command.is_relative_to(resolved_root)
 assert command.is_file() and os.access(command, os.X_OK)
 launcher = resolved_command.read_text()
-assert launcher.startswith("#!")
 python_names = ("python", "python3", f"python{sys.version_info.major}.{sys.version_info.minor}")
-assert any(str(resolved_venv / "bin" / name) in launcher[:4096] for name in python_names)
+allowed_interpreters = {str(resolved_venv / "bin" / name) for name in python_names}
+lines = launcher.splitlines()
+assert lines
+if lines[0] == "#!/bin/sh":
+    # uv's long-path launcher is a three-line shell trampoline. A path in a
+    # comment or an unrelated shell command cannot satisfy this position.
+    assert len(lines) >= 4 and lines[2] == "' '''"
+    prefix, suffix = "'''exec' ", ' "$0" "$@"'
+    assert lines[1].startswith(prefix) and lines[1].endswith(suffix)
+    interpreter = shlex.split(lines[1][len(prefix):-len(suffix)])
+    assert len(interpreter) == 1 and interpreter[0] in allowed_interpreters
+    body = "\n".join(lines[3:])
+else:
+    assert lines[0].startswith("#!") and lines[0][2:] in allowed_interpreters
+    body = "\n".join(lines[1:])
+expected = (
+    "import sys\n"
+    f"from {module} import {function}\n"
+    'if __name__ == "__main__":\n'
+    '    if sys.argv[0].endswith("-script.pyw"):\n'
+    '        sys.argv[0] = sys.argv[0][:-11]\n'
+    '    elif sys.argv[0].endswith(".exe"):\n'
+    '        sys.argv[0] = sys.argv[0][:-4]\n'
+    f"    sys.exit({function}())\n"
+)
+assert ast.dump(ast.parse(body)) == ast.dump(ast.parse(expected))
 print(hashlib.sha256(resolved_command.read_bytes()).hexdigest())
 `
 
@@ -70,7 +102,7 @@ func (c *Converger) validateGitWarm(ctx context.Context, id Identity, receipt Re
 		Argv: []string{"sh", "-c", gitWarmScript, "rexec-git-warm",
 			c.Layout.Tools, id.Digest(), id.PythonDigest, id.Package,
 			id.PackageVersion, id.Executable, strings.TrimPrefix(id.Name, "git+"),
-			id.Version, gitWarmPython, receipt.LauncherSHA256},
+			id.Version, gitWarmPython, receipt.LauncherSHA256, id.UVDigest},
 		Stdout: io.Discard,
 		Stderr: io.Discard,
 	})

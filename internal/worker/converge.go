@@ -163,6 +163,14 @@ func (c *Converger) params() ConvergeParams {
 // reconvergence rather than an activation (FR-008, ERR-007). The rejection
 // reason is still returned per digest for diagnostics.
 func (c *Converger) Warm(ctx context.Context, req Request) (map[string]Receipt, map[string]Reason, error) {
+	found, rejected, _, err := c.warmDetailed(ctx, req)
+	return found, rejected, err
+}
+
+// warmDetailed also keeps the exact bytes of each observed receipt for the
+// cold transaction's under-lock compare-and-swap. A rejected receipt can be
+// replaced only if no other caller has published a different generation.
+func (c *Converger) warmDetailed(ctx context.Context, req Request) (map[string]Receipt, map[string]Reason, map[string]string, error) {
 	digests := make([]string, 0, len(req.Identities))
 	byDigest := make(map[string]Identity, len(req.Identities))
 	for _, id := range req.Identities {
@@ -172,8 +180,9 @@ func (c *Converger) Warm(ctx context.Context, req Request) (map[string]Receipt, 
 	}
 	found := make(map[string]Receipt, len(digests))
 	rejected := make(map[string]Reason)
+	snapshots := make(map[string]string)
 	if len(digests) == 0 {
-		return found, rejected, nil
+		return found, rejected, snapshots, nil
 	}
 
 	var stdout strings.Builder
@@ -184,10 +193,10 @@ func (c *Converger) Warm(ctx context.Context, req Request) (map[string]Receipt, 
 		Stderr: io.Discard,
 	})
 	if err != nil {
-		return nil, nil, transportFailure("warm", "", err)
+		return nil, nil, nil, transportFailure("warm", "", err)
 	}
 	if code != statusOK {
-		return nil, nil, failf(ReasonProtocolMalformed, "warm", "", "receipt lookup exited %d", code)
+		return nil, nil, nil, failf(ReasonProtocolMalformed, "warm", "", "receipt lookup exited %d", code)
 	}
 
 	for line := range strings.SplitSeq(stdout.String(), "\n") {
@@ -195,8 +204,12 @@ func (c *Converger) Warm(ctx context.Context, req Request) (map[string]Receipt, 
 			digest, payload, split := strings.Cut(rest, " ")
 			id, known := byDigest[digest]
 			if !split || !known {
-				return nil, nil, failf(ReasonProtocolMalformed, "warm", "", "receipt lookup returned an unrequested digest")
+				return nil, nil, nil, failf(ReasonProtocolMalformed, "warm", "", "receipt lookup returned an unrequested digest")
 			}
+			if len(payload) > maxProtocolLine {
+				return nil, nil, nil, failf(ReasonProtocolMalformed, "warm", "", "receipt payload exceeds protocol bound")
+			}
+			snapshots[digest] = payload
 			receipt, decodeErr := decodeReceiptPayload(payload)
 			if decodeErr != nil {
 				rejected[digest] = ReasonOf(decodeErr)
@@ -217,13 +230,17 @@ func (c *Converger) Warm(ctx context.Context, req Request) (map[string]Receipt, 
 			if strings.TrimSpace(line) == "" || strings.HasPrefix(line, markerAbsent) {
 				continue
 			}
-			return nil, nil, failf(ReasonProtocolMalformed, "warm", "", "receipt lookup returned an unrecognized response line")
+			return nil, nil, nil, failf(ReasonProtocolMalformed, "warm", "", "receipt lookup returned an unrecognized response line")
 		}
 		digest, payload, split := strings.Cut(rest, " ")
 		id, known := byDigest[digest]
 		if !split || !known {
-			return nil, nil, failf(ReasonProtocolMalformed, "warm", "", "receipt lookup returned an unrequested digest")
+			return nil, nil, nil, failf(ReasonProtocolMalformed, "warm", "", "receipt lookup returned an unrequested digest")
 		}
+		if len(payload) > maxProtocolLine {
+			return nil, nil, nil, failf(ReasonProtocolMalformed, "warm", "", "receipt payload exceeds protocol bound")
+		}
+		snapshots[digest] = payload
 		receipt, decodeErr := decodeReceiptPayload(payload)
 		if decodeErr != nil {
 			rejected[digest] = ReasonOf(decodeErr)
@@ -250,7 +267,7 @@ func (c *Converger) Warm(ctx context.Context, req Request) (map[string]Receipt, 
 			rejected[id.Digest()] = ReasonInstallFailed
 		}
 	}
-	return found, rejected, nil
+	return found, rejected, snapshots, nil
 }
 
 // Converge activates the complete declared environment, installing only what is
@@ -263,7 +280,7 @@ func (c *Converger) Warm(ctx context.Context, req Request) (map[string]Receipt, 
 // D-004).
 func (c *Converger) Converge(ctx context.Context, req Request) (Result, error) {
 	result := Result{Schema: ResultSchema, RequestID: req.RequestID}
-	warm, rejected, err := c.Warm(ctx, req)
+	warm, rejected, snapshots, err := c.warmDetailed(ctx, req)
 	if err != nil {
 		return result, err
 	}
@@ -271,45 +288,40 @@ func (c *Converger) Converge(ctx context.Context, req Request) (Result, error) {
 	var firstErr error
 	for _, id := range req.Identities {
 		digest := id.Digest()
-		if receipt, ok := warm[digest]; ok {
-			result.Entries = append(result.Entries, c.entryFor(id, receipt, StatusWarm))
-			continue
-		}
-		// A rejected receipt is replaced rather than reused: the transaction is
-		// told to ignore the bytes already on disk, which it otherwise treats as
-		// proof that the identity is warm.
-		receipt, wasWarm, coldErr := c.cold(ctx, req, id, rejected[digest] != "")
-		if coldErr != nil {
-			entry := Entry{
-				Canonical: id.Canonical(),
-				Digest:    digest,
-				Status:    StatusFailed,
-				Reason:    ReasonOf(coldErr),
+		for staleRetries := 0; ; staleRetries++ {
+			if receipt, ok := warm[digest]; ok {
+				result.Entries = append(result.Entries, c.entryFor(id, receipt, StatusWarm))
+				break
 			}
-			if entry.Reason == "" {
-				entry.Reason = rejected[digest]
+			receipt, wasWarm, coldErr := c.cold(ctx, req, id, rejected[digest] != "", snapshots[digest])
+			if errors.Is(coldErr, errStaleReceipt) && staleRetries < 3 {
+				// A competing caller changed the receipt while this cold transaction
+				// waited for the lock. Refresh authority instead of deleting its tree.
+				warm, rejected, snapshots, err = c.warmDetailed(ctx, req)
+				if err != nil {
+					coldErr = err
+				} else {
+					continue
+				}
 			}
-			result.Entries = append(result.Entries, entry)
-			if firstErr == nil {
-				firstErr = coldErr
+			if errors.Is(coldErr, errStaleReceipt) {
+				coldErr = failf(ReasonReceiptMismatch, "converge", id.Canonical(), "receipt changed during repeated convergence")
 			}
-			// Convergence continues through the remaining identities rather than
-			// abandoning the request. Each identity carries its own bounded
-			// deadline (D-003), so the cost is bounded, and the caller gets the
-			// complete picture of what is missing instead of one symptom at a
-			// time. Nothing here retries the failed identity: NFR-002 reserves
-			// retry for a later invocation, which then resumes incrementally
-			// because every receipt published above survives.
-			continue
+			if coldErr != nil {
+				entry := Entry{Canonical: id.Canonical(), Digest: digest, Status: StatusFailed, Reason: ReasonOf(coldErr)}
+				result.Entries = append(result.Entries, entry)
+				if firstErr == nil {
+					firstErr = coldErr
+				}
+				break
+			}
+			status := StatusInstalled
+			if wasWarm {
+				status = StatusWarm
+			}
+			result.Entries = append(result.Entries, c.entryFor(id, receipt, status))
+			break
 		}
-		status := StatusInstalled
-		if wasWarm {
-			// Another client published this identity while this transaction waited
-			// for the lock (EC-002); reporting it as installed would overstate what
-			// this invocation did.
-			status = StatusWarm
-		}
-		result.Entries = append(result.Entries, c.entryFor(id, receipt, status))
 	}
 	return result, firstErr
 }
@@ -345,6 +357,8 @@ type coldSession struct {
 	gitLauncherHash string
 }
 
+var errStaleReceipt = errors.New("receipt changed while waiting for worker lock")
+
 // cold runs one identity's bounded transaction and returns its published
 // receipt.
 //
@@ -355,9 +369,9 @@ type coldSession struct {
 // bytes. The remote process holds the lock across that exchange, which keeps
 // "validate, then publish atomically" a single locked transaction rather than
 // two racing operations.
-func (c *Converger) cold(ctx context.Context, req Request, id Identity, replace bool) (receipt Receipt, wasWarm bool, err error) {
+func (c *Converger) cold(ctx context.Context, req Request, id Identity, replace bool, snapshot string) (receipt Receipt, wasWarm bool, err error) {
 	tool := id.Canonical()
-	argv, err := ConvergeArgv(c.Layout, id, c.params(), replace)
+	argv, err := ConvergeArgv(c.Layout, id, c.params(), replace, snapshot)
 	if err != nil {
 		return Receipt{}, false, err
 	}
@@ -575,6 +589,8 @@ func (c *Converger) interpret(s *coldSession, id Identity, code int) (Receipt, e
 		}
 		return Receipt{}, failf(ReasonInstallFailed, "converge", tool,
 			"acquisition or post-install validation failed; state remains inactive")
+	case statusStale:
+		return Receipt{}, errStaleReceipt
 	default:
 		return Receipt{}, failf(ReasonProtocolMalformed, "converge", tool, "transaction exited %d", code)
 	}

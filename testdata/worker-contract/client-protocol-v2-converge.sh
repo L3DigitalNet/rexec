@@ -2,12 +2,12 @@ set -u
 lock="$1"; tools="$2"; receipts="$3"; tmp="$4"; cache="$5"; dg="$6"
 deadline="$7"; grace="$8"; minfree="$9"
 shift 9
-force="$1"; key="$2"; ver="$3"; installer="${4:-}"; pydg="${5:-}"; uvdg="${6:-}"
-package="${7:-}"; package_version="${8:-}"; executable="${9:-}"
-source_url=; validation=
+force="$1"; key="$2"; ver="$3"; snapshot="${4:-}"; installer="${5:-}"; pydg="${6:-}"; uvdg="${7:-}"
+package="${8:-}"; package_version="${9:-}"
+executable=; source_url=; validation=
 if [ "$installer" = uv ]; then
   shift 9
-  source_url="${1:-}"; validation="${2:-}"
+  executable="${1:-}"; source_url="${2:-}"; validation="${3:-}"
 fi
 recpath="$receipts/$dg.json"
 work=
@@ -47,6 +47,11 @@ flock 9 || fail lock_error 6
 printf 'rexec-lock acquired\n'
 
 if [ "$force" = "0" ] && [ -f "$recpath" ]; then printf 'rexec-status warm\n'; emit_receipt; exit 0; fi
+if [ "$force" = "1" ]; then
+  [ -f "$recpath" ] || { printf 'rexec-status stale\n'; exit 10; }
+  current=$(base64 < "$recpath" | tr -d '\n') || fail protocol_error 7
+  [ "$current" = "$snapshot" ] || { printf 'rexec-status stale\n'; exit 10; }
+fi
 
 avail=$(df -Pk -- "$tools" 2>/dev/null | awk 'NR==2 {print $4}')
 case "$avail" in ''|*[!0-9]*) fail capacity 5 ;; esac
@@ -60,10 +65,15 @@ data="$work/data"
 if [ "$installer" = uv ]; then
   [ -n "$pydg" ] && [ -n "$uvdg" ] || fail protocol_error 7
   pybin="$tools/$pydg/.rexec-contribution/bin"
-  uvbin="$tools/$uvdg/.rexec-contribution/bin"
+  uvroot="$tools/$uvdg/.rexec-contribution"
+  if [ -x "$uvroot/bin/uv" ]; then uvbin="$uvroot/bin"
+  elif [ -x "$uvroot/uv" ]; then uvbin="$uvroot"
+  else fail install_failed 4
+  fi
   [ -x "$pybin/python3" ] && [ -x "$uvbin/uv" ] || fail install_failed 4
   [ -f "$receipts/$pydg.json" ] && [ -f "$receipts/$uvdg.json" ] || fail install_failed 4
   data="$tools/$dg"
+  if [ "$force" = "1" ]; then rm -f -- "$recpath" || fail install_failed 4; fi
   rm -rf -- "$data" || fail install_failed 4
   mkdir -p -- "$data" || fail install_failed 4
   owned=1
@@ -151,6 +161,7 @@ IFS= read -r rec64 || fail protocol_error 7
 [ -n "$rec64" ] || fail protocol_error 7
 
 if [ "$installer" != uv ]; then
+  if [ "$force" = "1" ]; then rm -f -- "$recpath" || fail install_failed 4; fi
   rm -rf -- "$tools/$dg"
   mv -T -- "$work/data" "$tools/$dg" || fail install_failed 4
 fi

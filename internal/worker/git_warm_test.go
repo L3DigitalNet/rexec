@@ -18,7 +18,7 @@ func TestGitWarmRejectsChangedMetadataLauncherAndPython(t *testing.T) {
 	git := config.Tool{Backend: config.BackendPipx, Name: "git+https://example.invalid/tools/example-cli.git", Version: strings.Repeat("b", 40), Mechanism: config.MechanismGitCommit, Package: "example-cli", PackageVersion: "5.29.0", Executable: "example-cli", PythonRef: py.Canonical(), UVRef: uv.Canonical()}
 	req := newRequest(t, w, git, uv, py)
 	var gitID Identity
-	var pyContrib, gitContrib string
+	var pyContrib, uvContrib, gitContrib string
 	for _, id := range req.Identities {
 		root, err := w.layout.ToolPath(id.Digest())
 		if err != nil {
@@ -42,6 +42,8 @@ func TestGitWarmRejectsChangedMetadataLauncherAndPython(t *testing.T) {
 		}
 		if id.Backend == config.BackendCore {
 			pyContrib = contrib
+		} else if id.Name == "astral-sh/uv" {
+			uvContrib = contrib
 		}
 		raw, err := receipt.Encode()
 		if err != nil {
@@ -54,6 +56,14 @@ func TestGitWarmRejectsChangedMetadataLauncherAndPython(t *testing.T) {
 	if err := os.Symlink("/usr/bin/python3", filepath.Join(pyContrib, "bin", "python3")); err != nil {
 		t.Fatal(err)
 	}
+	uvExecutable := filepath.Join(uvContrib, "uv")
+	if err := os.WriteFile(uvExecutable, []byte("#!/bin/sh\nexit 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	//nolint:gosec // The private test fixture must be executable for the warm check.
+	if err := os.Chmod(uvExecutable, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	venv := filepath.Join(gitContrib, "example-cli")
 	if err := os.MkdirAll(filepath.Join(venv, "bin"), 0o700); err != nil {
 		t.Fatal(err)
@@ -62,8 +72,16 @@ func TestGitWarmRejectsChangedMetadataLauncherAndPython(t *testing.T) {
 		t.Fatal(err)
 	}
 	launcher := filepath.Join(venv, "bin", "example-cli")
-	goodLauncher := []byte("#!/bin/sh\nexec " + filepath.Join(venv, "bin", "python") + " \"$0\" \"$@\"\n")
-	if err := os.WriteFile(launcher, goodLauncher, 0o755); err != nil {
+	goodLauncher := []byte("#!/bin/sh\n'''exec' " + filepath.Join(venv, "bin", "python") + " \"$0\" \"$@\"\n' '''\n" +
+		"# -*- coding: utf-8 -*-\nimport sys\nfrom example_cli.cli import main\n" +
+		"if __name__ == \"__main__\":\n    if sys.argv[0].endswith(\"-script.pyw\"):\n" +
+		"        sys.argv[0] = sys.argv[0][:-11]\n    elif sys.argv[0].endswith(\".exe\"):\n" +
+		"        sys.argv[0] = sys.argv[0][:-4]\n    sys.exit(main())\n")
+	if err := os.WriteFile(launcher, goodLauncher, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	//nolint:gosec // The private test fixture must be executable for the warm check.
+	if err := os.Chmod(launcher, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink("../example-cli/bin/example-cli", filepath.Join(gitContrib, "bin", "example-cli")); err != nil {
@@ -112,6 +130,17 @@ func TestGitWarmRejectsChangedMetadataLauncherAndPython(t *testing.T) {
 		}
 	}
 	check(true)
+	if err := os.Remove(uvExecutable); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if err := os.WriteFile(uvExecutable, []byte("#!/bin/sh\nexit 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	//nolint:gosec // Restoring the private executable tests subsequent metadata checks.
+	if err := os.Chmod(uvExecutable, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(direct, []byte(strings.Replace(string(goodURL), git.Version, strings.Repeat("c", 40), 1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -119,11 +148,11 @@ func TestGitWarmRejectsChangedMetadataLauncherAndPython(t *testing.T) {
 	if err := os.WriteFile(direct, goodURL, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(launcher, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	if err := os.WriteFile(launcher, []byte("#!/bin/sh\n# "+filepath.Join(venv, "bin", "python")+"\nexec /bin/true\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	check(false)
-	if err := os.WriteFile(launcher, goodLauncher, 0o755); err != nil {
+	if err := os.WriteFile(launcher, goodLauncher, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(filepath.Join(venv, "bin", "python")); err != nil {
