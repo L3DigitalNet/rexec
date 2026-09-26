@@ -453,11 +453,9 @@ func TestLossPassThroughTransportLossStaysCompletionUnknown(t *testing.T) {
 	p.rootConfig(t, "")
 	w := installFakeWorker(t)
 	stageExclusionObject(t, workspaceFor(w, t))
-	// The wrapper's remote command is the one that begins with `cd `, so only
-	// the command transport is dropped: the holder's session is untouched.
-	t.Setenv("REXEC_TEST_SSH_FAIL_MATCH", "cd *")
-
-	code := run([]string{"--", "true"})
+	// Exit 255 after go-ahead retains ssh's documented status ambiguity;
+	// rejecting the wrapper before its reply would prove non-execution.
+	code := run([]string{"--", "sh", "-c", "exit 255"})
 	_, stderr := p.output()
 	if code != statusCompletionUnknown {
 		t.Fatalf("exit status = %d, want %d (stderr %q)", code, statusCompletionUnknown, stderr)

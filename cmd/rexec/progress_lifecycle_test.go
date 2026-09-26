@@ -208,7 +208,7 @@ func TestVerboseProgressPreservesFailureStatuses(t *testing.T) {
 		pull    bool
 	}{
 		{"sync", statusSyncFailure, func(t *testing.T, _ *fakeWorker) { t.Setenv("REXEC_TEST_RSYNC_EXIT", "12") }, false},
-		{"transport", statusCompletionUnknown, func(t *testing.T, _ *fakeWorker) { t.Setenv("REXEC_TEST_SSH_KILL_MATCH", "cd *") }, false},
+		{"transport before go-ahead", statusWorkerUnavailable, func(t *testing.T, _ *fakeWorker) { t.Setenv("REXEC_TEST_SSH_KILL_MATCH", "cd *") }, false},
 		{"tools", statusSetupUnsatisfied, func(_ *testing.T, w *fakeWorker) { w.abortConverge = true }, false},
 		{"pull", statusPullOnly, func(t *testing.T, _ *fakeWorker) { t.Setenv("REXEC_TEST_RSYNC_PULL_EXIT", "5") }, true},
 	} {

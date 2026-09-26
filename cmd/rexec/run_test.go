@@ -608,9 +608,9 @@ func TestNoFaultEverStartsTheCommandLocally(t *testing.T) {
 			arrange:    func(t *testing.T, _ *inproc, _ *fakeWorker) { t.Setenv("REXEC_TEST_RSYNC_KILL", "1") },
 		},
 		{
-			name:       "transport dies once the command may have started",
-			wantStatus: statusCompletionUnknown,
-			wantReason: reasonCompletionUnknown,
+			name:       "transport dies before wrapper go-ahead",
+			wantStatus: statusWorkerUnavailable,
+			wantReason: reasonWorkerUnavailable,
 			arrange:    func(t *testing.T, _ *inproc, _ *fakeWorker) { t.Setenv("REXEC_TEST_SSH_KILL_MATCH", "cd *") },
 		},
 	} {
@@ -1807,9 +1807,9 @@ func TestTransportLossNeverRetriesTheCommand(t *testing.T) {
 	p := newInproc(t)
 	p.rootConfig(t, "")
 	installFakeWorker(t)
-	t.Setenv("REXEC_TEST_SSH_FAIL_MATCH", "cd *")
-
-	if code := run([]string{"--", "sh", "-c", "true"}); code != statusCompletionUnknown {
+	// A normal ssh exit 255 is deliberately ambiguous, even after the
+	// wrapper's go-ahead. Rejecting the wrapper itself would be pre-start.
+	if code := run([]string{"--", "sh", "-c", "exit 255"}); code != statusCompletionUnknown {
 		t.Fatalf("exit status = %d, want %d", code, statusCompletionUnknown)
 	}
 	attempts := 0

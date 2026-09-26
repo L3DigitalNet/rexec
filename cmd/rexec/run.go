@@ -29,9 +29,10 @@ import (
 //
 // The phase order below is the contract, not an implementation detail. Every
 // step before [phaseExecute] must complete successfully or the invocation ends
-// with the requested command provably never started; from [phaseExecute] onward
-// completion may be unknown, which is what forbids retry and artifact pull
-// (NFR-002, ERR-008, ERR-009).
+// with the requested command provably never started. During [phaseExecute],
+// only the wrapper's go-ahead permits the command to start; after that boundary
+// completion may be unknown, forbidding retry and artifact pull (NFR-002,
+// ERR-008, ERR-009).
 //
 // There is no local execution path anywhere in this file. That absence is the
 // requirement: FR-006 makes zero local starts an observable property across
@@ -488,21 +489,33 @@ func (rc *runContext) execute(
 	}
 	rec.observeExec(time.Since(execStart))
 	if runErr != nil {
+		if !stdin.sentGoAhead() && ctx.Err() != nil {
+			if group := stdout.groupID(); group > 1 {
+				rc.terminateRemoteGroup(ctx, group)
+			}
+			return rc.fail(rec, reasonPreCommandCancelled, cancellationError(ctx.Err(), rc.client.Host, phaseExecute))
+		}
 		if remote.KindOf(runErr) == remote.ClientFailure {
 			// The local ssh process never started, so the requested command
 			// provably did not either. Classifying that as completion-unknown
 			// would forbid the retry the caller is entitled to make.
 			return rc.fail(rec, reasonClientConfig, runErr)
 		}
-		if !stdin.sentGoAhead() && ctx.Err() != nil {
-			// Cancelled while the wrapper was still short of the go-ahead —
-			// blocked in its own shared flock wait behind a legitimate
-			// exclusive hold, or anywhere earlier. No go-ahead was ever
-			// written, so nothing started and nothing is unknown: this is
-			// ERR-008, and never ERR-012, because nothing failed to acquire
-			// and no acquired hold was observed lost.
-			rc.terminateRemoteGroup(ctx, stdout.groupID())
-			return rc.fail(rec, reasonPreCommandCancelled, runErr)
+		if !stdin.sentGoAhead() {
+			// The wrapper cannot run the requested argv before our reply.
+			// Run's generic transport classification has no knowledge of that
+			// boundary, so discard its completion-unknown diagnostic here.
+			if group := stdout.groupID(); group > 1 {
+				rc.terminateRemoteGroup(ctx, group)
+			}
+			cause := runErr
+			var transportErr *remote.Error
+			if errors.As(runErr, &transportErr) {
+				cause = transportErr.Err
+			}
+			return rc.fail(rec, reasonWorkerUnavailable, &remote.Error{
+				Kind: remote.RemoteUnavailable, Op: "command wrapper", Host: rc.client.Host, Err: cause,
+			})
 		}
 		// Completion is unknown after a transport failure, so artifacts are not
 		// pulled and the command is never re-run: a partially written output
