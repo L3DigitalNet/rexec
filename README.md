@@ -21,7 +21,7 @@ ln -sf "$PWD/bin/rexec" ~/.local/bin/rexec
 Make sure `~/.local/bin` is on `PATH`. To update, run `git pull && make build`; the symlink keeps pointing at the freshly built binary. On a machine without a clone or a Go toolchain, download a versioned binary (linux-amd64, darwin-arm64) with a checksum from the [GitHub Releases](https://github.com/L3DigitalNet/rexec/releases) page instead, and install it under the plain `rexec` name:
 
 ```bash
-install -m 0755 rexec-v0.7.0-linux-amd64 ~/.local/bin/rexec
+install -m 0755 rexec-v0.9.0-linux-amd64 ~/.local/bin/rexec
 ```
 
 `go install ./cmd/rexec` also remains available as a from-source path.
@@ -62,7 +62,7 @@ rexec -- uv run pytest
 
 `rexec --help` prints the complete manual, and `rexec help <topic>` covers `config`, `tools`, `migrate`, `exclusions`, `git-context`, `parallel`, `caches`, `logging`, and `exit-codes`; the binary carries its own documentation.
 
-See `docs/usage.md` for the full CLI reference, including the migration from v0.1 and the v0.7.0 coupled cutover and rollback procedure. The normative contract is split between `docs/specs/rexec-tool.md` and `docs/specs/rexec-worker-lxc.md`; the v0.7.0 release evidence is recorded in `docs/evidence/rexec-v0.7.0/release-acceptance.md` as the release is verified.
+See [the CLI reference](docs/usage.md) for current usage, the migration from v0.1, and the v0.7.0 coupled worker-contract cutover and rollback procedure. The normative contract is split between [the client specification](docs/specs/rexec-tool.md) and [the worker specification](docs/specs/rexec-worker-lxc.md). [The v0.9.0 release evidence](docs/evidence/rexec-v0.9.0/release-acceptance.md) records publication and acceptance; [deployed state](docs/handoff/deployed.md) records the installed client and worker contract.
 
 ## Development
 

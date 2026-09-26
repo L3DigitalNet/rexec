@@ -12,6 +12,9 @@
   - No worker baseline, store, or configuration delta applies to this release.
   - Rollback unit `bin/rexec-v0.9.0-rollback/` preserves the checksum-verified v0.8.0 client; the rollback restore was not exercised.
   - Full detail: `docs/evidence/rexec-v0.9.0/release-acceptance.md`.
+- The worker on the reference host retains the v2 worker contract deployed with v0.7.0: `worker-baseline-v2`, `store-v2`, and compact scratch at `/srv/rexec/s`.
+  - Worker memory caps were recorded deployed with v0.8.0; the external task was closed.
+  - v0.9.0 makes no worker change; the historical deployment entries retain the cutover and acceptance evidence.
 
 ## Historical deployments
 

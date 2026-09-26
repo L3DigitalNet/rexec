@@ -19,11 +19,11 @@ rexec help [topic]
 
 Every command runs on the worker. There is no local execution path and no fallback: any failure before the command start fails the invocation with a classified status, and the requested command provably never ran anywhere. Once the command may have started, it is never retried, because the worker may already have had side effects. To run something locally, run it directly — `rexec` is not in that path.
 
-This page describes the v0.2 hard cut and the v0.7.0 worker-contract update. The normative contract is split between `docs/specs/rexec-tool.md` (client) and `docs/specs/rexec-worker-lxc.md` (worker); the two release and roll back as one unit.
+This page describes v0.9.0 and the v2 worker contract introduced in v0.7.0. The normative contract is split between `docs/specs/rexec-tool.md` (client) and `docs/specs/rexec-worker-lxc.md` (worker). A client release that changes the worker contract requires a coupled upgrade or rollback; v0.9.0 changes only the client.
 
 ## PREREQUISITES
 
-- Run commands from inside a Git working tree. The repository root is the synchronization boundary and the location of the one configuration file; `help` and `--version` are the only forms that work outside a repository.
+- Run commands from inside a Git working tree. The repository root is the synchronization boundary and the location of the one configuration file; help forms, `--version`, and its `version` subcommand alias work outside a repository.
 - Configure the worker as the `rexec` destination in `~/.ssh/config`. `rexec` passes that single alias to OpenSSH as one destination argument and relies on SSH configuration for hostname, user, port, and key selection.
 - Install `git`, `rsync`, and `ssh` locally, and a POSIX shell plus `rsync` on the worker. Enabling `[sync] git_context` additionally requires `git` on the worker; the managed worker baseline guarantees it (`docs/specs/rexec-worker-lxc.md` FR-001). Authentication must work noninteractively, because `rexec` always connects with `BatchMode=yes`.
 - Run a worker that satisfies `docs/specs/rexec-worker-lxc.md`, including the pinned mise release the client was built against. A worker reporting a different baseline, store, protocol, receipt, or layout schema, or a different mise release, is refused before anything is installed or changed.
@@ -45,7 +45,7 @@ ln -sf "$PWD/bin/rexec" ~/.local/bin/rexec
 Make sure `~/.local/bin` is on `PATH`. Update with `git pull && make build`; `rexec --version` reports the release version. Machines without a clone or a Go toolchain can instead download a versioned binary (linux-amd64, darwin-arm64) with a checksum from GitHub Releases and install it under the plain `rexec` name:
 
 ```bash
-install -m 0755 rexec-v0.7.0-linux-amd64 ~/.local/bin/rexec
+install -m 0755 rexec-v0.9.0-linux-amd64 ~/.local/bin/rexec
 ```
 
 `go install ./cmd/rexec` also remains available as a from-source path.
@@ -364,7 +364,7 @@ A failed reachability check (`ssh` never reaching the worker) appends a `— tai
 
 ### `rexec sync`
 
-Converges the declared tool environment and synchronizes the workspace without executing a command. It takes the normal workspace lock and prints the mirror path and convergence-pass count; `--no-wait` is supported. With `[sync] git_context` enabled, `rexec sync` also materializes and proves the Git context, exiting `22` if the proof fails, so a later `rexec -- <command>` never pays for that materialization itself.
+Converges the declared tool environment and synchronizes the workspace without executing a command. It takes the normal workspace lock and prints the mirror path and convergence-pass count; `--no-wait` is supported. With `[sync] git_context` enabled, `rexec sync` also materializes and proves the Git context, exiting `22` if the proof fails. Each later `rexec -- <command>` repeats materialization and proof so it uses the current local Git context.
 
 ### Verbose progress
 
