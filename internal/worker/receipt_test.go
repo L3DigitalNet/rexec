@@ -38,6 +38,25 @@ func TestReceiptRoundTrips(t *testing.T) {
 	}
 }
 
+func TestGitReceiptRequiresObservedCommitAndLauncherHash(t *testing.T) {
+	id := IdentityFor(config.Tool{Backend: config.BackendPipx, Name: "git+https://example.invalid/tools/example-cli.git", Version: strings.Repeat("a", 40), Mechanism: config.MechanismGitCommit, Package: "example-cli", PackageVersion: "5.29.0", Executable: "example-cli"}, "linux-x86_64")
+	id.PythonDigest = strings.Repeat("b", 64)
+	id.UVDigest = strings.Repeat("c", 64)
+	r := publishedReceipt(id)
+	r.Evidence = EvidenceGitCommit
+	if got := ReasonOf(r.Validate(id)); got != ReasonReceiptMalformed {
+		t.Fatalf("missing launcher hash reason = %q, want %q", got, ReasonReceiptMalformed)
+	}
+	r.LauncherSHA256 = strings.Repeat("d", 64)
+	if err := r.Validate(id); err != nil {
+		t.Fatalf("valid Git receipt rejected: %v", err)
+	}
+	r.Evidence = EvidenceBackendRegistry
+	if got := ReasonOf(r.Validate(id)); got != ReasonReceiptMismatch {
+		t.Fatalf("wrong Git evidence reason = %q, want %q", got, ReasonReceiptMismatch)
+	}
+}
+
 // A receipt edited after publication must never activate. The digest recorded
 // alongside the identity is what makes the edit detectable.
 func TestReceiptTamperDetection(t *testing.T) {
@@ -134,6 +153,7 @@ func TestAdmittedMechanismsMatchFrozenPolicy(t *testing.T) {
 		config.MechanismNative:           true,
 		config.MechanismDeclaredChecksum: true,
 		config.MechanismBackendRegistry:  true,
+		config.MechanismGitCommit:        true,
 	}
 	if len(admittedMechanisms) != len(want) {
 		t.Fatalf("mechanism vocabulary drifted: %v", admittedMechanisms)

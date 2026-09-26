@@ -736,7 +736,7 @@ CORE NAMES, DECLARED UNQUALIFIED
 
     [tools]
     go = "1.26.5"
-    python = "3.13.1"
+    python = "3.14.0"
 
   A key carrying the core: prefix is not one you may write. That prefix is the canonical
   identity these names normalize to internally, and a configuration that spells it is
@@ -757,9 +757,19 @@ QUALIFIED BACKENDS
     github   must declare exactly one of that same verify option or
              checksum = "sha256:<64 hex characters>"
     http     must declare url and checksum; it has no native verification at all
-    cargo, npm, pipx, go, gem
+    cargo, npm, pipx registry packages, go, gem
              accept neither option; their integrity is the authenticated registry they
              are fetched from, and a receipt says exactly that and no more
+
+  pipx Git is an explicit second pipx form: the key is
+  "pipx:git+https://host/repository.git" and version is a full lowercase 40-hex
+  commit. Declare package, package_version, and executable so rexec can check
+  the installed distribution metadata, PEP 610 URL and commit, console entry
+  point, runtime Python, and launcher before publishing a Git receipt. Userinfo,
+  query strings, fragments, non-HTTPS URLs, and moving refs are refused.
+  Declare one exact python core tool and one exact aqua:astral-sh/uv or
+  github:astral-sh/uv tool. Git installation uses that uv identity; changing
+  either runtime changes the Git store address.
 
   A backend that runs under a core runtime requires that runtime to be declared too: npm
   under node, pipx under python, gem under ruby, cargo under rust and go modules under go.
@@ -777,6 +787,12 @@ QUALIFIED BACKENDS
     version = "1.2.3"
     url = "https://example.invalid/mytool-1.2.3.tar.gz"
     checksum = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+    [tools."pipx:git+https://example.invalid/tools/example-cli.git"]
+    version = "0123456789abcdef0123456789abcdef01234567"
+    package = "example-cli"
+    package_version = "5.29.0"
+    executable = "example-cli"
 
   Sub-tables must follow the unqualified keys, because TOML ends the [tools] table at the
   first sub-table header.

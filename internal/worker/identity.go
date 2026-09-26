@@ -22,17 +22,23 @@ import (
 // output, which follows struct field order, so reordering fields re-keys the
 // entire store. Add new fields at the end and only alongside a schema bump.
 type Identity struct {
-	Schema      string `json:"schema"`
-	Backend     string `json:"backend"`
-	Name        string `json:"name"`
-	Version     string `json:"version"`
-	Platform    string `json:"platform"`
-	URL         string `json:"url,omitempty"`
-	Verify      string `json:"verify,omitempty"`
-	Checksum    string `json:"checksum,omitempty"`
-	Mechanism   string `json:"mechanism"`
-	MiseVersion string `json:"mise_version"`
-	StoreSchema string `json:"store_schema"`
+	Schema         string `json:"schema"`
+	Backend        string `json:"backend"`
+	Name           string `json:"name"`
+	Version        string `json:"version"`
+	Platform       string `json:"platform"`
+	URL            string `json:"url,omitempty"`
+	Verify         string `json:"verify,omitempty"`
+	Checksum       string `json:"checksum,omitempty"`
+	Mechanism      string `json:"mechanism"`
+	MiseVersion    string `json:"mise_version"`
+	StoreSchema    string `json:"store_schema"`
+	Package        string `json:"package,omitempty"`
+	PackageVersion string `json:"package_version,omitempty"`
+	Executable     string `json:"executable,omitempty"`
+	PythonDigest   string `json:"python_digest,omitempty"`
+	UVDigest       string `json:"uv_digest,omitempty"`
+	Installer      string `json:"installer,omitempty"`
 }
 
 // IdentityFor resolves one frozen configuration declaration into the exact
@@ -43,19 +49,27 @@ type Identity struct {
 // verification before this point, and duplicating those rules here would let
 // the two copies drift.
 func IdentityFor(t config.Tool, platform string) Identity {
-	return Identity{
-		Schema:      IdentitySchema,
-		Backend:     t.Backend,
-		Name:        t.Name,
-		Version:     t.Version,
-		Platform:    platform,
-		URL:         t.URL,
-		Verify:      t.Verify,
-		Checksum:    t.Checksum,
-		Mechanism:   t.Mechanism,
-		MiseVersion: config.MiseVersion,
-		StoreSchema: StoreSchema,
+	id := Identity{
+		Schema:         IdentitySchema,
+		Backend:        t.Backend,
+		Name:           t.Name,
+		Version:        t.Version,
+		Platform:       platform,
+		URL:            t.URL,
+		Verify:         t.Verify,
+		Checksum:       t.Checksum,
+		Mechanism:      t.Mechanism,
+		MiseVersion:    config.MiseVersion,
+		StoreSchema:    StoreSchema,
+		Package:        t.Package,
+		PackageVersion: t.PackageVersion,
+		Executable:     t.Executable,
 	}
+	if t.IsGitPipx() {
+		id.Schema = GitIdentitySchema
+		id.Installer = "uv"
+	}
+	return id
 }
 
 // Canonical returns the human-facing identity "<backend>:<name>@<version>". It
@@ -110,6 +124,9 @@ func (i Identity) MiseOptions() map[string]string {
 	}
 	if i.Checksum != "" {
 		opts["checksum"] = i.Checksum
+	}
+	if i.Package != "" {
+		opts["package_name"] = i.Package
 	}
 	return opts
 }

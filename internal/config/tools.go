@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -101,6 +102,9 @@ const (
 	// authenticated package registry it is fetched from, with no
 	// rexec-observable per-artifact check.
 	MechanismBackendRegistry = "backend_registry"
+	// MechanismGitCommit means installed distribution metadata names the
+	// declared HTTPS repository and full commit.
+	MechanismGitCommit = "git_commit_observed"
 )
 
 // Declared native verification mechanisms (the `verify` option).
@@ -167,9 +171,16 @@ type Tool struct {
 	// Verify and Checksum are the declared integrity inputs; Mechanism is the
 	// single resolved claim derived from them by
 	// verification-evidence-policy-v1.
-	Verify    string
-	Checksum  string
-	Mechanism string
+	Verify         string
+	Checksum       string
+	Mechanism      string
+	Package        string
+	PackageVersion string
+	Executable     string
+	// PythonRef and UVRef identify exact declarations whose complete worker
+	// identities are bound into a Git tool's digest before installation.
+	PythonRef string
+	UVRef     string
 }
 
 // Canonical returns the identity used for requests, receipts and fixtures:
@@ -211,6 +222,37 @@ var checksumPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 // A Git URL or owner/repo key would otherwise receive that claim despite
 // lacking supported immutable source verification.
 var pipxRegistryNamePattern = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$`)
+var gitCommitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
+var executablePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// IsGitPipx identifies the supported immutable Git source form.
+func (t Tool) IsGitPipx() bool {
+	return t.Backend == BackendPipx && strings.HasPrefix(t.Name, "git+")
+}
+
+// ValidateGitPipx confines the new source form to a credential-free HTTPS
+// repository, a full commit, and exact installed package/command expectations.
+func ValidateGitPipx(t Tool) error {
+	key := t.Key
+	if !t.IsGitPipx() {
+		return nil
+	}
+	source := strings.TrimPrefix(t.Name, "git+")
+	u, err := url.Parse(source)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" || !strings.HasSuffix(u.Path, ".git") || strings.Contains(u.Path, "..") || strings.ContainsAny(source, " \t\r\n") {
+		return errorf(ReasonToolVerificationUnobservable, key, "pipx Git source must be a credential-free HTTPS .git URL without query or fragment")
+	}
+	if !gitCommitPattern.MatchString(t.Version) {
+		return errorf(ReasonToolVersionFloating, key, "pipx Git version must be a full lowercase 40-hex commit")
+	}
+	if !pipxRegistryNamePattern.MatchString(t.Package) || t.PackageVersion == "" || !executablePattern.MatchString(t.Executable) {
+		return errorf(ReasonToolIncomplete, key, "pipx Git requires package, package_version, and executable")
+	}
+	if err := validateVersion(key, t.PackageVersion); err != nil {
+		return err
+	}
+	return nil
+}
 
 // validateVersion enforces exactness. The rule is deliberately a rejection
 // list plus a "must contain a digit" floor rather than a strict semver
@@ -281,7 +323,7 @@ func splitToolKey(key string) (backend, name string, err error) {
 		return "", "", errorf(ReasonToolKeyQualifiedCore, key,
 			"%q is a pinned mise core tool and is declared by unqualified name; use %q", rest, rest)
 	}
-	if prefix == BackendPipx && !pipxRegistryNamePattern.MatchString(rest) {
+	if prefix == BackendPipx && !strings.HasPrefix(rest, "git+") && !pipxRegistryNamePattern.MatchString(rest) {
 		return "", "", errorf(ReasonToolVerificationUnobservable, key,
 			"pipx identity %q must be a registry package name; Git and URL sources lack supported immutable source verification", rest)
 	}
@@ -301,6 +343,13 @@ func supportedBackends() []string {
 // that has already passed key and version validation.
 func resolveVerification(t *Tool) error {
 	key := t.Key
+	if t.IsGitPipx() {
+		if t.Verify != "" || t.Checksum != "" {
+			return errorf(ReasonToolVerificationInvalid, key, "pipx Git source uses observed commit metadata; verify and checksum are unsupported")
+		}
+		t.Mechanism = MechanismGitCommit
+		return nil
+	}
 	if t.Verify != "" && t.Verify != VerifyCosign && t.Verify != VerifyGitHubAttestation {
 		return errorf(ReasonToolVerificationInvalid, key, "%s", verifyMechanismGuidance)
 	}

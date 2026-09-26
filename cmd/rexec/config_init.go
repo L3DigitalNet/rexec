@@ -93,7 +93,7 @@ host = "rexec"
 #
 # The pinned mise core names are used unqualified:
 #go = "1.26.5"
-#python = "3.13.1"
+#python = "3.14.0"
 #node = "24.4.0"
 #
 # Everything else needs an explicit backend-qualified identity; registry shorthand is
@@ -107,6 +107,20 @@ host = "rexec"
 #[tools."github:BurntSushi/ripgrep"]
 #version = "14.1.1"
 #checksum = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+# A pipx Git source requires a full 40-hex commit, its installed distribution
+# name/version and console command, plus exact python and astral-sh/uv tools.
+# The uv declaration can use github with a real artifact checksum or aqua with
+# observed native verification. Replace the placeholder checksum before use.
+#[tools."github:astral-sh/uv"]
+#version = "0.12.3"
+#checksum = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+#
+#[tools."pipx:git+https://example.invalid/tools/example-cli.git"]
+#version = "0123456789abcdef0123456789abcdef01234567"
+#package = "example-cli"
+#package_version = "5.29.0"
+#executable = "example-cli"
 #
 #[tools."http:mytool"]
 #version = "1.2.3"

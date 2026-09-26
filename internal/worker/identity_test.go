@@ -27,17 +27,23 @@ func sampleIdentity() Identity {
 func TestIdentityDigestCoversEveryField(t *testing.T) {
 	base := sampleIdentity()
 	mutations := map[string]func(*Identity){
-		"schema":       func(i *Identity) { i.Schema = "exact-tool-identity-v2" },
-		"backend":      func(i *Identity) { i.Backend = config.BackendAqua },
-		"name":         func(i *Identity) { i.Name = "cli/other" },
-		"version":      func(i *Identity) { i.Version = "2.62.1" },
-		"platform":     func(i *Identity) { i.Platform = "linux-aarch64" },
-		"url":          func(i *Identity) { i.URL = "https://example.invalid/a.tar.gz" },
-		"verify":       func(i *Identity) { i.Verify = config.VerifyCosign },
-		"checksum":     func(i *Identity) { i.Checksum = "sha256:" + strings.Repeat("b", 64) },
-		"mechanism":    func(i *Identity) { i.Mechanism = config.MechanismNative },
-		"mise_version": func(i *Identity) { i.MiseVersion = "2026.9.0" },
-		"store_schema": func(i *Identity) { i.StoreSchema = "store-v1" },
+		"schema":          func(i *Identity) { i.Schema = "exact-tool-identity-v2" },
+		"backend":         func(i *Identity) { i.Backend = config.BackendAqua },
+		"name":            func(i *Identity) { i.Name = "cli/other" },
+		"version":         func(i *Identity) { i.Version = "2.62.1" },
+		"platform":        func(i *Identity) { i.Platform = "linux-aarch64" },
+		"url":             func(i *Identity) { i.URL = "https://example.invalid/a.tar.gz" },
+		"verify":          func(i *Identity) { i.Verify = config.VerifyCosign },
+		"checksum":        func(i *Identity) { i.Checksum = "sha256:" + strings.Repeat("b", 64) },
+		"mechanism":       func(i *Identity) { i.Mechanism = config.MechanismNative },
+		"mise_version":    func(i *Identity) { i.MiseVersion = "2026.9.0" },
+		"store_schema":    func(i *Identity) { i.StoreSchema = "store-v1" },
+		"package":         func(i *Identity) { i.Package = "other" },
+		"package_version": func(i *Identity) { i.PackageVersion = "2.0.0" },
+		"executable":      func(i *Identity) { i.Executable = "other" },
+		"python_digest":   func(i *Identity) { i.PythonDigest = strings.Repeat("a", 64) },
+		"uv_digest":       func(i *Identity) { i.UVDigest = strings.Repeat("b", 64) },
+		"installer":       func(i *Identity) { i.Installer = "uv" },
 	}
 	seen := map[string]string{base.Digest(): "base"}
 	for field, mutate := range mutations {

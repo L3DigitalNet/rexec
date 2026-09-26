@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"io"
 	"os"
@@ -90,12 +91,32 @@ func NewRequest(c Compatibility, tools []config.Tool, workspace, requestID strin
 		return Request{}, failf(ReasonRequestInvalid, "converge", "", "request id is required for correlation")
 	}
 	ids := make([]Identity, 0, len(tools))
+	byRef := make(map[string]Identity, len(tools))
 	for _, t := range tools {
-		ids = append(ids, IdentityFor(t, c.Platform))
+		id := IdentityFor(t, c.Platform)
+		ids = append(ids, id)
+		byRef[t.Canonical()] = id
+	}
+	for n, t := range tools {
+		if !t.IsGitPipx() {
+			continue
+		}
+		py, pyOK := byRef[t.PythonRef]
+		uv, uvOK := byRef[t.UVRef]
+		if !pyOK || !uvOK || py.Backend != config.BackendCore || py.Name != "python" || uv.Name != "astral-sh/uv" {
+			return Request{}, failf(ReasonRequestInvalid, "converge", t.Canonical(), "Git runtime identities are absent or invalid")
+		}
+		ids[n].PythonDigest = py.Digest()
+		ids[n].UVDigest = uv.Digest()
 	}
 	// Sorting by digest makes the request, its result and every golden fixture
 	// independent of declaration order in the configuration file.
-	sort.Slice(ids, func(i, j int) bool { return ids[i].Digest() < ids[j].Digest() })
+	sort.Slice(ids, func(i, j int) bool {
+		if (ids[i].Installer == "uv") != (ids[j].Installer == "uv") {
+			return ids[i].Installer != "uv"
+		}
+		return ids[i].Digest() < ids[j].Digest()
+	})
 	return Request{
 		Schema:         RequestSchema,
 		ProtocolSchema: ProtocolSchema,
@@ -214,6 +235,21 @@ func (c *Converger) Warm(ctx context.Context, req Request) (map[string]Receipt, 
 		}
 		found[digest] = receipt
 	}
+	for _, id := range req.Identities {
+		if id.Installer != "uv" {
+			continue
+		}
+		receipt, ok := found[id.Digest()]
+		if !ok {
+			continue
+		}
+		_, pyOK := found[id.PythonDigest]
+		_, uvOK := found[id.UVDigest]
+		if !pyOK || !uvOK || !c.validateGitWarm(ctx, id, receipt) {
+			delete(found, id.Digest())
+			rejected[id.Digest()] = ReasonInstallFailed
+		}
+	}
 	return found, rejected, nil
 }
 
@@ -299,13 +335,14 @@ func (c *Converger) entryFor(id Identity, receipt Receipt, status string) Entry 
 // coldSession holds the state one transaction accumulates while its output is
 // still streaming.
 type coldSession struct {
-	evidence   []string
-	installRel string
-	hasBin     bool
-	statuses   []string
-	lock       []string
-	receipt    string
-	authorErr  error
+	evidence        []string
+	installRel      string
+	hasBin          bool
+	statuses        []string
+	lock            []string
+	receipt         string
+	authorErr       error
+	gitLauncherHash string
 }
 
 // cold runs one identity's bounded transaction and returns its published
@@ -416,6 +453,8 @@ func (c *Converger) exchange(stdin io.Writer, stdout io.Reader, cfg []byte, req 
 			// The transaction reports its lock wait so a caller can show that it
 			// is queued behind another mutation rather than hung (FR-006).
 			s.lock = append(s.lock, strings.TrimPrefix(line, markerLock))
+		case strings.HasPrefix(line, markerGitLauncher):
+			s.gitLauncherHash = strings.TrimPrefix(line, markerGitLauncher)
 		case strings.HasPrefix(line, markerReady):
 			c.answerReady(s, stdin, req, id)
 		}
@@ -445,6 +484,14 @@ func (s *coldSession) readInstall(rest string) {
 // supports a mechanism this declaration may claim and a receipt is authored, or
 // the client tells the worker to abort and nothing is ever published.
 func (c *Converger) answerReady(s *coldSession, stdin io.Writer, req Request, id Identity) {
+	if id.Installer == "uv" {
+		decoded, err := hex.DecodeString(s.gitLauncherHash)
+		if err != nil || len(decoded) != 32 || strings.ToLower(s.gitLauncherHash) != s.gitLauncherHash {
+			s.authorErr = failf(ReasonVerificationUnobserved, "converge", id.Canonical(), "Git launcher digest was not observed")
+			_, _ = io.WriteString(stdin, "ABORT\n")
+			return
+		}
+	}
 	mechanism, evidence, err := ObserveEvidence(collectEvidenceLines(s.evidence)).Mechanism(id)
 	if err != nil {
 		s.authorErr = err
@@ -462,6 +509,7 @@ func (c *Converger) answerReady(s *coldSession, stdin io.Writer, req Request, id
 		HasBin:          s.hasBin,
 		PublishedAtUnix: c.now().Unix(),
 		RequestID:       req.RequestID,
+		LauncherSHA256:  s.gitLauncherHash,
 	}
 	if err := validateInstallRelPath(receipt.InstallRelPath, id.Canonical()); err != nil {
 		s.authorErr = err

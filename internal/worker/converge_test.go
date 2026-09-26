@@ -26,6 +26,33 @@ func newRequest(t *testing.T, w *fakeWorker, tools ...config.Tool) Request {
 	return req
 }
 
+func TestGitRequestBindsRuntimeIdentitiesAndInstallsThemFirst(t *testing.T) {
+	w := newFakeWorker(t)
+	py := coreTool("python", "3.14.0")
+	uv := config.Tool{Backend: config.BackendGitHub, Name: "astral-sh/uv", Version: "0.12.3", Checksum: "sha256:" + strings.Repeat("a", 64), Mechanism: config.MechanismDeclaredChecksum}
+	git := config.Tool{Backend: config.BackendPipx, Name: "git+https://example.invalid/tools/example-cli.git", Version: strings.Repeat("b", 40), Mechanism: config.MechanismGitCommit, Package: "example-cli", PackageVersion: "5.29.0", Executable: "example-cli", PythonRef: py.Canonical(), UVRef: uv.Canonical()}
+	req := newRequest(t, w, git, uv, py)
+	if len(req.Identities) != 3 || req.Identities[2].Installer != "uv" || req.Identities[2].Schema != GitIdentitySchema {
+		t.Fatalf("identity order = %+v, want Git last", req.Identities)
+	}
+	id := req.Identities[2]
+	if id.PythonDigest != IdentityFor(py, req.Platform).Digest() || id.UVDigest != IdentityFor(uv, req.Platform).Digest() {
+		t.Fatalf("Git runtime digests = (%s,%s), want declared identities", id.PythonDigest, id.UVDigest)
+	}
+	changed := git
+	changed.PackageVersion = "5.29.1"
+	other := newRequest(t, w, changed, uv, py).Identities[2]
+	if id.Digest() == other.Digest() {
+		t.Fatal("package metadata expectation did not affect Git store address")
+	}
+	uv.Checksum = "sha256:" + strings.Repeat("c", 64)
+	git.UVRef = uv.Canonical()
+	other = newRequest(t, w, git, uv, py).Identities[2]
+	if id.Digest() == other.Digest() {
+		t.Fatal("uv artifact identity did not affect Git store address")
+	}
+}
+
 func (w *fakeWorker) installCount(t *testing.T) int {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join(w.root, "install-count"))

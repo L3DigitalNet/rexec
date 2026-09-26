@@ -374,9 +374,14 @@ func (r Root) Effective() []Setting {
 	}
 
 	for _, t := range r.Tools {
+		value := fmt.Sprintf("%s verification=%s", t.Version, t.Mechanism)
+		if t.IsGitPipx() {
+			value += fmt.Sprintf(" package=%s package_version=%s executable=%s python=%s uv=%s",
+				t.Package, t.PackageVersion, t.Executable, t.PythonRef, t.UVRef)
+		}
 		out = append(out, Setting{
 			Key:    "tools." + t.Canonical(),
-			Value:  fmt.Sprintf("%s verification=%s", t.Version, t.Mechanism),
+			Value:  value,
 			Source: SourceFile,
 		})
 	}

@@ -156,6 +156,67 @@ func TestToolDeclarationNormalization(t *testing.T) {
 	}
 }
 
+func TestPipxGitDeclarationRequiresExactSourceAndRuntime(t *testing.T) {
+	t.Parallel()
+	commit := strings.Repeat("a", 40)
+	git := `"pipx:git+https://example.invalid/tools/example-cli.git" = { version = "` + commit + `", package = "example-cli", package_version = "5.29.0", executable = "example-cli" }`
+	uv := `"github:astral-sh/uv" = { version = "0.12.3", checksum = "sha256:` + strings.Repeat("b", 64) + `" }`
+	root, err := loadTools(t, git, `python = "3.14.0"`, uv)
+	if err != nil {
+		t.Fatalf("exact Git declaration rejected: %v", err)
+	}
+	for _, tool := range root.Tools {
+		if !tool.IsGitPipx() {
+			continue
+		}
+		if tool.Mechanism != config.MechanismGitCommit || tool.PythonRef != "core:python@3.14.0" || tool.UVRef != "github:astral-sh/uv@0.12.3" {
+			t.Fatalf("Git resolution = %+v", tool)
+		}
+		shown := false
+		for _, setting := range root.Effective() {
+			if setting.Key != "tools."+tool.Canonical() {
+				continue
+			}
+			shown = strings.Contains(setting.Value, "package=example-cli") && strings.Contains(setting.Value, "package_version=5.29.0") && strings.Contains(setting.Value, "executable=example-cli") && strings.Contains(setting.Value, "python=core:python@3.14.0") && strings.Contains(setting.Value, "uv=github:astral-sh/uv@0.12.3")
+		}
+		if !shown {
+			t.Fatal("effective configuration omitted Git source expectations")
+		}
+		return
+	}
+	t.Fatal("Git tool absent")
+}
+
+func TestPipxGitRejectsUnsafeOrIncompleteSources(t *testing.T) {
+	t.Parallel()
+	commit := strings.Repeat("a", 40)
+	options := `, package = "example-cli", package_version = "5.29.0", executable = "example-cli"`
+	uv := `"github:astral-sh/uv" = { version = "0.12.3", checksum = "sha256:` + strings.Repeat("b", 64) + `" }`
+	cases := []struct {
+		name, source, version, suffix string
+	}{
+		{"moving ref", "https://example.invalid/tools/example-cli.git", "main", options},
+		{"short ref", "https://example.invalid/tools/example-cli.git", "abc123", options},
+		{"userinfo", "https://token@example.invalid/tools/example-cli.git", commit, options},
+		{"query", "https://example.invalid/tools/example-cli.git?x=1", commit, options},
+		{"fragment", "https://example.invalid/tools/example-cli.git#main", commit, options},
+		{"non HTTPS", "http://example.invalid/tools/example-cli.git", commit, options},
+		{"missing package", "https://example.invalid/tools/example-cli.git", commit, `, package_version = "5.29.0", executable = "example-cli"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `"pipx:git+` + tc.source + `" = { version = "` + tc.version + `"` + tc.suffix + ` }`
+			if _, err := loadTools(t, body, `python = "3.14.0"`, uv); err == nil {
+				t.Fatalf("accepted %s", body)
+			}
+		})
+	}
+	valid := `"pipx:git+https://example.invalid/tools/example-cli.git" = { version = "` + commit + `"` + options + ` }`
+	if _, err := loadTools(t, valid, `python = "3.14.0"`); config.ReasonOf(err) != config.ReasonToolRuntimeMissing {
+		t.Fatalf("missing uv runtime reason = %q, want %q", config.ReasonOf(err), config.ReasonToolRuntimeMissing)
+	}
+}
+
 func TestToolDeclarationRejections(t *testing.T) {
 	t.Parallel()
 
@@ -262,8 +323,8 @@ func TestToolDeclarationRejections(t *testing.T) {
 			name:        "pipx Git URL",
 			body:        `"pipx:git+https://github.com/astral-sh/ruff.git" = "0.8.4"`,
 			runtimes:    []string{`python = "3.13.1"`},
-			wantReason:  config.ReasonToolVerificationUnobservable,
-			wantMessage: []string{"pipx:git+https://github.com/astral-sh/ruff.git", "immutable source verification"},
+			wantReason:  config.ReasonToolVersionFloating,
+			wantMessage: []string{"full lowercase 40-hex commit"},
 		},
 		{
 			name:        "gem without its runtime",

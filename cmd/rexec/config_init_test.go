@@ -152,6 +152,15 @@ func TestRootTemplateParsesWhenUncommented(t *testing.T) {
 	if len(cfg.Tools) == 0 {
 		t.Error("the template documents no [tools] declaration that actually decodes")
 	}
+	gitFound := false
+	for _, tool := range cfg.Tools {
+		if tool.IsGitPipx() {
+			gitFound = tool.Mechanism == config.MechanismGitCommit && tool.PackageVersion == "5.29.0" && tool.UVRef != ""
+		}
+	}
+	if !gitFound {
+		t.Error("the uncommented template lacks a complete Git source declaration")
+	}
 	if len(cfg.Debian.Packages) == 0 {
 		t.Error("the template documents no [provision.debian] packages that actually decode")
 	}

@@ -515,6 +515,11 @@ func TestToolsTopicListsEveryCoreNameAndBackend(t *testing.T) {
 	if !strings.Contains(topic.body, config.MiseVersion) {
 		t.Error("the tools topic does not name the pinned mise release the grammar is frozen against")
 	}
+	for _, want := range []string{"pipx:git+https://", "full lowercase 40-hex", "package_version", "astral-sh/uv", "PEP 610"} {
+		if !strings.Contains(topic.body, want) {
+			t.Errorf("the tools topic omits Git source guidance %q", want)
+		}
+	}
 }
 
 // Help must reach stdout with status 0. Routing it through the flag package's

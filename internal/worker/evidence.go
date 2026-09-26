@@ -14,6 +14,7 @@ const (
 	MechanismNative           = config.MechanismNative
 	MechanismDeclaredChecksum = config.MechanismDeclaredChecksum
 	MechanismBackendRegistry  = config.MechanismBackendRegistry
+	MechanismGitCommit        = config.MechanismGitCommit
 )
 
 // Evidence tokens recorded in receipts. They are a closed vocabulary rather
@@ -27,6 +28,7 @@ const (
 	EvidenceRegistryChecksum  = "registry_checksum_verified"
 	EvidenceDeclaredChecksum  = "declared_checksum_enforced"
 	EvidenceBackendRegistry   = "backend_registry_integrity"
+	EvidenceGitCommit         = "git_commit_observed"
 	evidenceLineLimit         = 512
 	evidenceMaxObservedLines  = 400
 	evidenceCollectionMarker  = "rexec-evidence:"
@@ -62,6 +64,7 @@ type Observation struct {
 	Attestation      bool
 	SLSA             bool
 	RegistryChecksum bool
+	GitCommit        bool
 
 	// Truncated records that the worker stopped collecting evidence at the
 	// bound. It never upgrades a claim; it exists so a fail-closed rejection can
@@ -85,6 +88,8 @@ func ObserveEvidence(lines []string) Observation {
 			line = line[:evidenceLineLimit]
 		}
 		switch {
+		case line == EvidenceGitCommit:
+			o.GitCommit = true
 		case cosignPattern.MatchString(line):
 			o.Cosign = true
 		case attestationPatter.MatchString(line):
@@ -119,6 +124,11 @@ func ObserveEvidence(lines []string) Observation {
 func (o Observation) Mechanism(id Identity) (mechanism, evidence string, err error) {
 	tool := id.Canonical()
 	switch id.Mechanism {
+	case MechanismGitCommit:
+		if !o.GitCommit {
+			return "", "", o.unobserved(tool, MechanismGitCommit)
+		}
+		return MechanismGitCommit, EvidenceGitCommit, nil
 	case MechanismNative:
 		switch id.Verify {
 		case config.VerifyCosign:

@@ -796,6 +796,8 @@ func applyTools(cfg *Root, raw rawRoot) error {
 	sort.Strings(keys)
 
 	declaredCore := map[string]bool{}
+	var uvRefs []string
+	pythonRef := ""
 	tools := make([]Tool, 0, len(keys))
 	for _, key := range keys {
 		tool, err := parseTool(key, raw.Tools[key])
@@ -804,13 +806,20 @@ func applyTools(cfg *Root, raw rawRoot) error {
 		}
 		if tool.Backend == BackendCore {
 			declaredCore[tool.Name] = true
+			if tool.Name == "python" {
+				pythonRef = tool.Canonical()
+			}
+		}
+		if (tool.Backend == BackendGitHub || tool.Backend == BackendAqua) && tool.Name == "astral-sh/uv" {
+			uvRefs = append(uvRefs, tool.Canonical())
 		}
 		tools = append(tools, tool)
 	}
 
 	// The runtime check runs after the whole table is parsed: declaration order
 	// in TOML is not significant, so `npm:typescript` before `node` is valid.
-	for _, tool := range tools {
+	for i := range tools {
+		tool := &tools[i]
 		runtime, needs := runtimeDependency[tool.Backend]
 		if !needs || declaredCore[runtime] {
 			continue
@@ -818,6 +827,17 @@ func applyTools(cfg *Root, raw rawRoot) error {
 		return errorf(ReasonToolRuntimeMissing, "tools."+tool.Key,
 			"the %s backend runs under %s, which this configuration does not declare; add %s = \"<exact version>\" to [tools]",
 			tool.Backend, runtime, runtime)
+	}
+	for i := range tools {
+		if !tools[i].IsGitPipx() {
+			continue
+		}
+		if pythonRef == "" || len(uvRefs) != 1 {
+			return errorf(ReasonToolRuntimeMissing, "tools."+tools[i].Key,
+				"pipx Git requires one exact python declaration and one exact aqua:astral-sh/uv or github:astral-sh/uv declaration")
+		}
+		tools[i].PythonRef = pythonRef
+		tools[i].UVRef = uvRefs[0]
 	}
 
 	sort.Slice(tools, func(i, j int) bool { return tools[i].Canonical() < tools[j].Canonical() })
@@ -852,9 +872,15 @@ func parseTool(key string, value any) (Tool, error) {
 				tool.Verify = s
 			case "checksum":
 				tool.Checksum = s
+			case "package":
+				tool.Package = s
+			case "package_version":
+				tool.PackageVersion = s
+			case "executable":
+				tool.Executable = s
 			default:
 				return Tool{}, errorf(ReasonUnknownKey, qualifiedKey,
-					"unknown declaration field %q (expected: version, url, verify, checksum)", field)
+					"unknown declaration field %q (expected: version, url, verify, checksum, package, package_version, executable)", field)
 			}
 		}
 	default:
@@ -862,14 +888,23 @@ func parseTool(key string, value any) (Tool, error) {
 			"a declaration is an exact version string or a table declaring one")
 	}
 
-	if err := validateVersion(qualifiedKey, tool.Version); err != nil {
-		return Tool{}, err
+	if !tool.IsGitPipx() {
+		if err := validateVersion(qualifiedKey, tool.Version); err != nil {
+			return Tool{}, err
+		}
 	}
 	if tool.Backend == BackendHTTP && strings.TrimSpace(tool.URL) == "" {
 		return Tool{}, errorf(ReasonToolIncomplete, qualifiedKey, "the http backend requires an artifact url")
 	}
 	if tool.Backend != BackendHTTP && tool.URL != "" {
 		return Tool{}, errorf(ReasonUnknownKey, qualifiedKey, "url is only valid for the http backend")
+	}
+	if tool.IsGitPipx() {
+		if err := ValidateGitPipx(tool); err != nil {
+			return Tool{}, requalify(err, qualifiedKey)
+		}
+	} else if tool.Package != "" || tool.PackageVersion != "" || tool.Executable != "" {
+		return Tool{}, errorf(ReasonUnknownKey, qualifiedKey, "package, package_version, and executable are only valid for pipx Git sources")
 	}
 	tool.Key = key
 	if err := resolveVerification(&tool); err != nil {

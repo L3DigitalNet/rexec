@@ -67,6 +67,9 @@ const (
 	// IdentitySchema names the exact-tool identity whose digest addresses
 	// shared bytes.
 	IdentitySchema = "exact-tool-identity-v1"
+	// GitIdentitySchema extends the identity with installed package and complete
+	// runtime digests while leaving existing registry store addresses intact.
+	GitIdentitySchema = "exact-tool-identity-git-v1"
 
 	// BaselineSchema is the operator-owned worker baseline generation this
 	// client requires. Operations publishes it in the baseline manifest; a

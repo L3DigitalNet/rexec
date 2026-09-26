@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"path"
 	"slices"
@@ -31,11 +32,14 @@ type Receipt struct {
 	// catches any post-publication edit to either half.
 	IdentityDigest string `json:"identity_digest"`
 
-	// Mechanism is the verification that actually ran, restricted to the three
-	// honest values in verification-evidence-policy-v1. Evidence is the
+	// Mechanism is the verification that actually ran, restricted to the
+	// admitted vocabulary. Evidence is the
 	// sanitized marker that justified it.
 	Mechanism string `json:"mechanism"`
 	Evidence  string `json:"evidence"`
+	// LauncherSHA256 detects a changed executable on warm reuse. It is set
+	// only for the Git path, whose venv must stay at its final absolute address.
+	LauncherSHA256 string `json:"launcher_sha256,omitempty"`
 
 	// InstallRelPath is the fixed final contribution address relative to the
 	// identity's store directory. HasBin records whether the physically resolved
@@ -102,6 +106,8 @@ func (r Receipt) Validate(want Identity) error {
 	case r.Identity.StoreSchema != StoreSchema:
 		return failf(ReasonStoreSchemaMismatch, "receipt", tool,
 			"receipt was written under store schema %q, not %q", r.Identity.StoreSchema, StoreSchema)
+	case want.Installer == "uv" && r.Identity.Schema != GitIdentitySchema:
+		return failf(ReasonReceiptMismatch, "receipt", tool, "Git receipt has a foreign identity schema")
 	}
 	if r.IdentityDigest != r.Identity.Digest() {
 		return failf(ReasonReceiptTampered, "receipt", tool,
@@ -114,6 +120,15 @@ func (r Receipt) Validate(want Identity) error {
 	if !admittedMechanisms[r.Mechanism] {
 		return failf(ReasonReceiptMalformed, "receipt", tool,
 			"receipt claims unknown verification mechanism %q", r.Mechanism)
+	}
+	if want.Mechanism == MechanismGitCommit && (r.Mechanism != MechanismGitCommit || r.Evidence != EvidenceGitCommit) {
+		return failf(ReasonReceiptMismatch, "receipt", tool, "Git receipt lacks observed commit evidence")
+	}
+	if want.Mechanism == MechanismGitCommit {
+		decoded, err := hex.DecodeString(r.LauncherSHA256)
+		if err != nil || len(decoded) != 32 || strings.ToLower(r.LauncherSHA256) != r.LauncherSHA256 {
+			return failf(ReasonReceiptMalformed, "receipt", tool, "Git launcher digest is missing or invalid")
+		}
 	}
 	if err := validateInstallRelPath(r.InstallRelPath, tool); err != nil {
 		return err
@@ -150,4 +165,5 @@ var admittedMechanisms = map[string]bool{
 	MechanismNative:           true,
 	MechanismDeclaredChecksum: true,
 	MechanismBackendRegistry:  true,
+	MechanismGitCommit:        true,
 }

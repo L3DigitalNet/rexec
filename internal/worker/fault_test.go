@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/L3DigitalNet/rexec/internal/config"
 )
 
 // An interruption between the installed tree landing in the store and the
@@ -73,6 +75,67 @@ func TestInterruptedPublishLeavesNoActiveIdentity(t *testing.T) {
 	}
 	if err := receipt.Validate(id); err != nil {
 		t.Fatalf("republished receipt is invalid: %v", err)
+	}
+}
+
+// A Git transaction owns the final tree only after lock acquisition and its
+// own replacement. Failure before that point must preserve published bytes.
+func TestGitPrelockFailuresPreservePublishedTree(t *testing.T) {
+	for _, mode := range []string{"bad input", "lock unavailable"} {
+		t.Run(mode, func(t *testing.T) {
+			w := newFakeWorker(t)
+			id := IdentityFor(config.Tool{Backend: config.BackendPipx, Name: "git+https://example.invalid/tools/example-cli.git", Version: strings.Repeat("a", 40), Mechanism: config.MechanismGitCommit, Package: "example-cli", PackageVersion: "5.29.0", Executable: "example-cli"}, "linux-x86_64")
+			id.PythonDigest = strings.Repeat("b", 64)
+			id.UVDigest = strings.Repeat("c", 64)
+			root, err := w.layout.ToolPath(id.Digest())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(root, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			sentinel := filepath.Join(root, "keep")
+			if err := os.WriteFile(sentinel, []byte("published"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(w.layout.Receipts, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			receipt := filepath.Join(w.layout.Receipts, id.Digest()+".json")
+			if err := os.WriteFile(receipt, []byte("keep"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			layout := w.layout
+			input := "\n"
+			if mode == "lock unavailable" {
+				layout.LockPath = w.root // Opening a directory as the lock file fails before ownership.
+				cfg, err := MiseConfig(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				input = base64.StdEncoding.EncodeToString(cfg) + "\n"
+			}
+			argv, err := ConvergeArgv(layout, id, DefaultConvergeParams(), true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stdout strings.Builder
+			code, err := w.transport().Run(t.Context(), Op{Name: "converge", Argv: argv, Stdin: strings.NewReader(input), Stdout: &stdout, Stderr: io.Discard})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if code == 0 {
+				t.Fatalf("%s unexpectedly succeeded: %s", mode, stdout.String())
+			}
+			got, err := os.ReadFile(sentinel)
+			if err != nil || string(got) != "published" {
+				t.Fatalf("%s changed published tree: %q, %v", mode, got, err)
+			}
+			got, err = os.ReadFile(receipt)
+			if err != nil || string(got) != "keep" {
+				t.Fatalf("%s changed receipt: %q, %v", mode, got, err)
+			}
+		})
 	}
 }
 
