@@ -5,7 +5,7 @@
 - `go.mod` defines the `rexec` module and toolchain.
 - `Makefile` is the canonical Go command owner; editor and CI entry points delegate to it.
 - `cmd/rexec` is the CLI entry point: argument parsing, subcommand dispatch, exit-code classification.
-  - `run.go` gives each command a private `scratch/rexec-<invocation-id>` `TMPDIR` beside the mirror, refusing a symlinked or non-directory scratch parent.
+  - `run.go` creates each command's private `TMPDIR` below worker-owned `/srv/rexec/s/<10-hex>/<8-hex>`, outside the mirror and store, with a full-identity owner marker.
   - `run.go`'s leader script also holds a shared `flock` lease on the workspace's `last-used` stamp for the command's lifetime, re-touched on `EXIT`.
   - `reclaim.go`/`manage.go` (`clean --cache`) NUL-frame worker listings, since a workspace name is untrusted input; each removal is rechecked before it runs.
   - FR-029 Git context reference: one hardlinked object store keyed on the Git common directory, shared across every workspace of that repository.
@@ -25,7 +25,7 @@
   - A `<lock>.holder` sidecar attributes a busy lock best-effort (live pid, unchanged sidecar); surfaced by `rexec status`.
 - `internal/config` — loads and merges rexec's typed TOML configuration.
 - `internal/parallel` — decides remote concurrency, including argv rewriting for `--jobs`.
-- `internal/exec` — runs external commands (ssh, rsync, and local fallback processes).
+- `internal/exec` — runs client subprocesses such as ssh and rsync; requested commands execute only on the worker.
 - `internal/remote` — the SSH transport that runs a local intent as a remote command.
   - `stamp.go` defines the `last-used` marker refreshed on every run/sync; `reclaim` reads its age and `flock`s it to prove no run holds the workspace.
 - `internal/sync` — mirrors the authoritative local repository onto the remote workspace.
