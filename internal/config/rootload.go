@@ -541,6 +541,9 @@ func validatePreservePath(rel string) error {
 		return errors.New("rsync glob metacharacters are not allowed")
 	}
 	for part := range strings.SplitSeq(rel, "/") {
+		if part == ".." {
+			return errors.New("parent-directory components are not allowed")
+		}
 		if part == ".git" || part == ".rexec" {
 			return errors.New("the path overlaps mandatory local-only metadata")
 		}
