@@ -30,7 +30,7 @@ func TestReviewHolderFIFOIsNonblocking(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestReviewHolderFIFOIsNonblocking$")
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestReviewHolderFIFOIsNonblocking$") // #nosec G204 G702 -- reexecutes this test binary with a fixed test selector.
 	// Race-instrumented processes otherwise sleep for one second at exit,
 	// which would consume the entire nonblocking-read deadline.
 	cmd.Env = append(os.Environ(), "REVIEW_HOLDER_FIFO_CHILD="+path, "GORACE=atexit_sleep_ms=0")

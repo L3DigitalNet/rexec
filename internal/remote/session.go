@@ -195,7 +195,7 @@ func (s *Session) drain() {
 		s.drainErr = fmt.Errorf("session stdout: %w", err)
 		s.cancel()
 		if closeErr := s.stdoutRead.Close(); closeErr != nil {
-			s.drainErr = fmt.Errorf("%w (closing stdout: %v)", s.drainErr, closeErr)
+			s.drainErr = fmt.Errorf("%w (closing stdout: %w)", s.drainErr, closeErr)
 		}
 	}
 	close(s.drained)

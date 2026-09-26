@@ -10,7 +10,7 @@ import (
 // probe so trimming the protocol newline cannot conceal filename-byte loss.
 func TestReviewDiscoverPreservesTrailingWhitespace(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "repo ")
-	if out, err := exec.Command("git", "init", "--quiet", root).CombinedOutput(); err != nil {
+	if out, err := exec.Command("git", "init", "--quiet", root).CombinedOutput(); err != nil { // #nosec G204 -- fixed Git operation on this test's temporary repository.
 		t.Fatalf("git init: %v: %s", err, out)
 	}
 	want, err := canonicalize(root)

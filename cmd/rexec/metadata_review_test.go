@@ -22,7 +22,7 @@ func TestReviewRecorderPersistsEffectiveArgvCount(t *testing.T) {
 	defer r.close()
 	r.observeCommand([]string{"/usr/bin/go", "test", "-p", "24", "./..."})
 	r.finish(0, nil)
-	data, err := os.ReadFile(filepath.Join(root, runlog.DirName, runlog.HistoryName))
+	data, err := os.ReadFile(filepath.Join(root, runlog.DirName, runlog.HistoryName)) // #nosec G304 -- fixed history filename under this test's temporary root.
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +47,7 @@ func TestReviewHolderDoesNotPersistCallerNumericMarker(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	data, err := os.ReadFile(path + holderSidecarSuffix)
+	data, err := os.ReadFile(path + holderSidecarSuffix) // #nosec G304 -- fixed sidecar suffix on this test's temporary lock path.
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestReviewRecorderDoesNotPersistOpaqueError(t *testing.T) {
 	r := newRecorderIn(recorderEnv{repoRoot: root, logging: config.RootDefaults().Logging, level: slog.LevelWarn}, runlog.Record{Mode: runlog.ModeRemote})
 	defer r.close()
 	r.finish(statusClientOrCancelled, errors.New("wrapped error containing REVIEW_ERROR_CANARY"))
-	data, err := os.ReadFile(filepath.Join(root, runlog.DirName, runlog.HistoryName))
+	data, err := os.ReadFile(filepath.Join(root, runlog.DirName, runlog.HistoryName)) // #nosec G304 -- fixed history filename under this test's temporary root.
 	if err != nil {
 		t.Fatal(err)
 	}

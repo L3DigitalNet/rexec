@@ -1,7 +1,6 @@
 package remote
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"strings"
@@ -13,9 +12,7 @@ import (
 // alive after the only reader stopped makes holder acquisition wait forever.
 func TestOversizedSessionLineTerminatesProtocol(t *testing.T) {
 	requireShell(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	s, err := testClient(shRunner{}).StartSession(ctx, Command{
+	s, err := testClient(shRunner{}).StartSession(t.Context(), Command{
 		Argv:   []string{"sh", "-c", fmt.Sprintf("head -c %d /dev/zero; read ignored", 2*maxSessionLine)},
 		Stderr: io.Discard,
 	})
