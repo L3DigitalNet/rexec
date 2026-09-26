@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/L3DigitalNet/rexec/internal/exec"
@@ -939,7 +940,11 @@ func (s *Syncer) runGitContextPass(ctx context.Context, argv []string, stderr io
 	const gitContextRetries = 1
 	for attempt := 0; ; attempt++ {
 		tail := &stderrTail{w: stderr}
-		out, code, err := s.run(ctx, exec.Cmd{Argv: argv, Stderr: tail})
+		phase := "git-context-transfer"
+		if slices.Contains(argv, "--dry-run") {
+			phase = "git-context-proof"
+		}
+		out, code, err := s.runProgress(ctx, exec.Cmd{Argv: argv, Stderr: tail}, phase)
 		if err != nil {
 			return "", fmt.Errorf("sync: git context transfer: %w", err)
 		}

@@ -61,7 +61,7 @@ func (s *Syncer) cleanupPreservedPaths(ctx context.Context) (invocations int, re
 		}
 		dest := remoteSpec(s.Host, withTrailingSlash(destPath))
 		argv := BuildArgs(s.rsyncPath(), withTrailingSlash(source), dest, s.RemoteShell, rules, false)
-		_, code, runErr := s.run(ctx, exec.Cmd{Argv: argv, Stderr: s.Stderr})
+		_, code, runErr := s.runProgress(ctx, exec.Cmd{Argv: argv, Stderr: s.Stderr}, "mirror-recovery")
 		invocations++
 		if runErr != nil {
 			return invocations, fmt.Errorf("sync: rsync preserve cleanup: %w", runErr)

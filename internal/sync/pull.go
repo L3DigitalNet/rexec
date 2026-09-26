@@ -94,7 +94,7 @@ func (s *Syncer) pullOne(ctx context.Context, requested, destRoot string) error 
 	// rsync is handed the parent directory, not the target itself; see
 	// BuildPullArgs for why that is the only file/directory-agnostic form.
 	argv := BuildPullArgs(s.rsyncPath(), source, withTrailingSlash(parent), s.RemoteShell)
-	_, code, err := s.run(ctx, exec.Cmd{Argv: argv, Stderr: s.Stderr})
+	_, code, err := s.runProgress(ctx, exec.Cmd{Argv: argv, Stderr: s.Stderr}, "artifact-pull")
 	if err != nil {
 		return err
 	}

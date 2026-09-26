@@ -38,6 +38,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	stdsync "sync"
 	"unicode"
 
 	"github.com/L3DigitalNet/rexec/internal/config"
@@ -122,10 +123,10 @@ func (e *UnstableTreeError) Unwrap() error { return ErrUnstableTree }
 // output, its exit code, and an error that is non-nil only when the process
 // never ran or was cancelled.
 //
-// This mirrors [exec.Output] exactly so that the production implementation is
-// the identity, while tests substitute scripted rsync behaviour. Standard
-// output must be captured rather than streamed because convergence is decided
-// by reading --itemize-changes lines; standard error still streams to the user.
+// This mirrors [exec.Output] so tests can substitute scripted rsync behavior.
+// Production progress streams through a parser while retaining non-progress
+// output for convergence; injected runners return the same captured evidence.
+// Standard error still streams to the user.
 type RunFunc func(ctx context.Context, c exec.Cmd) (string, int, error)
 
 // ResolveRemotePathFunc resolves one root-relative artifact on the remote host.
@@ -139,9 +140,10 @@ type ResolveRemotePathFunc func(ctx context.Context, root, relative string) (str
 
 // Syncer performs one workspace's synchronization against one remote host.
 //
-// A Syncer is immutable once constructed and safe to reuse across a push and a
-// later artifact pull; it holds no connection state, because each rsync
-// invocation opens its own ssh channel (multiplexed by the caller's ssh
+// A Syncer configuration is immutable once constructed and safe to reuse
+// across a push and a later artifact pull. Only the lazy progress-capability
+// cache changes; a Syncer must not be copied after use. It holds no connection
+// state, because each rsync invocation opens its own ssh channel (multiplexed by the caller's ssh
 // configuration, spec §15.1).
 type Syncer struct {
 	// Host is the SSH alias of the remote worker. An empty Host addresses the
@@ -200,8 +202,16 @@ type Syncer struct {
 	// process's standard error.
 	Stderr io.Writer
 
-	// Run executes rsync. Nil means [exec.Output].
+	// Run executes rsync. Nil selects the production runner, which streams
+	// progress when enabled and otherwise uses [exec.Output].
 	Run RunFunc
+
+	// Progress receives synchronous pass-local processed-byte observations. Nil
+	// preserves the original invocation and output behavior. The callback must
+	// return promptly and must not mutate the Syncer.
+	Progress        func(ProgressEvent)
+	progressOnce    stdsync.Once
+	progressCapable bool
 
 	// ResolveRemotePath securely resolves a hosted artifact before rsync sees
 	// it. Hosted pulls fail closed when this callback is nil. Local-mode pulls
@@ -593,7 +603,11 @@ func (s *Syncer) push(ctx context.Context, itemize bool) (passResult, error) {
 		return passResult{invocations: cleanupInvocations}, err
 	}
 	argv := BuildArgs(s.rsyncPath(), s.source(), s.destination(), s.RemoteShell, s.filterRules(), itemize)
-	out, code, err := s.run(ctx, exec.Cmd{Argv: argv, Stderr: s.Stderr})
+	phase := "mirror-transfer"
+	if itemize {
+		phase = "mirror-verification"
+	}
+	out, code, err := s.runProgress(ctx, exec.Cmd{Argv: argv, Stderr: s.Stderr}, phase)
 	if err != nil {
 		return passResult{invocations: cleanupInvocations + 1}, fmt.Errorf("sync: rsync push: %w", err)
 	}
