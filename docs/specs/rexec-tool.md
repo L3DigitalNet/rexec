@@ -529,7 +529,7 @@ No secret values are part of `.rexec.toml`. SSH credentials remain owned by Open
 
 ### 17.1 Definition of Done
 
-The current reliability correction requires caller-policy tests for run/sync repair, doctor repair of existing rejected identities, missing-tool/package non-acquisition, and read-only setup checks and compatibility probes; transaction-wide timeout and activation-directory health tests; reviewed compatible v2 fixtures; and integrated plus live acceptance. These checks remain pending for the new correction. Recorded v0.9.0 acceptance covers FR-037 at its released scope.
+The current reliability correction requires caller-policy tests for run/sync repair, doctor repair of existing rejected identities, missing-tool/package non-acquisition, and read-only setup checks and compatibility probes; transaction-wide timeout and activation-directory health tests; reviewed compatible v2 fixtures; and integrated private-fixture verification recorded by the parent. Live correction acceptance is separate and remains pending. Recorded v0.9.0 acceptance covers FR-037 at its released scope.
 
 **Historical: v0.6.0.** The following checklist records the FR-029/FR-031 delivery sequence; completed release evidence is under `docs/evidence/rexec-v0.6.0/`. Its retained unchecked entries are historical checklist state, not a new claim that v0.6.0 remains unreleased.
 
@@ -593,7 +593,7 @@ A requirement whose clauses span classifications names each one, because the spl
 | FR-002 | Root regular-file and dirty/untracked config cases | Baseline v0.2.0 | Mapping pending |
 | FR-003 | Invalid/legacy config, `.rexecignore`, and inactive user-config cases | Baseline v0.2.0 | Mapping pending |
 | FR-004 | Exact backend/runtime resolution fixtures | Baseline v0.2.0 | Mapping pending |
-| FR-005 | Cold/warm convergence plus missing/dangling/escaped final-contribution rejection and locked repair and caller-policy negative controls (run/sync/setup, doctor existing-only, setup-check read-only) in `internal/worker/converge_test.go`, `fault_test.go`, `receipt_test.go`, and `cmd/rexec/run_test.go` | Baseline v0.2.0; durable contribution released in v0.7.0; caller policy revised 2026-09-26 | Historical v0.7.0 HTTP acceptance recorded; new repair/deadline/bin/probe acceptance pending |
+| FR-005 | Cold/warm convergence plus missing/dangling/escaped final-contribution rejection and locked repair and caller-policy negative controls (run/sync/setup, doctor existing-only, setup-check read-only) in `internal/worker/converge_test.go`, `fault_test.go`, `receipt_test.go`, and `cmd/rexec/run_test.go` | Baseline v0.2.0; durable contribution released in v0.7.0; caller policy revised 2026-09-26 | Historical v0.7.0 HTTP acceptance recorded; integrated private-fixture results for new repair/deadline/bin-presence/probe checks remain parent-owned; live correction acceptance pending |
 | FR-006 | Local-start canary across every fault class | Baseline v0.2.0 | Mapping pending |
 | FR-007 | Canonical root/source-host identity and containment properties | Baseline v0.2.0 | Mapping pending |
 | FR-008 | Dirty/untracked/deletion/exclusion/unstable-tree synchronization, including a locally removed directory whose mirror copy holds only excluded content (`TestIntegrationDeletesOrphanDirectoryHoldingExcludedContent` in `internal/sync/integration_test.go`) | Baseline v0.2.0; the perishable-exclusion and worktree-hiding clauses released in v0.4.0 (FR-025, FR-026) | Mapping pending; Recorded for the FR-025 and FR-026 clauses through those rows |
