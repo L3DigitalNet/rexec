@@ -163,7 +163,7 @@ func TestReviewWarmRejectsMissingBin(t *testing.T) {
 	// Escaped JSON field names have the same decoded meaning as Encode's spelling.
 	// The remote path check must use that typed meaning rather than search JSON text.
 	raw = []byte(strings.Replace(string(raw), `"has_bin":true`, `"has_\u0062in" : true`, 1))
-	if err := os.WriteFile(w.receiptPath(id), raw, 0o600); err != nil {
+	if err := os.WriteFile(w.receiptPath(id), raw, 0o600); err != nil { //nolint:gosec // fixture receipt path is derived from its validated identity digest
 		t.Fatal(err)
 	}
 	receipt, err := DecodeReceipt(raw)
@@ -183,7 +183,7 @@ func TestReviewWarmRejectsMissingBin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(w.receiptPath(id), raw, 0o600); err != nil {
+	if err := os.WriteFile(w.receiptPath(id), raw, 0o600); err != nil { //nolint:gosec // fixture receipt path is derived from its validated identity digest
 		t.Fatal(err)
 	}
 	found, rejected, err = c.Warm(t.Context(), req)

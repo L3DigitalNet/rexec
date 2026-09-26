@@ -380,6 +380,7 @@ owned=0
 publishing=0
 job=
 watchdog=
+cleanup_mode=0
 holder=$$
 timeoutbase="$tmp/.$dg.$$.deadline"
 
@@ -408,21 +409,61 @@ terminate_install() {
 run_phase_io() {
   phase_out="$1"; phase_err="$2"; phase_in="$3"
   shift 3
-  rm -f -- "$timeoutbase.pgid"
+  : >"$timeoutbase.pgid"
   (
     exec 9>&-
+    trap - HUP INT TERM
     [ "$phase_in" = - ] || exec <"$phase_in"
     [ "$phase_out" = - ] || exec >"$phase_out"
     [ "$phase_err" = - ] || exec 2>"$phase_err"
     exec setsid sh -c 'printf "%s\n" "$$" >"$1" || exit 90; shift; exec "$@"' rexec-phase "$timeoutbase.pgid" "$@"
   ) &
   job=$!
+  cleanup_timer=
+  if [ "$cleanup_mode" = 1 ]; then
+    # Failure cleanup has no transaction watchdog left. Give its owned helper
+    # a bounded wait without signalling the holder and recursively entering fail.
+    (
+      exec 9>&-
+      napping=
+      trap '[ -n "$napping" ] && kill "$napping" 2>/dev/null; exit 0' TERM
+      sleep "$grace" & napping=$!
+      wait "$napping"
+      napping=
+      terminate_install
+    ) &
+    cleanup_timer=$!
+  fi
   wait "$job"; phase_rc=$?
+  if [ -n "$cleanup_timer" ]; then
+    kill -TERM "$cleanup_timer" 2>/dev/null
+    wait "$cleanup_timer" 2>/dev/null
+  fi
   job=
-  rm -f -- "$timeoutbase.pgid"
+  : >"$timeoutbase.pgid"
   return "$phase_rc"
 }
 run_phase() { run_phase_io - - /dev/null "$@"; }
+# Match command substitution's removal of trailing LF bytes while preserving
+# embedded newlines, spaces, and a final unterminated line. The holder reads its
+# own regular capture file with builtins, so no unowned cat can defer its trap.
+read_capture() {
+  captured=
+  capture_line=
+  capture_lf='
+'
+  while IFS= read -r capture_line || [ -n "$capture_line" ]; do
+    captured="$captured$capture_line$capture_lf"
+    capture_line=
+  done <"$1"
+  while [ "${captured%"$capture_lf"}" != "$captured" ]; do
+    captured=${captured%"$capture_lf"}
+  done
+}
+capture_phase() {
+  run_phase_io "$timeoutbase.capture" /dev/null /dev/null "$@" || return "$?"
+  read_capture "$timeoutbase.capture"
+}
 stop_watchdog() {
   [ -n "$watchdog" ] || return 0
   kill -TERM "$watchdog" 2>/dev/null
@@ -432,29 +473,45 @@ stop_watchdog() {
 }
 cleanup_deadline() {
   stop_watchdog
-  rm -f -- "$timeoutbase.timeout" "$timeoutbase.pgid" "$timeoutbase.df"
+  cleanup_mode=1
+  trap '' HUP INT TERM
+  exec 9>&-
+  run_phase rm -f -- "$timeoutbase.timeout" "$timeoutbase.df" "$timeoutbase.capture" || :
+  # The phase record must remain readable until the bounded cleanup helper and
+  # its timer have both finished. Unlink it only after the lock has been closed.
+  rm -f -- "$timeoutbase.pgid"
 }
 
-emit_receipt() { printf 'rexec-receipt %s %s\n' "$dg" "$(base64 < "$recpath" | tr -d '\n')"; }
+emit_receipt() {
+  if [ -z "$watchdog" ]; then
+    printf 'rexec-receipt %s %s\n' "$dg" "$(base64 < "$recpath" | tr -d '\n')"
+    return 0
+  fi
+  capture_phase sh -c 'base64 <"$1" | tr -d "\n"' rexec-receipt "$recpath" || fail protocol_error 7
+  printf 'rexec-receipt %s %s\n' "$dg" "$captured"
+}
 fail() {
+  stop_watchdog
+  cleanup_mode=1
+  trap '' HUP INT TERM
   # Once publication starts, any failure must withdraw its receipt, including
   # a timeout racing the final rename. Older warm receipts are never owned here.
   if [ "$publishing" = 1 ]; then
-    rm -f -- "$recpath" "$receipts/.$dg.tmp" 2>/dev/null || :
+    run_phase_io /dev/null /dev/null /dev/null rm -f -- "$recpath" "$receipts/.$dg.tmp" || :
   fi
   if [ "$installer" = uv ]; then
     # Only a final tree acquired under the lock belongs to this transaction.
     # Preflight and lock failures must not delete a previously published tree.
-    [ "$owned" = 0 ] || rm -rf -- "$tools/$dg" 2>/dev/null || :
-    [ -z "$work" ] || rm -rf -- "$work" 2>/dev/null || :
+    [ "$owned" = 0 ] || run_phase_io /dev/null /dev/null /dev/null rm -rf -- "$tools/$dg" || :
+    [ -z "$work" ] || run_phase_io /dev/null /dev/null /dev/null rm -rf -- "$work" || :
   fi
   printf 'rexec-status %s\n' "$1"; exit "$2"
 }
 emit_evidence() {
   [ -f "$work/install.err" ] || return 0
-  grep -E 'Cosign verified|GitHub artifact attestations verified|SLSA provenance verified successfully|checksum' -- "$work/install.err" 2>/dev/null |
+  run_phase sh -c 'grep -E "Cosign verified|GitHub artifact attestations verified|SLSA provenance verified successfully|checksum" -- "$1" 2>/dev/null |
     head -n 400 |
-    while IFS= read -r line; do printf 'rexec-evidence:%s\n' "$line"; done
+    while IFS= read -r line; do printf "rexec-evidence:%s\n" "$line"; done' rexec-evidence "$work/install.err"
   return 0
 }
 
@@ -493,12 +550,14 @@ watchdog=$!
 if [ "$force" = "0" ] && [ -f "$recpath" ]; then printf 'rexec-status warm\n'; emit_receipt; exit 0; fi
 if [ "$force" = "1" ]; then
   [ -f "$recpath" ] || { printf 'rexec-status stale\n'; exit 10; }
-  current=$(base64 < "$recpath" | tr -d '\n') || fail protocol_error 7
+  capture_phase sh -c 'base64 <"$1" | tr -d "\n"' rexec-snapshot "$recpath" || fail protocol_error 7
+  current=$captured
   [ "$current" = "$snapshot" ] || { printf 'rexec-status stale\n'; exit 10; }
 fi
 
 run_phase_io "$timeoutbase.df" /dev/null /dev/null df -Pk -- "$tools" || fail capacity 5
-avail=$(awk 'NR==2 {print $4}' "$timeoutbase.df")
+capture_phase awk 'NR==2 {print $4}' "$timeoutbase.df" || fail capacity 5
+avail=$captured
 case "$avail" in ''|*[!0-9]*) fail capacity 5 ;; esac
 [ "$avail" -ge "$minfree" ] || fail capacity 5
 
@@ -539,13 +598,15 @@ emit_evidence
 [ "$rc" -eq 0 ] || fail install_failed 4
 
 run_phase_io "$work/where.out" /dev/null /dev/null mise where "$key@$ver" || fail install_failed 4
-where=$(cat -- "$work/where.out")
+read_capture "$work/where.out" || fail install_failed 4
+where=$captured
 case "$where" in
   "$data"/*) ;;
   *) fail install_failed 4 ;;
 esac
 [ -d "$where" ] || fail install_failed 4
-resolved=$(cd -P -- "$where" 2>/dev/null && pwd -P) || fail install_failed 4
+capture_phase sh -c 'cd -P -- "$1" 2>/dev/null && pwd -P' rexec-resolve "$where" || fail install_failed 4
+resolved=$captured
 case "$resolved" in
   "$data"/*) resolved_rel=${resolved#"$data"/} ;;
   *) fail install_failed 4 ;;
@@ -554,13 +615,15 @@ if [ "$installer" = uv ]; then
   run_phase_io "$work/launcher.out" /dev/null /dev/null env REXEC_GIT_WHERE="$where" REXEC_GIT_PACKAGE="$package" REXEC_GIT_PACKAGE_VERSION="$package_version" \
     REXEC_GIT_EXECUTABLE="$executable" REXEC_GIT_SOURCE="$source_url" REXEC_GIT_COMMIT="$ver" \
     REXEC_GIT_PYTHON="$pybin/python3" "$pybin/python3" -c "$validation" || fail install_failed 4
-  launcher_hash=$(cat -- "$work/launcher.out")
+  read_capture "$work/launcher.out" || fail install_failed 4
+  launcher_hash=$captured
   printf 'rexec-git-launcher %s\n' "$launcher_hash"
   printf 'rexec-evidence:git_commit_observed\n'
 fi
 hasbin=false
 [ -d "$resolved/bin" ] && hasbin=true
-printf 'rexec-install %s %s\n' "$(printf '%s' '.rexec-contribution' | base64 | tr -d '\n')" "$hasbin"
+capture_phase sh -c 'printf "%s" "$1" | base64 | tr -d "\n"' rexec-install-path '.rexec-contribution' || fail protocol_error 7
+printf 'rexec-install %s %s\n' "$captured" "$hasbin"
 
 printf 'rexec-ready %s\n' "$dg"
 IFS= read -r rec64 || fail protocol_error 7
@@ -582,9 +645,9 @@ run_phase ln -s -- "$resolved_rel" "$tools/$dg/.rexec-contribution" || fail inst
 printf '%s' "$rec64" >"$work/receipt.base64"
 run_phase_io "$receipts/.$dg.tmp" - "$work/receipt.base64" base64 -d || fail install_failed 4
 run_phase mv -- "$receipts/.$dg.tmp" "$recpath" || fail install_failed 4
-stop_watchdog
-trap - HUP INT TERM
-rm -rf -- "$work"
+run_phase rm -rf -- "$work" || fail install_failed 4
 printf 'rexec-status installed\n'
 emit_receipt
+stop_watchdog
+trap - HUP INT TERM
 exit 0`
