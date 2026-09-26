@@ -1,6 +1,8 @@
 // Progress parsing requires rsync's progress2 format. Capability probing keeps
 // older clients usable; parsing removes only complete numeric progress records
-// so convergence and Git-object repair retain their original stdout evidence.
+// so convergence and Git-object repair retain non-progress record content.
+// Non-progress CR framing becomes LF to preserve line boundaries; rsync escapes
+// filename control characters, so this never rewrites a literal filename CR.
 package sync
 
 import (
@@ -61,7 +63,7 @@ func (s *Syncer) runProgress(ctx context.Context, c exec.Cmd, phase string) (str
 // immediately rather than letting a filename or diagnostic grow parser memory.
 const progressRecordLimit = 512
 
-var progressRecord = regexp.MustCompile(`^\s*([0-9][0-9,]*)\s+[0-9]+%\s+[0-9.]+[kMGT]?B/s\s+[0-9]+:[0-9]{2}:[0-9]{2}(\s+\(xfr#[0-9]+, (to|ir)-chk=[0-9]+/[0-9]+\))?\s*$`)
+var progressRecord = regexp.MustCompile(`^\s*([0-9][0-9,]*)\s+[0-9]+%\s+[0-9.]+[kMGT]?B/s\s+(?:[0-9]+:[0-9]{2}:[0-9]{2}|\?\?:\?\?:\?\?)(\s+\(xfr#[0-9]+, (to|ir)-chk=[0-9]+/[0-9]+\))?\s*$`)
 
 type progressParser struct {
 	pending     []byte
@@ -73,7 +75,11 @@ type progressParser struct {
 func (p *progressParser) Write(data []byte) (int, error) {
 	for _, b := range data {
 		if p.passthrough {
-			p.evidence.WriteByte(b)
+			if b == '\r' {
+				p.evidence.WriteByte('\n')
+			} else {
+				p.evidence.WriteByte(b)
+			}
 			if b == '\r' || b == '\n' {
 				p.passthrough = false
 			}
@@ -110,7 +116,11 @@ func (p *progressParser) record(delimiter []byte) {
 		}
 	}
 	p.evidence.Write(p.pending)
-	p.evidence.Write(delimiter)
+	if len(delimiter) == 1 && delimiter[0] == '\r' {
+		p.evidence.WriteByte('\n')
+	} else {
+		p.evidence.Write(delimiter)
+	}
 	p.pending = p.pending[:0]
 }
 

@@ -125,7 +125,8 @@ func (e *UnstableTreeError) Unwrap() error { return ErrUnstableTree }
 //
 // This mirrors [exec.Output] so tests can substitute scripted rsync behavior.
 // Production progress streams through a parser while retaining non-progress
-// output for convergence; injected runners return the same captured evidence.
+// output for convergence with CR framing normalized to LF; injected runners
+// return the same captured evidence.
 // Standard error still streams to the user.
 type RunFunc func(ctx context.Context, c exec.Cmd) (string, int, error)
 

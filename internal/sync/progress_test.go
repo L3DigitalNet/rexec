@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -199,5 +200,49 @@ func TestProgressDistinguishesMirrorRecovery(t *testing.T) {
 	}
 	if passes != 5 || rm.calls != 1 {
 		t.Fatalf("passes=%d removals=%d, want 5 and 1", passes, rm.calls)
+	}
+}
+
+func TestProgressParserUnknownTime(t *testing.T) {
+	var bytes []uint64
+	p := &progressParser{observe: func(n uint64) { bytes = append(bytes, n) }}
+	input := "\r  1,234  12%  1.20MB/s  ??:??:?? (xfr#2, to-chk=3/5)\r>f+++++++++ file\n"
+	for _, b := range []byte(input) {
+		if _, err := p.Write([]byte{b}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.finish()
+	if len(bytes) != 1 || bytes[0] != 1234 {
+		t.Fatalf("bytes = %v, want [1234]", bytes)
+	}
+	if got := p.evidence.String(); got != ">f+++++++++ file\n" {
+		t.Fatalf("evidence = %q", got)
+	}
+}
+
+func TestProgressParserUnexpectedCRRecords(t *testing.T) {
+	for _, diagnostic := range []string{"rsync: unexpected numeric format", strings.Repeat("x", 10000)} {
+		t.Run(fmt.Sprintf("length-%d", len(diagnostic)), func(t *testing.T) {
+			p := &progressParser{observe: func(n uint64) { t.Fatalf("unexpected observation %d", n) }}
+			input := diagnostic + "\r>f+++++++++ canary\\#015name\n"
+			for _, b := range []byte(input) {
+				if _, err := p.Write([]byte{b}); err != nil {
+					t.Fatal(err)
+				}
+				if len(p.pending) > progressRecordLimit {
+					t.Fatalf("pending length = %d", len(p.pending))
+				}
+			}
+			p.finish()
+			out := p.evidence.String()
+			want := diagnostic + "\n>f+++++++++ canary\\#015name\n"
+			if out != want {
+				t.Fatalf("evidence differs for diagnostic length %d: got length %d, want %d", len(diagnostic), len(out), len(want))
+			}
+			if CountItemizedChanges(out) != 1 || !slices.Equal(ItemizedPaths(out), []string{"canary\\#015name"}) {
+				t.Fatalf("itemized evidence lost: %q", out)
+			}
+		})
 	}
 }
