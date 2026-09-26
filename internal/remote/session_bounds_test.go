@@ -28,12 +28,14 @@ func TestOversizedSessionLineTerminatesProtocol(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("scanner never reached its line limit")
 	}
+	// Reaping follows internal/exec's two-second TERM grace. Allow scheduling
+	// headroom while still bounding a transport abandoned by its only reader.
 	select {
 	case <-s.finished:
 		if result := s.Wait(); result.Err == nil || !strings.Contains(result.Err.Error(), "token too long") {
 			t.Errorf("oversized session result = %+v, want protocol failure", result)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("scanner stopped at oversized line but session stayed live with no stdout reader")
 	}
 }

@@ -1,6 +1,5 @@
-// Package exec runs external commands (ssh, rsync, and local fallback
-// programs) with streaming output, context cancellation, and exit-status
-// extraction.
+// Package exec runs external commands (including ssh and rsync) with streaming
+// output, context cancellation, and exit-status extraction.
 //
 // The central contract of this package is that callers can always tell a
 // command that ran and exited non-zero from a command that never started.
