@@ -20,7 +20,7 @@ func ExampleTransform_explicit() {
 	fmt.Println(d.Reason)
 	// Output:
 	// [make -j4 test] false
-	// make: caller supplied explicit concurrency (-j4)
+	// make: caller supplied explicit concurrency
 }
 
 // ExampleTransform_unrecognized shows the conservative default. cargo has no

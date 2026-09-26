@@ -204,16 +204,14 @@ func TestTransformDoesNotAliasInput(t *testing.T) {
 	}
 }
 
-// TestTransformExplicitReasonNamesTheFlag keeps verbose diagnostics useful when
-// injection is suppressed by a caller-supplied option.
-func TestTransformExplicitReasonNamesTheFlag(t *testing.T) {
+func TestTransformExplicitReasonOmitsCallerValue(t *testing.T) {
 	t.Parallel()
 
 	got := Transform([]string{"make", "-j4"}, 8, auto)
 	if got.Injected {
 		t.Fatalf("Transform injected over explicit -j4: %q", got.Argv)
 	}
-	if want := "-j4"; !strings.Contains(got.Reason, want) {
-		t.Fatalf("Reason = %q, want it to mention %q", got.Reason, want)
+	if !strings.Contains(got.Reason, reasonExplicit) || strings.Contains(got.Reason, "-j4") {
+		t.Fatalf("Reason = %q, want explicit concurrency classification without caller value", got.Reason)
 	}
 }

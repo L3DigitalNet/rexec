@@ -328,7 +328,19 @@ func (r *runRecorder) finish(code int, err error) {
 	}
 	if err != nil {
 		r.rec.Phase = r.phase
-		r.rec.Reason = runlog.SafeReason(err.Error())
+		// Opaque errors may contain command or configuration values. Persist
+		// classification only; terminal diagnostics retain the original error.
+		switch {
+		case config.ReasonOf(err) != "":
+			r.rec.Reason = string(config.ReasonOf(err))
+		case worker.ReasonOf(err) != "":
+			r.rec.Reason = string(worker.ReasonOf(err))
+		case r.rec.Reason == "":
+			r.rec.Reason = r.rec.Outcome
+			if r.rec.Reason == "" {
+				r.rec.Reason = r.rec.FailureKind
+			}
+		}
 		slog.Error("invocation failed", "phase", r.phase, "failure_kind", r.rec.FailureKind, "error", err)
 	} else if r.rec.Reason != "" {
 		r.rec.Phase = r.phase

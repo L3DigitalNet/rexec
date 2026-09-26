@@ -88,7 +88,7 @@ func Transform(argv []string, jobs int, opts Options) Decision {
 	}
 	for _, word := range argv[ad.scanFrom:] {
 		if ad.explicit(word) {
-			return Decision{Argv: out, Reason: fmt.Sprintf("%s: %s (%s)", ad.name, reasonExplicit, word)}
+			return Decision{Argv: out, Reason: fmt.Sprintf("%s: %s", ad.name, reasonExplicit)}
 		}
 	}
 
