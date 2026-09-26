@@ -44,9 +44,8 @@ func setProcessGroup(cmd *osexec.Cmd, isolate bool) {
 // terminate asks the cancelled child to exit. When the child leads its own
 // process group the signal goes to the group (negative pid); otherwise only the
 // child itself is signalled, because a negative pid would reach the caller's own
-// process group. Escalation to SIGKILL is left to the command's WaitDelay,
-// which os/exec applies before reaping and therefore without any risk of
-// signalling a recycled pid.
+// process group. On Linux, waitCommand retains the unreaped group leader until
+// escalation finishes; other platforms retain os/exec's leader-only WaitDelay.
 func terminate(cmd *osexec.Cmd) error {
 	if cmd.Process == nil {
 		return nil

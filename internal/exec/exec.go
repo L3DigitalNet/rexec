@@ -40,11 +40,8 @@ const ExitStartFailure = 127
 const ExitUnknown = -1
 
 // terminateGrace is how long a cancelled child is given to exit after SIGTERM.
-// It is installed as the command's WaitDelay, which makes os/exec escalate to
-// SIGKILL and close the output plumbing once it expires. That second role
-// matters when Stdout/Stderr are not *os.File values: os/exec then interposes a
-// pipe, and a surviving grandchild holding the write end would otherwise block
-// Wait indefinitely.
+// Linux owns group escalation and output draining separately; other platforms
+// retain os/exec's WaitDelay cancellation behavior.
 const terminateGrace = 2 * time.Second
 
 // Cmd describes a single external command invocation.
@@ -174,7 +171,7 @@ func IsSignaled(err error) bool {
 // On cancellation the child's whole process group is signalled where the
 // platform allows it, so that ssh's own children die with it.
 func Run(ctx context.Context, c Cmd) (int, error) {
-	cmd, cancellationSent, err := c.command(ctx)
+	cmd, cancellationSent, streams, err := c.command(ctx)
 	if err != nil {
 		return ExitStartFailure, err
 	}
@@ -182,7 +179,7 @@ func Run(ctx context.Context, c Cmd) (int, error) {
 		return ExitStartFailure, &StartError{Argv: c.operationArgv(), Err: err}
 	}
 
-	waitErr := cmd.Wait()
+	waitErr := waitCommand(ctx, cmd, cancellationSent, streams)
 	return interpretResult(c, waitErr, cancellationSent.Load(), ctx.Err())
 }
 
@@ -245,11 +242,11 @@ type Process interface {
 // that cancels ctx as soon as Start returns kills the process it just started.
 //
 // The caller owns c.Stdin, c.Stdout and c.Stderr for the child's lifetime.
-// Passing *os.File values keeps os/exec from interposing copy goroutines, which
-// is what lets the child's streams outlive the Start call without a copier that
-// Wait would have to join.
+// Passing *os.File values avoids output-copy goroutines. On Linux, other
+// writers are drained before the Result is delivered, so their output may
+// outlive the child's exit while the caller accepts it.
 func Start(ctx context.Context, c Cmd) (Process, error) {
-	cmd, cancellationSent, err := c.command(ctx)
+	cmd, cancellationSent, streams, err := c.command(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -259,7 +256,7 @@ func Start(ctx context.Context, c Cmd) (Process, error) {
 
 	exit := make(chan Result, 1)
 	go func() {
-		waitErr := cmd.Wait()
+		waitErr := waitCommand(ctx, cmd, cancellationSent, streams)
 		code, err := interpretResult(c, waitErr, cancellationSent.Load(), ctx.Err())
 		exit <- Result{Code: code, Err: err}
 		close(exit)
@@ -287,10 +284,10 @@ func Output(ctx context.Context, c Cmd) (string, int, error) {
 
 // command builds the os/exec command, including the platform-specific process
 // group setup and cancellation behaviour.
-func (c Cmd) command(ctx context.Context) (*osexec.Cmd, *atomic.Bool, error) {
+func (c Cmd) command(ctx context.Context) (*osexec.Cmd, *atomic.Bool, []outputStream, error) {
 	cancellationSent := &atomic.Bool{}
 	if len(c.Argv) == 0 {
-		return nil, cancellationSent, &StartError{Err: errors.New("empty argv")}
+		return nil, cancellationSent, nil, &StartError{Err: errors.New("empty argv")}
 	}
 
 	cmd := osexec.CommandContext(ctx, c.Argv[0], c.Argv[1:]...) // #nosec G204 -- callers own argv construction; no shell is involved.
@@ -323,7 +320,16 @@ func (c Cmd) command(ctx context.Context) (*osexec.Cmd, *atomic.Bool, error) {
 		return err
 	}
 	cmd.WaitDelay = terminateGrace
-	return cmd, cancellationSent, nil
+	streams, err := prepareCommand(cmd)
+	if err != nil {
+		return nil, cancellationSent, nil, &StartError{Argv: c.operationArgv(), Err: err}
+	}
+	return cmd, cancellationSent, streams, nil
+}
+
+type outputStream struct {
+	reader io.ReadCloser
+	writer io.Writer
 }
 
 func (c Cmd) operationArgv() []string {
