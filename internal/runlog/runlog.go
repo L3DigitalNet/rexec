@@ -38,6 +38,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -546,12 +547,14 @@ func SafeArgv(argv []string) []string {
 	}
 	executable := filepath.Base(argv[0])
 	if len(argv) == 2 && strings.HasPrefix(argv[1], "<") && strings.HasSuffix(argv[1], " arguments redacted>") {
-		return append([]string(nil), argv...)
+		// Repeated persistence passes preserve only a canonical numeric count,
+		// never arbitrary caller text shaped like a summary.
+		count := strings.TrimSuffix(strings.TrimPrefix(argv[1], "<"), " arguments redacted>")
+		if n, err := strconv.Atoi(count); err == nil && n > 0 && strconv.Itoa(n) == count {
+			return []string{executable, fmt.Sprintf("<%d arguments redacted>", n)}
+		}
 	}
 	if len(argv) >= 2 && argv[1] == "-c" && (executable == "sh" || executable == "bash" || executable == "zsh") {
-		if len(argv) == 3 && argv[2] == "<shell expression redacted>" {
-			return append([]string(nil), argv...)
-		}
 		return []string{executable, "-c", "<shell expression redacted>"}
 	}
 	if len(argv) == 1 {
