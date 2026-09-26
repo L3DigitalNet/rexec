@@ -2,15 +2,15 @@
 
 ## Current snapshot
 
-- v0.8.0 is released and deployed: signed tag `rev-309`; Release workflow `36206565413` passed.
-- Published Linux and Darwin assets passed checksum verification.
-- The installed Linux asset and `bin/rexec` both hash to `853aebc1517a1b6670174464eaee5505277e55d5ff2d009b305bedb419eb2631`.
-- The installed v0.8.0 client and `doctor` pass. Released #21 cleanup JSON and named-reclaim acceptance pass, as do web setup and legacy tooling 5.29.0.
-- v0.8.0 ships #21 structured cleanup and guarded named reclaim, #22 additive Debian packages, and #23 immutable Git-sourced `pipx` receipts.
+- v0.9.0 is released and deployed: signed tag `v0.9.0` targets `rev-390`; Release workflow `36242972747` passed.
+- Published Linux and Darwin assets passed `SHA256SUMS` verification; Darwin is build-only.
+- The installed Linux asset and `bin/rexec` both hash to `f4bf8ae8b1debfc78edf910b84ca0d20625309a826dca5ced6c1278084e8ae60`.
+- The installed v0.9.0 client and `doctor` pass; live quiet and `-v` command/`--pull` acceptance passed with command-only stdout.
+- v0.9.0 ships #24 sampled sync-progress visibility and verbose stderr phase notices; #24 is closed.
+- The v0.8.0 client is checksum-verified in `bin/rexec-v0.9.0-rollback/`; the rollback restore was retained but not exercised.
+- No worker baseline, store, or configuration delta applies to this release.
 - Rexec's Go, race, vulnerability, and specification gates passed; live Git cold/warm/corruption repair passed.
 - The web consumer passed 179 unit tests, 309 browser checks, and its production dependency audit with zero findings.
-- GitHub #21, #22, and #23 are closed with v0.8.0 release and deployment evidence.
-- GitHub #24 is implemented in source; candidate smoke passed: `-v`/`-vv` provide bounded aggregate bytes and phase notices on stderr. No new release or deployment.
 - The `SV-APX-FULLONLY` specification finding is resolved by moving standard-profile content to §18.2.1.
 - The external helper change passed CI and was merged.
 - Repository and module renamed 2026-09-02: `L3DigitalNet/remote-execution` -> `L3DigitalNet/rexec`, module path `github.com/L3DigitalNet/rexec` (`rev-108`, 82 files).
@@ -35,7 +35,7 @@
 - legacy tooling 5.29.0 is reconciled: maintainer handoff 1.17, Markdown Tooling 1.16, and Project Spec 1.11 are resolved.
 - The Go tooling lane uses Go 1.26.5, Make targets, golangci-lint 2.12.2, and govulncheck 1.6.0.
 - The format-3 plan `docs/plans/2026-08-09-rexec-v0-2.md` executed to completion (T1-T13, five live-discovered corrections).
-- Release evidence lives under `docs/evidence/`; v0.5.0 acceptance is recorded under `docs/evidence/rexec-v0.5.0/`.
+- Release evidence lives under `docs/evidence/`; v0.9.0 acceptance is recorded under `docs/evidence/rexec-v0.9.0/`.
 - A fleet usage review of 1,421 telemetry records and 4,468 agent invocations is published at `docs/reviews/2026-08-26-rexec-fleet-usage-review.md`.
 - The review's source defect (git-context aborting on rsync exit 24) and diagnostic gaps 1-5, 7 were fixed 2026-08-26.
 - Version-alias 8 was also fixed 2026-08-26; recs 6/13, 8's history reader, and 9-12 landed 2026-08-26 too (26 commits, `rev-285..rev-356`).

@@ -2,6 +2,19 @@
 
 ## Current environments
 
+- `laptop`: `rexec` v0.9.0, installed 2026-09-26 from the published Linux asset.
+  - Installed `bin/rexec` matches SHA-256 `f4bf8ae8b1debfc78edf910b84ca0d20625309a826dca5ced6c1278084e8ae60`.
+  - Signed tag `v0.9.0` targets `rev-390`; self-hosted Release workflow `36242972747` passed.
+  - Linux and Darwin artifacts passed `SHA256SUMS` verification; Darwin SHA-256 is `ebb727d5277d10a927f78f838b7aea3f891600fdb2d6de80fe486a28e83439ab`.
+  - Darwin is build-only. The installed version and `rexec doctor` pass; the `~/.local/bin/rexec` symlink is unchanged.
+  - Live quiet and `-v` command/`--pull` acceptance passed with command-only stdout, v0.9.0 artifact bytes, and progress on verbose stderr.
+  - v0.9.0 ships #24 sampled aggregate sync progress and verbose stderr phase notices.
+  - No worker baseline, store, or configuration delta applies to this release.
+  - Rollback unit `bin/rexec-v0.9.0-rollback/` preserves the checksum-verified v0.8.0 client; the rollback restore was not exercised.
+  - Full detail: `docs/evidence/rexec-v0.9.0/release-acceptance.md`.
+
+## Historical deployments
+
 - `laptop`: `rexec` v0.8.0, installed 2026-09-25 from the published Linux asset.
   - Installed `bin/rexec` matches SHA-256 `853aebc1517a1b6670174464eaee5505277e55d5ff2d009b305bedb419eb2631`.
   - Signed tag `v0.8.0` points to `rev-309`; self-hosted Release workflow `36206565413` passed.
@@ -12,23 +25,9 @@
   - The external helper change passed CI and was merged.
   - Installed helper SHA-256: Claude `6c7452627f0c06044c8fa0d5704889b4df7a43b02b71e57d28c2d234a006d6dd`; Codex `f9ba9e211bd5da883e0d45545a3cd36ced508c19d1b889b0d6b43612ed88eed0`.
 
-## Historical deployments
-
 - `laptop`: `rexec` v0.7.1, installed 2026-09-02; identity/packaging patch only, no behavior change.
-  - Purpose: v0.7.0 was never installable under module path `github.com/L3DigitalNet/rexec` (proxy path/tag mismatch); v0.7.1 fixes that.
-  - Every Go diff from v0.7.0 is an import-path line; only other changes are `go.mod` and this repo's `.rexec.toml`.
-  - Signed tag `v0.7.1` points at `rev-159` (this repo's prior handoff-closeout commit), not the current tip.
-  - The evidence record was committed after acceptance, so `main` is ahead of the tag by design, not drift.
-  - Release run `33710102215` (`release.yml`, self-hosted), conclusion success.
-  - One non-fatal annotation: setup-go build-cache restore failed (`/usr/bin/tar` exit 2); gate ran cold and passed.
-  - Artifacts verified fresh-download + `sha256sum -c`.
-  - linux-amd64 `3b04862c5b1a038e3f9fbe2df253878528111bcbb950b8332f06baa2106bf23d`.
-  - darwin-arm64 `2a30244ad5f01140831b284b81e90b41e3cb08849bcfdd9f33f13b50329422b4`.
-  - Deployed via `install -m 0755` of the published linux bytes; installed digest verified equal to published after install.
-  - `~/.local/bin/rexec` reported `rexec v0.7.1`; `rexec doctor` = ready, no advisories, 64.7 GiB free.
-  - Rollback unit `bin/rexec-v0.7.1-rollback/` (workstation-local, `bin/` untracked).
-    - Holds the checksum-verified v0.7.0 client plus a README giving the one-command restore.
-    - Carries no `manifest-v1`/`release-v1`, since v0.7.1 advances no worker contract or store generation.
+  - It fixes the module path/tag mismatch that made v0.7.0 unresolvable; the signed tag, release, asset verification, install, and doctor checks passed.
+  - The v0.7.1 rollback unit preserves the checksum-verified v0.7.0 client; no worker contract or store generation changed.
   - Full detail: `docs/evidence/rexec-v0.7.1/release-acceptance.md`.
 - `laptop`: `~/.local/bin/rexec` was found dangling 2026-09-02 (target was the pre-rename checkout path).
   - Repointed to `/home/dev/projects/rexec`; `rexec v0.7.0` confirmed working again.
