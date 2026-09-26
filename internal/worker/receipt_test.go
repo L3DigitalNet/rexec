@@ -38,6 +38,28 @@ func TestReceiptRoundTrips(t *testing.T) {
 	}
 }
 
+func TestDecodeReceiptRequiresOneCompleteDocument(t *testing.T) {
+	raw, err := publishedReceipt(sampleIdentity()).Encode()
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	for _, tail := range []string{"{}", "null", "garbage"} {
+		t.Run(tail, func(t *testing.T) {
+			_, err := DecodeReceipt(append(append([]byte(nil), raw...), tail...))
+			if got := ReasonOf(err); got != ReasonReceiptMalformed {
+				t.Fatalf("DecodeReceipt with trailing %q: reason=%q err=%v, want %q", tail, got, err, ReasonReceiptMalformed)
+			}
+		})
+	}
+	decoded, err := DecodeReceipt(append(append([]byte(nil), raw...), " \t\r\n"...))
+	if err != nil {
+		t.Fatalf("DecodeReceipt with trailing JSON whitespace: %v", err)
+	}
+	if err := decoded.Validate(sampleIdentity()); err != nil {
+		t.Fatalf("receipt with trailing JSON whitespace no longer validates: %v", err)
+	}
+}
+
 func TestGitReceiptRequiresObservedCommitAndLauncherHash(t *testing.T) {
 	id := IdentityFor(config.Tool{Backend: config.BackendPipx, Name: "git+https://example.invalid/tools/example-cli.git", Version: strings.Repeat("a", 40), Mechanism: config.MechanismGitCommit, Package: "example-cli", PackageVersion: "5.29.0", Executable: "example-cli"}, "linux-x86_64")
 	id.PythonDigest = strings.Repeat("b", 64)
