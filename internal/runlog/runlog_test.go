@@ -14,7 +14,7 @@ import (
 
 func sample() Record {
 	commandExit := 1
-	return Record{
+	rec := Record{
 		InvocationID:     "20260810T010203.000000000Z-42-1",
 		StartedAt:        Now(),
 		Timestamp:        Now(),
@@ -23,7 +23,6 @@ func sample() Record {
 		WorkspaceID:      "repo-0123456789ab",
 		Host:             "rexec",
 		Mode:             ModeRemote,
-		Argv:             SafeArgv([]string{"uv", "run", "pytest", "-k", "not slow"}),
 		RelDir:           "packages/api",
 		SyncPasses:       2,
 		SyncMS:           1200,
@@ -49,6 +48,8 @@ func sample() Record {
 		Artifacts:        []string{"dist/", "reports/cov.xml"},
 		PullMS:           300,
 	}
+	rec.SetArgv([]string{"uv", "run", "pytest", "-k", "not slow"})
+	return rec
 }
 
 // The record is the log's contract with whatever reads it, so it must survive a
@@ -713,6 +714,8 @@ func TestSafeArgv(t *testing.T) {
 		{name: "empty"},
 		{name: "executable", in: []string{"/usr/bin/make"}, want: []string{"make"}},
 		{name: "arguments", in: []string{"/usr/bin/make", "TOKEN=secret", "test"}, want: []string{"make", "<2 arguments redacted>"}},
+		{name: "numeric caller marker", in: []string{"true", "<123456 arguments redacted>"}, want: []string{"true", "<1 arguments redacted>"}},
+		{name: "text caller marker", in: []string{"true", "<CANARY arguments redacted>"}, want: []string{"true", "<1 arguments redacted>"}},
 		{name: "shell", in: []string{"/bin/sh", "-c", "TOKEN=secret command"}, want: []string{"sh", "-c", "<shell expression redacted>"}},
 	}
 	for _, tc := range tests {

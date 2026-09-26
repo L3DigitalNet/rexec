@@ -43,6 +43,12 @@ type runRecorder struct {
 // Mode is always ModeRemote because the target release has no other execution
 // location; CommandMode is what distinguishes an argv run from a `--shell` one.
 func (rc *runContext) newRecorder(inv targetInvocation, argv []string) *runRecorder {
+	rec := runlog.Record{
+		Mode:        runlog.ModeRemote,
+		CommandMode: runlogModeFor(inv),
+		Artifacts:   inv.opts.pull,
+	}
+	rec.SetArgv(argv)
 	return newRecorderIn(recorderEnv{
 		repoRoot:     rc.ws.Root,
 		relDir:       rc.ws.RelDir,
@@ -55,12 +61,7 @@ func (rc *runContext) newRecorder(inv targetInvocation, argv []string) *runRecor
 		// lets ERR-001 leave a correlated record at all.
 		logging: loggingPolicyOrDefault(rc.root),
 		level:   inv.opts.logLevel(),
-	}, runlog.Record{
-		Mode:        runlog.ModeRemote,
-		CommandMode: runlogModeFor(inv),
-		Argv:        runlog.SafeArgv(argv),
-		Artifacts:   inv.opts.pull,
-	})
+	}, rec)
 }
 
 // loggingPolicyOrDefault answers for a root configuration that may not have
@@ -231,7 +232,7 @@ func (r *runRecorder) observeCommand(argv []string) {
 	if r == nil {
 		return
 	}
-	r.rec.Argv = runlog.SafeArgv(argv)
+	r.rec.SetArgv(argv)
 }
 
 func (r *runRecorder) observeExec(d time.Duration) {

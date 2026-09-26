@@ -2,6 +2,7 @@ package runlog
 
 import (
 	"bytes"
+	"encoding/json"
 	"log/slog"
 	"slices"
 	"strings"
@@ -10,11 +11,35 @@ import (
 	"github.com/L3DigitalNet/rexec/internal/parallel"
 )
 
-func TestReviewSafeArgvCanonicalSummaries(t *testing.T) {
-	for _, argv := range [][]string{{"/usr/bin/make", "<2 arguments redacted>"}, {"/bin/sh", "-c", "<shell expression redacted>"}} {
-		first := SafeArgv(argv)
-		if got := SafeArgv(first); !slices.Equal(got, first) || strings.Contains(got[0], "/") {
-			t.Errorf("SafeArgv(%q) repeated = %q, want canonical stable summary %q", argv, got, first)
+func TestReviewRecordArgvSummaryProvenance(t *testing.T) {
+	for _, argv := range [][]string{{"/usr/bin/make", "test", "-j", "8"}, {"/bin/sh", "-c", "opaque source"}} {
+		l, err := New(t.TempDir(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := Record{Mode: ModeRemote}
+		rec.SetArgv(argv)
+		want := slices.Clone(rec.Argv)
+		for range 2 {
+			if err := l.Append(rec); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, line := range historyLines(t, l) {
+			var got Record
+			if err := json.Unmarshal([]byte(line), &got); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got.Argv, want) {
+				t.Errorf("Append(SetArgv(%q)) = %q, want %q", argv, got.Argv, want)
+			}
+		}
+		rec.Argv[1] = "<123456 arguments redacted>"
+		if err := l.Append(rec); err != nil {
+			t.Fatal(err)
+		}
+		if got := historyLines(t, l)[2]; strings.Contains(got, "123456") {
+			t.Errorf("Append(mutated summary) = %s, want caller marker removed", got)
 		}
 	}
 }
@@ -26,12 +51,21 @@ func TestReviewSafeArgvDoesNotTrustCallerRedactionMarker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec := Record{Mode: ModeRemote, Argv: []string{"true", "<REVIEW_ARGV_CANARY arguments redacted>"}}
+	rec := Record{Mode: ModeRemote, Argv: []string{"true", "<123456 arguments redacted>"}}
 	if err := l.Append(rec); err != nil {
 		t.Fatal(err)
 	}
-	if got := historyLines(t, l)[0]; strings.Contains(got, "REVIEW_ARGV_CANARY") {
+	if got := historyLines(t, l)[0]; strings.Contains(got, "123456") {
 		t.Fatalf("history persisted caller argument: %s", got)
+	}
+}
+
+func TestReviewDiagnosticsDoesNotTrustCallerNumericMarker(t *testing.T) {
+	var sink bytes.Buffer
+	logger := slog.New(NewRedactingHandler(slog.NewTextHandler(&sink, nil)))
+	logger.Info("command", "argv", []string{"true", "<123456 arguments redacted>"})
+	if got := sink.String(); strings.Contains(got, "123456") || !strings.Contains(got, "<1 arguments redacted>") {
+		t.Fatalf("diagnostics = %s, want derived argument count without caller marker", got)
 	}
 }
 

@@ -38,7 +38,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strconv"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -153,8 +153,13 @@ type Record struct {
 	CommandMode string `json:"command_mode"`
 
 	// Argv is a redacted summary of the effective command after any parallelism
-	// rewriting. Shell source and argument values are never retained.
+	// rewriting. Use SetArgv to preserve the derived count through Append;
+	// directly assigned slices are treated as raw argv at persistence.
 	Argv []string `json:"argv"`
+
+	// argvSummary proves that Argv was derived by SetArgv. A private copy also
+	// prevents later edits to the public slice from inheriting that trust.
+	argvSummary []string
 
 	// RelDir is the caller's directory relative to the repository root.
 	RelDir string `json:"rel_dir"`
@@ -319,13 +324,16 @@ func (l *Logger) ensureGitignore(dir *os.Root) error {
 // Append writes one record as a single JSON line, rotating the history first if
 // it has grown past the configured size.
 func (l *Logger) Append(rec Record) error {
-	// Keep the persistence boundary safe even if a future run caller forgets to
-	// summarize argv before constructing the record. Management argv is rebuilt
-	// from valueless flags by cmd/rexec and its mode already names the command.
+	// Only SetArgv can establish summary provenance; recognizing marker text
+	// would let a caller's argument masquerade as a derived count. Management
+	// argv is rebuilt from valueless flags by cmd/rexec and its mode already
+	// names the command.
 	switch rec.Mode {
 	case ModeSync, ModeClean, ModeSetup, ModeDoctor, ModeReclaim:
 	default:
-		rec.Argv = SafeArgv(rec.Argv)
+		if !slices.Equal(rec.Argv, rec.argvSummary) {
+			rec.Argv = SafeArgv(rec.Argv)
+		}
 	}
 	line, err := json.Marshal(rec)
 	if err != nil {
@@ -538,7 +546,14 @@ func openRegular(root *os.Root, name string, flags int, perm fs.FileMode) (*os.F
 	return f, nil
 }
 
-// SafeArgv preserves useful command identity without retaining caller values.
+// SetArgv derives a command summary from raw argv and preserves its provenance
+// through Append without retaining the raw command values.
+func (r *Record) SetArgv(argv []string) {
+	r.Argv = SafeArgv(argv)
+	r.argvSummary = slices.Clone(r.Argv)
+}
+
+// SafeArgv summarizes raw argv without retaining caller argument values.
 // Shell source is fully opaque because even parsing it to identify operands can
 // accidentally copy credentials embedded in assignments or expansions.
 func SafeArgv(argv []string) []string {
@@ -546,14 +561,6 @@ func SafeArgv(argv []string) []string {
 		return nil
 	}
 	executable := filepath.Base(argv[0])
-	if len(argv) == 2 && strings.HasPrefix(argv[1], "<") && strings.HasSuffix(argv[1], " arguments redacted>") {
-		// Repeated persistence passes preserve only a canonical numeric count,
-		// never arbitrary caller text shaped like a summary.
-		count := strings.TrimSuffix(strings.TrimPrefix(argv[1], "<"), " arguments redacted>")
-		if n, err := strconv.Atoi(count); err == nil && n > 0 && strconv.Itoa(n) == count {
-			return []string{executable, fmt.Sprintf("<%d arguments redacted>", n)}
-		}
-	}
 	if len(argv) >= 2 && argv[1] == "-c" && (executable == "sh" || executable == "bash" || executable == "zsh") {
 		return []string{executable, "-c", "<shell expression redacted>"}
 	}
