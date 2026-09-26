@@ -511,7 +511,7 @@ func validatePackageList(key string, packages []string) error {
 		}
 		for i := 1; i < len(pkg); i++ {
 			c := pkg[i]
-			if !(isDebianPackageInitial(c) || c == '.' || c == '+' || c == '-') {
+			if !isDebianPackageInitial(c) && c != '.' && c != '+' && c != '-' {
 				return errorf(ReasonValueOutOfRange, key, "%q is not a Debian package name: use only lower-case letters, digits, '+', '.', or '-'", pkg)
 			}
 		}

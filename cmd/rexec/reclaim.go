@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1197,10 +1198,8 @@ func selectedReclaimStatus(listing workspaceListing, name, current string, thres
 	if name == current {
 		return fmt.Sprintf("%s: retained (current workspace)", name)
 	}
-	for _, unmeasured := range listing.unmeasured {
-		if name == unmeasured {
-			return fmt.Sprintf("%s: retained (worker could not measure it)", name)
-		}
+	if slices.Contains(listing.unmeasured, name) {
+		return fmt.Sprintf("%s: retained (worker could not measure it)", name)
 	}
 	if listing.unreadableNames[name] {
 		return fmt.Sprintf("%s: retained (worker reported an unreadable record)", name)
