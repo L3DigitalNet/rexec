@@ -16,6 +16,52 @@ import (
 	"github.com/L3DigitalNet/rexec/internal/worker"
 )
 
+func TestCleanupScratchRechecksAbsentWorkspaceAfterArbitration(t *testing.T) {
+	requireCustodyTooling(t)
+	for _, removal := range []string{"clean", "reclaim"} {
+		t.Run(removal, func(t *testing.T) {
+			root, scratchRoot := t.TempDir(), t.TempDir()
+			const name, token = "ws-bootstrap", "0123456789"
+			scratch := filepath.Join(scratchRoot, token)
+			if err := os.Mkdir(scratch, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(scratch, worker.ScratchOwnerFileName), []byte(name+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			pause := newGate(t)
+			flock, err := exec.LookPath("flock")
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Pause after the initial absence observation, before the root hold.
+			// A bootstrap can legitimately publish a live workspace in this gap.
+			stub := writeStub(t, "flock", "#!/bin/sh\nif [ \"$1\" = -x ] && [ \"$2\" = 6 ]; then\n"+pause.boundedShell()+"fi\nexec "+shellQuote(flock)+" \"$@\"\n")
+			script := cleanWorkspaceScript
+			args := []string{root, name, scratchRoot, token}
+			if removal == "reclaim" {
+				script = reclaimWorkspacesScript
+				args = []string{root, scratchRoot, reclaimCutoff1h(), name, token}
+			}
+			_, done := startShell(t, script, "cleanup-race", stub, args...)
+			pause.await(t)
+			dir := stageExclusionWorkspace(t, root, name, []byte(validExclusionToken+"\n"))
+			holdFlock(t, filepath.Join(dir, remote.ExclusionObjectName), syscall.LOCK_SH)
+			pause.release(t)
+			out := awaitScript(t, done, removal)
+			got := strings.TrimSpace(out)
+			if removal == "reclaim" {
+				got = reclaimOutcome(t, out, name)
+			}
+			if got != outcomeActive {
+				t.Errorf("%s after bootstrap = %q, want %q", removal, got, outcomeActive)
+			}
+			mustExist(t, scratch, "cleanup removed scratch belonging to the newly active workspace")
+			mustExist(t, dir, "cleanup removed the newly active workspace")
+		})
+	}
+}
+
 // isUsageError reports whether err is the class that exits with the usage
 // status. The reclaim threshold and the unattended-confirmation refusal both
 // promise that status, and a plain error would exit 21 instead.

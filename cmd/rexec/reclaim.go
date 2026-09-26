@@ -1057,12 +1057,23 @@ while [ "$#" -gt 0 ]; do
       printf 'absent\0%s\0' "$base"
       continue
     fi
-    if { command exec 6<"$root"; } 2>/dev/null && flock -x 6 && remove_scratch; then
-      printf 'absent\0%s\0' "$base"
-    else
+    if ! { command exec 6<"$root"; } 2>/dev/null || ! flock -x 6; then
+      exec 6<&-
       printf 'failed\0%s\0' "$base"
+      continue
     fi
-    continue
+    # Re-check under the bootstrap arbiter, matching cleanWorkspaceScript.
+    # A workspace published since the first check requires its own custody.
+    if [ ! -d "$target" ]; then
+      if remove_scratch; then
+        printf 'absent\0%s\0' "$base"
+      else
+        printf 'failed\0%s\0' "$base"
+      fi
+      exec 6<&-
+      continue
+    fi
+    exec 6<&-
   fi
   stamp="$target/` + remote.WorkspaceStampName + `"
   object="$target/$object_name"
