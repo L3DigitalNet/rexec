@@ -638,10 +638,8 @@ func cutFlagValue(name string) (string, bool) {
 // parseTarget interprets a target command line. Like parse it performs no I/O,
 // so every scope and inventory rule is unit-testable without a worker.
 //
-// The `--` separator is recovered by position for the same reason the v0.1
-// parser does it: the flag package consumes the terminator without reporting
-// it, and scanning for the first literal "--" would misread it when it is the
-// value of a preceding option.
+// The flag package consumes the terminator without reporting it. The scan
+// skips option values so an opaque shell expression equal to -- remains data.
 func parseTarget(args []string) (targetInvocation, error) {
 	if err := rejectRemovedFlags(args); err != nil {
 		return targetInvocation{}, err
@@ -665,8 +663,7 @@ func parseTarget(args []string) (targetInvocation, error) {
 	o.shellSet = set["shell"]
 
 	rest := fs.Args()
-	sepIndex := len(args) - len(rest) - 1
-	hasSeparator := sepIndex >= 0 && args[sepIndex] == "--"
+	hasSeparator := targetHasSeparator(args[:len(args)-len(rest)])
 
 	if o.version {
 		if hasSeparator || len(rest) > 0 {
@@ -702,6 +699,20 @@ func parseTarget(args []string) (targetInvocation, error) {
 		return targetInvocation{}, err
 	}
 	return inv, nil
+}
+
+func targetHasSeparator(consumed []string) bool {
+	for i := 0; i < len(consumed); i++ {
+		arg := consumed[i]
+		if arg == "--" {
+			return true
+		}
+		name, hasValue := cutFlagValue(strings.TrimLeft(arg, "-"))
+		if !hasValue && targetValueFlags[name] {
+			i++
+		}
+	}
+	return false
 }
 
 // parseTargetSubcommand parses what follows a subcommand name and rejects every
