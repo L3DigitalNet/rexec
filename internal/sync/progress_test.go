@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -164,5 +165,39 @@ func TestProgressGitObjectRetryPreservesRepairEvidence(t *testing.T) {
 	}
 	if calls != 2 || len(phases) != 2 || phases[0] != "git-context-proof" || phases[1] != "git-context-proof" {
 		t.Fatalf("calls=%d phases=%v", calls, phases)
+	}
+}
+
+func TestProgressDistinguishesMirrorRecovery(t *testing.T) {
+	stuck := pass{stdout: ">f.st...... stuck.txt\n"}
+	f := &fakeRunner{passes: []pass{{}, stuck, stuck, stuck, {}}}
+	rm := &recorder{}
+	s := stuckSyncer(t, f, rm)
+	var observations []string
+	s.Progress = func(e ProgressEvent) {
+		if !e.HasBytes {
+			observations = append(observations, e.Phase)
+		}
+	}
+	s.Run = func(ctx context.Context, c exec.Cmd) (string, int, error) {
+		if c.Argv[len(c.Argv)-1] == "--version" {
+			return "", 0, nil
+		}
+		return f.run(ctx, c)
+	}
+	s.RemoveRemote = func(ctx context.Context, root string, paths []string) error {
+		observations = append(observations, "remove")
+		return rm.remove(ctx, root, paths)
+	}
+	passes, err := s.Converge(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"mirror-transfer", "mirror-verification", "mirror-verification", "mirror-recovery", "remove", "mirror-recovery", "mirror-verification"}
+	if !slices.Equal(observations, want) {
+		t.Fatalf("observations = %v, want %v", observations, want)
+	}
+	if passes != 5 || rm.calls != 1 {
+		t.Fatalf("passes=%d removals=%d, want 5 and 1", passes, rm.calls)
 	}
 }

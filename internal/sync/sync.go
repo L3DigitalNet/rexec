@@ -143,8 +143,8 @@ type ResolveRemotePathFunc func(ctx context.Context, root, relative string) (str
 // A Syncer configuration is immutable once constructed and safe to reuse
 // across a push and a later artifact pull. Only the lazy progress-capability
 // cache changes; a Syncer must not be copied after use. It holds no connection
-// state, because each rsync invocation opens its own ssh channel (multiplexed by the caller's ssh
-// configuration, spec §15.1).
+// state, because each rsync invocation opens its own ssh channel (multiplexed
+// by the caller's ssh configuration, spec §15.1).
 type Syncer struct {
 	// Host is the SSH alias of the remote worker. An empty Host addresses the
 	// destination as a plain local path instead of "host:path" — a real,
@@ -467,7 +467,11 @@ func (s *Syncer) Converge(ctx context.Context) (int, error) {
 		attempts++
 		itemized++
 		prev, prevSnap = last, lastSnap
-		last, err = s.push(ctx, true /* itemize */)
+		phase := "mirror-verification"
+		if skipCompare {
+			phase = "mirror-recovery"
+		}
+		last, err = s.pushPhase(ctx, true /* itemize */, phase)
 		passes += last.invocations
 		if err != nil {
 			return passes, err
@@ -512,6 +516,9 @@ func (s *Syncer) Converge(ctx context.Context) (int, error) {
 				// (FR-027: an undeletable path is stuck, and inability to
 				// repair is divergence).
 				return passes, &MirrorError{Passes: itemized, Paths: dedupePaths(diverged, held)}
+			}
+			if s.Progress != nil {
+				s.Progress(ProgressEvent{Phase: "mirror-recovery"})
 			}
 			if rmErr := s.removeFromMirror(ctx, targets); rmErr != nil {
 				// Recovery is the only tool for this condition, so a failed
@@ -598,15 +605,19 @@ type passResult struct {
 // true, since its report is empty by construction and must never be mistaken
 // for stability.
 func (s *Syncer) push(ctx context.Context, itemize bool) (passResult, error) {
+	phase := "mirror-transfer"
+	if itemize {
+		phase = "mirror-verification"
+	}
+	return s.pushPhase(ctx, itemize, phase)
+}
+
+func (s *Syncer) pushPhase(ctx context.Context, itemize bool, phase string) (passResult, error) {
 	cleanupInvocations, err := s.cleanupPreservedPaths(ctx)
 	if err != nil {
 		return passResult{invocations: cleanupInvocations}, err
 	}
 	argv := BuildArgs(s.rsyncPath(), s.source(), s.destination(), s.RemoteShell, s.filterRules(), itemize)
-	phase := "mirror-transfer"
-	if itemize {
-		phase = "mirror-verification"
-	}
 	out, code, err := s.runProgress(ctx, exec.Cmd{Argv: argv, Stderr: s.Stderr}, phase)
 	if err != nil {
 		return passResult{invocations: cleanupInvocations + 1}, fmt.Errorf("sync: rsync push: %w", err)
