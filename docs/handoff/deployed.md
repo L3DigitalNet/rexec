@@ -7,8 +7,13 @@
   - Signed tag `v0.8.0` points to `rev-309`; self-hosted Release workflow `36206565413` passed.
   - Linux and Darwin artifacts passed checksum verification; Darwin is build-only.
   - Installed version and `rexec doctor` pass. Released `clean --all --json`, named `reclaim`, and web setup checks pass.
-  - Cold/warm/corruption repair, 179 unit tests, 309 end-to-end checks, and production audit zero passed on the released code.
+  - Git-tool cold/warm/corruption repair passed; the web consumer passed 179 unit tests, 309 browser checks, and its production dependency audit.
   - worker memory caps are deployed; the external task was closed.
+  - The external helper change passed CI and was merged.
+  - Installed helper SHA-256: Claude `6c7452627f0c06044c8fa0d5704889b4df7a43b02b71e57d28c2d234a006d6dd`; Codex `f9ba9e211bd5da883e0d45545a3cd36ced508c19d1b889b0d6b43612ed88eed0`.
+
+## Historical deployments
+
 - `laptop`: `rexec` v0.7.1, installed 2026-09-02; identity/packaging patch only, no behavior change.
   - Purpose: v0.7.0 was never installable under module path `github.com/L3DigitalNet/rexec` (proxy path/tag mismatch); v0.7.1 fixes that.
   - Every Go diff from v0.7.0 is an import-path line; only other changes are `go.mod` and this repo's `.rexec.toml`.
@@ -20,8 +25,7 @@
   - linux-amd64 `3b04862c5b1a038e3f9fbe2df253878528111bcbb950b8332f06baa2106bf23d`.
   - darwin-arm64 `2a30244ad5f01140831b284b81e90b41e3cb08849bcfdd9f33f13b50329422b4`.
   - Deployed via `install -m 0755` of the published linux bytes; installed digest verified equal to published after install.
-  - `~/.local/bin/rexec` reports `rexec v0.7.1`.
-  - `rexec doctor` = ready, no advisories, 64.7 GiB free.
+  - `~/.local/bin/rexec` reported `rexec v0.7.1`; `rexec doctor` = ready, no advisories, 64.7 GiB free.
   - Rollback unit `bin/rexec-v0.7.1-rollback/` (workstation-local, `bin/` untracked).
     - Holds the checksum-verified v0.7.0 client plus a README giving the one-command restore.
     - Carries no `manifest-v1`/`release-v1`, since v0.7.1 advances no worker contract or store generation.

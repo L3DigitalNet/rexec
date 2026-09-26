@@ -27,9 +27,9 @@ This session removed the accumulated orphans by hand, not by `reclaim`:
     - `clean --all` exits 0 while retaining an in-use workspace.
     - `reclaim` has no by-name selector to target a known-orphaned workspace once its root is gone.
 
-A prevention fix at the actual leak site — teardown-before-cleanup ordering in the external `dispatch-worktree` leg lifecycle — is in sample-config helper PR #96, which remains in final documentation gates.
+A prevention fix at the actual leak site — teardown-before-cleanup ordering in the external `dispatch-worktree` leg lifecycle — merged in sample-config helper PR #96 at `external-revision` and is deployed.
 
-Released rexec v0.8.0 adds the missing fallback tools: `clean --all --json` reports `removed`, `absent`, or `retained` with exact host and workspace identity; named `reclaim` requires `--workspace` and a one-hour age floor under the lock guard. An unreadable named row fails closed.
+Released rexec v0.8.0 adds the missing fallback tools: `clean --all --json` reports `removed`, `absent`, or `retained`; a retained result carries `reason: "in_use"` with exact host and workspace identity. Named `reclaim` requires `--workspace` and a one-hour age floor under the lock guard. An unreadable named row fails closed.
 
 Released acceptance proved cleanup returns `removed` and then `absent`; named reclaim reports the exact absent workspace. GitHub #21 is resolved. The removal above only cleared the existing backlog.
 

@@ -30,7 +30,6 @@ Recommendations 1-5, 7, 8 (version-alias and history reader), 9-12, plus follow-
 
 ### External follow-through
 
-- Sample-config helper PR #96 remains in final documentation gates; merge its teardown integration, JSON consumption, and durable record correction when green.
 - VS Code Project Manager entry repointed to `/home/dev/projects/rexec`.
   - Needs user verification after closing the editor, in case the extension rewrites the file on exit.
 
