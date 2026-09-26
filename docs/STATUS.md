@@ -2,6 +2,15 @@
 
 ## Current snapshot
 
+- v0.8.0 is released and deployed: signed tag `rev-309`; Release workflow `36206565413` passed.
+- Published Linux and Darwin assets passed checksum verification.
+- The installed Linux asset and `bin/rexec` both hash to `853aebc1517a1b6670174464eaee5505277e55d5ff2d009b305bedb419eb2631`.
+- The installed v0.8.0 client and `doctor` pass. Released #21 cleanup JSON and named-reclaim acceptance pass, as do web setup and legacy tooling 5.29.0.
+- v0.8.0 ships #21 structured cleanup and guarded named reclaim, #22 additive Debian packages, and #23 immutable Git-sourced `pipx` receipts.
+- Full gates passed: cold/warm/corruption repair, 179 unit tests, 309 end-to-end checks, and production audit zero.
+- GitHub #21, #22, and #23 are resolved by v0.8.0; closure receipts are being recorded.
+- The `SV-APX-FULLONLY` specification finding is resolved by moving standard-profile content to §18.2.1.
+- Sample-config helper PR #96 remains in its final documentation gates.
 - Repository and module renamed 2026-09-02: `L3DigitalNet/remote-execution` -> `L3DigitalNet/rexec`, module path `github.com/L3DigitalNet/rexec` (`rev-108`, 82 files).
 - Local checkout moved to `/home/dev/projects/rexec`.
 - Test fixtures keyed on the old string as opaque input (e.g. the golden id in `internal/workspace/workspace_test.go`) were deliberately left unchanged.
@@ -12,8 +21,6 @@
 - Remediation removed the abandoned pre-v0.2 storage roots (`~/.local/state/rexec` 1.6 GiB/22 workspaces/125558 files, `~/.cache/rexec` 64 MiB).
   - Also removed 199 positively-attributed orphaned workspaces; `/srv/rexec/store-v1` (987 MiB) was deliberately kept.
   - Detail: `docs/handoff/bugs/014-orphaned-worktree-workspaces-outran-reclaim.md`.
-- GitHub issue #21 (OPEN, `enhancement`) filed 2026-09-02: `clean --all` gives no machine-readable removal outcome and `reclaim` cannot target a workspace by name.
-  - This is the repository's first open issue; the other 20 are closed.
 - `rexec` v0.7.1 is released and deployed 2026-09-02: identity/packaging patch (module path fix), no behavior change; evidence is under `docs/evidence/rexec-v0.7.1/`.
 - `rexec` v0.7.0 is released and deployed 2026-09-02; evidence is under `docs/evidence/rexec-v0.7.0/`.
 - v0.7.0 closes GitHub #18 (contained contribution archive), #19 (exact preserve rules), and #20 (compact worker scratch).
@@ -21,29 +28,9 @@
 - `laptop` runs the published linux-amd64 asset; worker runs the v2 manifest, store/layout, and compact `/srv/rexec/s` scratch root.
 - Paired v0.6.0/v1 rollback and v0.7.0/v2 roll-forward both passed; live issue acceptance and `rexec doctor` are ready.
 - The operator reclaim-cadence stopgap tracked since v0.5.0 is retired; `reclaim` remains available for idle cleanup, not a required cadence.
-- Command scratch lives under compact `/srv/rexec/s/<10-hex>/<8-hex>` paths on ZFS, retaining #12's disk-backed placement while fixing #20's AF_UNIX budget.
-- Released v0.5.0: `clean --cache`/`--all` reclaim a leaked scratch directory; the scratch parent is refused when symlink/non-directory.
-- Released v0.5.0: the invocation leaf is created without `-p` and torn down only when still under that parent, closing a race the command could otherwise steer.
-- Released v0.5.0: the run wrapper holds a shared `flock` lease on the workspace's `last-used` stamp for the command's whole lifetime and re-touches it on exit.
-- That lease means a long-running command can no longer age its own workspace into `reclaim`'s reach.
-- Released v0.5.0: `rexec reclaim` (GitHub #14) ships — NUL-framed worker listing, `--older-than`/`--dry-run`/`--yes`.
-- `reclaim` does a pre-removal recheck: exit `0` for a leased/just-touched workspace, exit `20` only for an attempted-and-failed removal.
-- `clean --all` removes the workspace directory itself (GitHub #13).
-- `rexec doctor`'s tailnet diagnosis matches the configured host through its `ssh -G`-resolved destination too.
-- That probe is bounded to 5 s with process-group cancellation and a sixth clause for a future-dated handshake.
 - Worker-side tmpfs caps for worker are tracked upstream in `private deployment record`, not in this repository.
 - All 28 fleet repositories migrated in the 2026-08-10 cutover; rollback assets retained.
-- The full CLI and failure matrix is live-verified on `rexec` (Debian 13, 40 CPUs), including provisioning, transport loss, logging, and cleanup.
-- Installed for use: `laptop` has `~/.local/bin/rexec` symlinked to this repo's `bin/rexec` (clone+symlink install model).
 - Thirteen `internal/*` packages plus `cmd/rexec` implement the full CLI surface (new: `internal/worker` protocol/transaction); see `docs/handoff/architecture.md`.
-- Debian/apt provisioning with OS-detected provider dispatch was added alongside the existing Fedora/dnf5 provider.
-- CLI surface: run/`--shell`, `setup [--check|--upgrade]`, `doctor`, `sync`, `path`, `clean [--cache|--all]`, self-sufficient help, `config init`.
-- New 2026-08-26: `rexec status` (local-only lock holder attribution), `rexec routing`, `rexec history [--last N] [--json]`.
-- `[remote] host` ("rexec") and `[provision.debian] packages` (38-entry baseline) now have compiled defaults; a declared list replaces.
-- `[project] executables` is enforced by `doctor` (not ready) and `run` (exit 25); nested Git worktrees are auto-excluded from the mirror.
-- A lock holder sidecar (`<lock>.holder`) attributes busy locks best-effort; lock-wait notices now cover `sync` and `clean` too.
-- Documented policy flags and exit codes remain part of the CLI contract; see `docs/usage.md`.
-- Repo-local logs use rotating `history.jsonl` plus append-only correlated `diagnostics.log`; records include phases, reasons, outcomes, and timings.
 - The race-enabled suite is green; package coverage ranges from 81.2% (`internal/runlog`) to 100%.
 - legacy tooling 5.29.0 is reconciled: maintainer handoff 1.17, Markdown Tooling 1.16, and Project Spec 1.11 are resolved.
 - The Go tooling lane uses Go 1.26.5, Make targets, golangci-lint 2.12.2, and govulncheck 1.6.0.

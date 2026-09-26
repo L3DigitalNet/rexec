@@ -2,6 +2,13 @@
 
 ## Current environments
 
+- `laptop`: `rexec` v0.8.0, installed 2026-09-25 from the published Linux asset.
+  - Installed `bin/rexec` matches SHA-256 `853aebc1517a1b6670174464eaee5505277e55d5ff2d009b305bedb419eb2631`.
+  - Signed tag `v0.8.0` points to `rev-309`; self-hosted Release workflow `36206565413` passed.
+  - Linux and Darwin artifacts passed checksum verification; Darwin is build-only.
+  - Installed version and `rexec doctor` pass. Released `clean --all --json`, named `reclaim`, and web setup checks pass.
+  - Cold/warm/corruption repair, 179 unit tests, 309 end-to-end checks, and production audit zero passed on the released code.
+  - worker memory caps are deployed; the external task was closed.
 - `laptop`: `rexec` v0.7.1, installed 2026-09-02; identity/packaging patch only, no behavior change.
   - Purpose: v0.7.0 was never installable under module path `github.com/L3DigitalNet/rexec` (proxy path/tag mismatch); v0.7.1 fixes that.
   - Every Go diff from v0.7.0 is an import-path line; only other changes are `go.mod` and this repo's `.rexec.toml`.
