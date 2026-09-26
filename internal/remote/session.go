@@ -77,10 +77,10 @@ type Session struct {
 
 	lines chan string
 
-	// drained is closed once stdout has been read to EOF. The exit is not
-	// published until then, so nothing the worker wrote just before dying is
-	// lost to the reap.
-	drained chan struct{}
+	// drained publishes drainErr and closes after EOF or a read failure. The
+	// reap waits for it so graceful exits retain the worker's final lines.
+	drained  chan struct{}
+	drainErr error
 
 	// discard is closed by Cancel and releases the stdout drain from a consumer
 	// that has stopped reading, so an abandoned session can still be reaped.
@@ -173,7 +173,8 @@ func (c *Client) StartSession(ctx context.Context, r Command) (*Session, error) 
 	return s, nil
 }
 
-// drain reads the worker's stdout to EOF, which arrives only after both the
+// drain reads the worker's stdout to EOF or aborts on a protocol read error.
+// EOF arrives only after both the
 // worker's fd and this process's stdoutWrite copy are closed — reap closes the
 // latter after the exit, which is what makes the drain complete rather than
 // hang on a still-open pipe.
@@ -186,6 +187,15 @@ func (s *Session) drain() {
 		case <-s.discard:
 			// Cancelled: keep reading so the worker's writes never block its
 			// death, but stop delivering to a consumer that has gone away.
+		}
+	}
+	if err := sc.Err(); err != nil {
+		// A stopped reader can strand a writer on the pipe. Abort the
+		// transport and retain the protocol failure across cancellation.
+		s.drainErr = fmt.Errorf("session stdout: %w", err)
+		s.cancel()
+		if closeErr := s.stdoutRead.Close(); closeErr != nil {
+			s.drainErr = fmt.Errorf("%w (closing stdout: %v)", s.drainErr, closeErr)
 		}
 	}
 	close(s.drained)
@@ -212,6 +222,10 @@ func (s *Session) reap(c *Client, proc exec.Process) {
 	_ = s.closeStdin()
 
 	code, err := c.classifyUserProcess("session", res.Code, res.Err)
+	if s.drainErr != nil {
+		code = exec.ExitUnknown
+		err = &Error{Kind: TransportAfterStart, Op: "session", Host: s.host, Err: s.drainErr}
+	}
 	s.result = SessionResult{Code: code, Err: err}
 	close(s.finished)
 }
