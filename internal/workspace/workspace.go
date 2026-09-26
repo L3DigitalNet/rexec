@@ -54,7 +54,7 @@ func Discover(cwd string) (Workspace, error) {
 		return Workspace{}, fmt.Errorf("workspace: %q is not inside a Git repository (git rev-parse --show-toplevel failed): %w", absCwd, err)
 	}
 
-	rawRoot := strings.TrimSpace(string(out))
+	rawRoot := strings.TrimSuffix(string(out), "\n")
 	if rawRoot == "" {
 		return Workspace{}, fmt.Errorf("workspace: git rev-parse --show-toplevel returned an empty path for %q", absCwd)
 	}
@@ -72,6 +72,9 @@ func Discover(cwd string) (Workspace, error) {
 	relDir, err := filepath.Rel(canonicalRoot, canonicalCwd)
 	if err != nil {
 		return Workspace{}, fmt.Errorf("workspace: compute %q relative to repository root %q: %w", canonicalCwd, canonicalRoot, err)
+	}
+	if relDir == ".." || strings.HasPrefix(relDir, ".."+string(filepath.Separator)) {
+		return Workspace{}, fmt.Errorf("workspace: working directory %q is outside repository root %q", canonicalCwd, canonicalRoot)
 	}
 
 	return Workspace{Root: canonicalRoot, RelDir: relDir}, nil
