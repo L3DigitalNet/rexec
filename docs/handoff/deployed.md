@@ -2,36 +2,36 @@
 
 ## Current environments
 
-- `laptop`: `rexec` v0.9.0, installed 2026-09-26 from the published Linux asset.
-  - Installed `bin/rexec` matches SHA-256 `f4bf8ae8b1debfc78edf910b84ca0d20625309a826dca5ced6c1278084e8ae60`.
-  - Signed tag `v0.9.0` targets `rev-390`; self-hosted Release workflow `36242972747` passed.
-  - Linux and Darwin artifacts passed `SHA256SUMS` verification; Darwin SHA-256 is `ebb727d5277d10a927f78f838b7aea3f891600fdb2d6de80fe486a28e83439ab`.
-  - Darwin is build-only. The installed version and `rexec doctor` pass; the `~/.local/bin/rexec` symlink is unchanged.
-  - Live quiet and `-v` command/`--pull` acceptance passed with command-only stdout, v0.9.0 artifact bytes, and progress on verbose stderr.
-  - v0.9.0 ships #24 sampled aggregate sync progress and verbose stderr phase notices.
-  - No worker baseline, store, or configuration delta applies to this release.
-  - Rollback unit `bin/rexec-v0.9.0-rollback/` preserves the checksum-verified v0.8.0 client; the rollback restore was not exercised.
-  - Full detail: `docs/evidence/rexec-v0.9.0/release-acceptance.md`.
+- `laptop`: source-built `rexec` `v0.9.0-57-grev-213`, installed 2026-09-26 from `main` `rev-213`.
+  - Installed `bin/rexec` SHA-256 is `93415e49e829f96e1c31c65bbf92743b7b1e12e2fcdda5e6cfef7701b003f478`.
+  - The PATH symlink remains `/home/dev/.local/bin/rexec` -> `/home/dev/projects/rexec/bin/rexec`.
+  - Rollback is `bin/review-rev-213-rollback.vNBl3F/rexec-v0.9.0`, SHA-256 `f4bf8ae8b1debfc78edf910b84ca0d20625309a826dca5ced6c1278084e8ae60`.
+  - Version and checksum checks passed; `rexec doctor` is ready with the v2 baseline and all 38 declared packages.
+  - Live `-v` command/`--pull` smoke passed with command-only stdout and an exact 14-byte artifact.
+  - The smoke did not inject tool corruption or live-test every review fix; private regression tests remain the review evidence.
+  - No tag or release was created. worker's v2 baseline, store-v2, and configuration are unchanged.
 - The worker on the reference host retains the v2 worker contract deployed with v0.7.0: `worker-baseline-v2`, `store-v2`, and compact scratch at `/srv/rexec/s`.
   - Worker memory caps were recorded deployed with v0.8.0; the external task was closed.
 
 ## Historical deployments
 
-- `laptop`: `rexec` v0.8.0, installed 2026-09-25 from the published Linux asset.
-  - Installed `bin/rexec` matches SHA-256 `853aebc1517a1b6670174464eaee5505277e55d5ff2d009b305bedb419eb2631`.
+- `laptop`: `rexec` v0.9.0, installed 2026-09-26 from the published Linux asset before source deployment.
+  - Its `bin/rexec` matched SHA-256 `f4bf8ae8b1debfc78edf910b84ca0d20625309a826dca5ced6c1278084e8ae60`.
+  - Signed tag `v0.9.0` targets `rev-390`; self-hosted Release workflow `36242972747` passed; Linux and Darwin artifacts passed `SHA256SUMS`.
+  - Darwin SHA-256 is `ebb727d5277d10a927f78f838b7aea3f891600fdb2d6de80fe486a28e83439ab`; it is build-only. Version, `rexec doctor`, quiet and `-v` command/`--pull` passed.
+  - v0.9.0 ships #24 sampled aggregate sync progress and verbose stderr phase notices; no worker, store, or configuration delta applied.
+  - Rollback unit `bin/rexec-v0.9.0-rollback/` preserves verified v0.8.0 bytes; restore was not exercised.
+- `laptop`: `rexec` v0.8.0, installed 2026-09-25 from the published Linux asset; `bin/rexec` matches SHA-256 `853aebc1517a1b6670174464eaee5505277e55d5ff2d009b305bedb419eb2631`.
   - Signed tag `v0.8.0` points to `rev-309`; self-hosted Release workflow `36206565413` passed.
   - Linux and Darwin artifacts passed checksum verification; Darwin is build-only.
   - Installed version and `rexec doctor` pass. Released `clean --all --json`, named `reclaim`, and web setup checks pass.
   - Git-tool cold/warm/corruption repair passed; the web consumer passed 179 unit tests, 309 browser checks, and its production dependency audit.
   - The external helper change passed CI and was merged.
   - Installed helper SHA-256: Claude `6c7452627f0c06044c8fa0d5704889b4df7a43b02b71e57d28c2d234a006d6dd`; Codex `f9ba9e211bd5da883e0d45545a3cd36ced508c19d1b889b0d6b43612ed88eed0`.
-
 - `laptop`: `rexec` v0.7.1, installed 2026-09-02; identity/packaging patch only, no behavior change.
   - It fixes the module path/tag mismatch that made v0.7.0 unresolvable; the signed tag, release, asset verification, install, and doctor checks passed.
-  - The v0.7.1 rollback unit preserves the checksum-verified v0.7.0 client; no worker contract or store generation changed.
-  - Full detail: `docs/evidence/rexec-v0.7.1/release-acceptance.md`.
-- `laptop`: `~/.local/bin/rexec` was found dangling 2026-09-02 (target was the pre-rename checkout path).
-  - Repointed to `/home/dev/projects/rexec`; `rexec v0.7.0` confirmed working again.
+  - The v0.7.1 rollback preserves verified v0.7.0 bytes; worker and store are unchanged. Full detail: `docs/evidence/rexec-v0.7.1/release-acceptance.md`.
+- `laptop`: the 2026-09-02 dangling `~/.local/bin/rexec` symlink was repointed to `/home/dev/projects/rexec`; `rexec v0.7.0` worked again.
 - worker storage remediated 2026-09-02: 14.8 GiB -> 64.7 GiB free, workspace usage 55.2 GiB -> 6.3 GiB, `rexec doctor` clears both prior capacity advisories.
   - Removed the abandoned pre-v0.2 roots `~/.local/state/rexec` (1.6 GiB, 22 workspaces, 125558 files) and `~/.cache/rexec` (64 MiB).
   - `/srv/rexec/store-v1` (987 MiB) deliberately kept per the tested operations baseline contract.
