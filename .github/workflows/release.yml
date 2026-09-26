@@ -28,6 +28,16 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release view "${{ github.ref_name }}" || \
+          if assets=$(gh release view "${{ github.ref_name }}" --json assets --jq '.assets[].name'); then
+            # Published assets are immutable: an incomplete release requires
+            # operator investigation rather than uploading replacements.
+            for artifact in dist/rexec-* dist/SHA256SUMS; do
+              if ! grep -Fxq -- "${artifact##*/}" <<< "$assets"; then
+                echo "Release ${{ github.ref_name }} is missing required asset: ${artifact##*/}" >&2
+                exit 1
+              fi
+            done
+          else
             gh release create "${{ github.ref_name }}" dist/rexec-* dist/SHA256SUMS \
               --title "${{ github.ref_name }}" --generate-notes
+          fi
