@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -223,12 +224,22 @@ func ReadHolder(path string) (Holder, bool, error) {
 // two samples taken microseconds apart around a flock call, which no test can
 // schedule reliably from the outside. Production code never reassigns it.
 var readSidecar = func(path string) ([]byte, error) {
-	data, err := os.ReadFile(holderPath(path))
+	f, err := openSidecar(holderPath(path))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("lock: read holder for %q: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	const maxHolderBytes = 64 * 1024
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxHolderBytes {
+		return nil, ErrHolderUnknown
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxHolderBytes+1))
+	if err != nil || len(data) > maxHolderBytes {
+		return nil, ErrHolderUnknown
 	}
 	return data, nil
 }
