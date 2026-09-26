@@ -892,12 +892,17 @@ if [ ! -d "$target" ]; then
     printf 'absent\n'
     exit 0
   fi
-  if { command exec 6<"$root"; } 2>/dev/null && flock -x 6 && remove_scratch; then
-    printf 'absent\n'
-  else
+  if ! { command exec 6<"$root"; } 2>/dev/null || ! flock -x 6; then
     printf 'failed\n'
+    exit 0
   fi
-  exit 0
+  # Re-check under the bootstrap arbiter, matching reclaimWorkspacesScript.
+  # A workspace published since the first check requires its own custody.
+  if [ ! -d "$target" ]; then
+    if remove_scratch; then printf 'absent\n'; else printf 'failed\n'; fi
+    exit 0
+  fi
+  exec 6<&-
 fi
 object="$target/$object_name"
 attempt=1
