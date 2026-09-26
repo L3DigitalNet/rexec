@@ -44,12 +44,12 @@ func TestReviewArtifactCanonicalBasename(t *testing.T) {
 				if directory {
 					payload = filepath.Join(payload, "payload.txt")
 				}
-				got, err := os.ReadFile(payload)
+				got, err := os.ReadFile(payload) // #nosec G304 -- fixed artifact name under this test's temporary destination.
 				if err != nil || string(got) != "artifact bytes" {
 					t.Fatalf("Pull(latest) payload = %q, error = %v, want artifact bytes at %s", got, err, payload)
 				}
 				if directory && iteration == 1 {
-					got, err := os.ReadFile(filepath.Join(local, "latest", "local-only.txt"))
+					got, err := os.ReadFile(filepath.Join(local, "latest", "local-only.txt")) // #nosec G304 -- fixed fixture name under this test's temporary destination.
 					if err != nil || string(got) != "keep" {
 						t.Errorf("Pull(latest) local-only payload = %q, error = %v, want keep", got, err)
 					}
@@ -131,7 +131,7 @@ func TestReviewArtifactOrdinaryDestinations(t *testing.T) {
 		"dist/nested/file.txt": "directory bytes",
 		"dist/local-only.txt":  "local bytes",
 	} {
-		got, err := os.ReadFile(filepath.Join(local, relative))
+		got, err := os.ReadFile(filepath.Join(local, relative)) // #nosec G304 -- relative names are test literals under a private temporary destination.
 		if err != nil || string(got) != want {
 			t.Errorf("Pull payload %s = %q, error = %v, want %q", relative, got, err, want)
 		}

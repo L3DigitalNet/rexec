@@ -50,8 +50,7 @@ func TestReviewDoctorWarmPathMatchesConvergedEntries(t *testing.T) {
 				}
 				found := make(map[string]worker.Receipt)
 				var output strings.Builder
-				for i := len(req.Identities) - 1; i >= 0; i-- {
-					id := req.Identities[i]
+				for _, id := range slices.Backward(req.Identities) {
 					r := worker.Receipt{Schema: worker.ReceiptSchema, ProtocolSchema: worker.ProtocolSchema, Identity: id, IdentityDigest: id.Digest(), Mechanism: id.Mechanism, Evidence: worker.EvidenceBackendRegistry, InstallRelPath: ".rexec-contribution", HasBin: hasBin}
 					if id.Installer == "uv" {
 						r.Evidence = worker.EvidenceGitCommit

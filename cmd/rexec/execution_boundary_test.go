@@ -30,7 +30,7 @@ func TestTransportLostBeforeGoAheadIsNeverStarted(t *testing.T) {
 	if code != statusWorkerUnavailable || rec.Outcome != string(reasonWorkerUnavailable) || rec.RemoteExecution != "not-started" {
 		t.Errorf("pre-go-ahead loss = status %d outcome %q execution %q; want %d / %q / not-started", code, rec.Outcome, rec.RemoteExecution, statusWorkerUnavailable, reasonWorkerUnavailable)
 	}
-	for _, line := range strings.Split(strings.TrimSpace(readLog(t, p.rsyncLog)), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(readLog(t, p.rsyncLog)), "\n") {
 		if line != "" && !strings.Contains(line, "--delete") {
 			t.Errorf("retrieval attempted after failed wrapper: %q", line)
 		}

@@ -29,7 +29,7 @@ func TestReviewPytestRecognitionParity(t *testing.T) {
 				cases = append(cases, childPath)
 			}
 		}
-		for n := 0; n < len(form); n++ {
+		for n := range len(form) {
 			cases = append(cases, form[:n])
 		}
 		for n := 1; n < len(form); n++ {

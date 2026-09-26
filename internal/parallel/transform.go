@@ -3,6 +3,7 @@ package parallel
 import (
 	"fmt"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -86,10 +87,8 @@ func Transform(argv []string, jobs int, opts Options) Decision {
 	if ad.requiresXdist && !opts.PytestXdistAvailable {
 		return Decision{Argv: out, Reason: reasonNoXdist}
 	}
-	for _, word := range argv[ad.scanFrom:] {
-		if ad.explicit(word) {
-			return Decision{Argv: out, Reason: fmt.Sprintf("%s: %s", ad.name, reasonExplicit)}
-		}
+	if slices.ContainsFunc(argv[ad.scanFrom:], ad.explicit) {
+		return Decision{Argv: out, Reason: fmt.Sprintf("%s: %s", ad.name, reasonExplicit)}
 	}
 
 	injected := make([]string, 0, len(out)+2)

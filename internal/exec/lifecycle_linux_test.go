@@ -37,7 +37,7 @@ func TestCancellationKillsTermIgnoringDescendant(t *testing.T) {
 			var pid int
 			deadline := time.Now().Add(5 * time.Second)
 			for pid == 0 && time.Now().Before(deadline) {
-				data, readErr := os.ReadFile(pidFile)
+				data, readErr := os.ReadFile(pidFile) // #nosec G304 -- PID file in this test's private temporary directory.
 				if readErr == nil {
 					pid, err = strconv.Atoi(strings.TrimSpace(string(data)))
 					if err != nil {
@@ -151,7 +151,7 @@ func TestCancellationDuringOutputDrainPinsGroupLeader(t *testing.T) {
 		t.Fatal("output did not reach sink")
 	}
 	readPID := func(path string) int {
-		data, err := os.ReadFile(path)
+		data, err := os.ReadFile(path) // #nosec G304 -- callers supply only this test's temporary PID files.
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -162,7 +162,7 @@ func writeHolder(lockFile string, h Holder) error {
 // stale sidecar is instead the job of AcquireNotify, which does it while
 // holding the lock, where no concurrent holder can be publishing one.
 func ReadHolder(path string) (Holder, bool, error) {
-	if _, err := os.Stat(path); err != nil {
+	if _, err := os.Stat(path); err != nil { // #nosec G703 -- metadata probe of the caller's requested lock path; no containment root applies.
 		if os.IsNotExist(err) {
 			return Holder{}, false, nil
 		}
