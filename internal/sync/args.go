@@ -107,14 +107,18 @@ func BuildArgs(rsyncPath, source, dest string, remoteShell []string, rules []Fil
 // is authoritative (D1), so a pull must never remove local files that the remote
 // side happens not to have.
 //
-// source is the remote artifact path *without* a trailing slash and dest is the
-// local parent directory *with* one. That pairing is the only form that behaves
+// Normally source is the remote artifact path without a trailing slash and dest
+// is the local parent directory with one. That pairing behaves
 // identically for files and directories and stays idempotent whether or not the
 // destination already exists: rsync places the named entry inside dest, so
 // `reports/cov.xml` lands at `<root>/reports/cov.xml` and `dist` lands at
 // `<root>/dist` on both the first and every later pull. Trailing-slashing the
 // source instead would be an error for a file, and omitting the trailing slash
 // on dest would nest `dist/dist` once `dist` exists.
+//
+// When canonical resolution changes the source basename, Pull instead uses an
+// exact destination: a file source has no trailing slash; a directory source
+// and its destination both have one so contents merge under the requested name.
 func BuildPullArgs(rsyncPath, source, dest string, remoteShell []string) []string {
 	// The mode flags carry over; --delete/--delete-delay are dropped.
 	argv := []string{rsyncPath, modeFlags, secludedArgs}

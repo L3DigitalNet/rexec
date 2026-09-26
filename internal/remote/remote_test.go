@@ -842,6 +842,17 @@ func TestResolveUnderRootRejectsMalformedResolverOutput(t *testing.T) {
 	}
 }
 
+func TestArtifactIsDirUnderRootRejectsMalformedType(t *testing.T) {
+	f := &fakeRunner{responses: []response{
+		{stdout: "/srv/rexec/ws/repo/artifact\n"},
+		{stdout: "unknown\n"},
+	}}
+	got, err := testClient(f).ArtifactIsDirUnderRoot(t.Context(), "/srv/rexec/ws/repo", "artifact")
+	if got || KindOf(err) != ControlFailure {
+		t.Errorf("ArtifactIsDirUnderRoot(unknown type) = (%t, %v), want (false, ControlFailure)", got, err)
+	}
+}
+
 func TestFailureKindExitCodes(t *testing.T) {
 	tests := []struct {
 		kind FailureKind
