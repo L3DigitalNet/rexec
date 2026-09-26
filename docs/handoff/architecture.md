@@ -26,12 +26,14 @@
 - `internal/config` — loads and merges rexec's typed TOML configuration.
 - `internal/parallel` — decides remote concurrency, including argv rewriting for `--jobs`.
 - `internal/exec` — runs client subprocesses such as ssh and rsync; requested commands execute only on the worker.
+  - On Linux, cancellation retains verified process-group identity through TERM, grace, group KILL, and reap; ordinary output drain has no cancellation deadline.
 - `internal/remote` — the SSH transport that runs a local intent as a remote command.
   - `stamp.go` defines the `last-used` marker refreshed on every run/sync; `reclaim` reads its age and `flock`s it to prove no run holds the workspace.
 - `internal/sync` — mirrors the authoritative local repository onto the remote workspace.
   - Nested linked Git worktrees are auto-excluded from the mirror; discovery failure fails closed with exit 21.
 - `internal/provision` — converges the remote host to rexec's declared package/tool baseline; dispatches per-OS to Fedora (`dnf5`) and Debian/Ubuntu (`apt-get`) providers.
 - `internal/worker` — parses the worker's compatibility record and enforces its baseline, protocol, store, and layout schemas before any mutation.
+  - `doctor` repairs only a rejected existing declared exact identity; missing declared tools or packages remain drift.
 - `internal/runlog` — writes rotating history and append-only correlated diagnostics under `.rexec/`, governed by `[logging]` config.
   - `rexec history [--last N] [--json]` reads the newest records across rotation; `--json` emits records verbatim.
 - CLI: `rexec status` reports locally (no worker contact, no mutation); `rexec routing` prints the declared `[routing]` table.

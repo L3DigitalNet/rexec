@@ -14,7 +14,6 @@
   - Full detail: `docs/evidence/rexec-v0.9.0/release-acceptance.md`.
 - The worker on the reference host retains the v2 worker contract deployed with v0.7.0: `worker-baseline-v2`, `store-v2`, and compact scratch at `/srv/rexec/s`.
   - Worker memory caps were recorded deployed with v0.8.0; the external task was closed.
-  - v0.9.0 makes no worker change; the historical deployment entries retain the cutover and acceptance evidence.
 
 ## Historical deployments
 
@@ -24,7 +23,6 @@
   - Linux and Darwin artifacts passed checksum verification; Darwin is build-only.
   - Installed version and `rexec doctor` pass. Released `clean --all --json`, named `reclaim`, and web setup checks pass.
   - Git-tool cold/warm/corruption repair passed; the web consumer passed 179 unit tests, 309 browser checks, and its production dependency audit.
-  - worker memory caps are deployed; the external task was closed.
   - The external helper change passed CI and was merged.
   - Installed helper SHA-256: Claude `6c7452627f0c06044c8fa0d5704889b4df7a43b02b71e57d28c2d234a006d6dd`; Codex `f9ba9e211bd5da883e0d45545a3cd36ced508c19d1b889b0d6b43612ed88eed0`.
 

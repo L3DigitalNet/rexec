@@ -16,3 +16,12 @@
 | 012 | inode-reuse-falsified-repair-oracle | ext4 inode reuse made a bare before/after inode compare a false failure; fixed with a witness hardlink (#16) |
 | 013 | shared-scratch-fixture-blocked-release | Shared `/tmp/rexec-s` fixtures interfered on the release runner; fixed with isolated paths (#20) |
 | 014 | orphaned-worktree-workspaces-outran-reclaim | Leg-worktree teardown destroyed workspace identity; age-based `reclaim` cannot separate orphans from live claims (#21) |
+| 015 | convergence-refusal-and-rsync-path-decoding | Convergence accepted retained refusal evidence and used display-escaped paths operationally |
+| 016 | execution-certainty-and-session-protocol-bounds | Pre-go certainty and bounded session protocol failures were classified or reaped incorrectly |
+| 017 | persistent-summaries-retained-caller-values | History, diagnostics, and lock summaries could retain caller-controlled values |
+| 018 | input-and-metadata-exactness | Parent paths, holder metadata, Git roots, and option values lacked exact bounded handling |
+| 019 | worker-transaction-receipt-and-probe-integrity | Worker receipts, transaction lifetime, warm bins, and probes could claim invalid readiness |
+| 020 | subprocess-group-cancellation-and-output-drain | Descendants could survive cancellation and ordinary output drain could create a false failure |
+| 021 | pull-canonicalization-lost-requested-basename | Canonical remote source resolution could lose the requested local artifact name |
+| 022 | cleanup-custody-raced-workspace-publication | Orphan scratch cleanup observed absence before taking the workspace arbiter |
+| 023 | release-completeness-was-not-validated | An existing release without every required asset could be treated as complete |

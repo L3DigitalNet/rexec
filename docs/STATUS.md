@@ -2,59 +2,16 @@
 
 ## Current snapshot
 
-- v0.9.0 is released and deployed: signed tag `v0.9.0` targets `rev-390`; Release workflow `36242972747` passed.
-- Published Linux and Darwin assets passed `SHA256SUMS` verification; Darwin is build-only.
-- The installed Linux asset and `bin/rexec` both hash to `f4bf8ae8b1debfc78edf910b84ca0d20625309a826dca5ced6c1278084e8ae60`.
-- The installed v0.9.0 client and `doctor` pass; live quiet and `-v` command/`--pull` acceptance passed with command-only stdout.
-- v0.9.0 ships #24 sampled sync-progress visibility and verbose stderr phase notices; #24 is closed.
-- The v0.8.0 client is checksum-verified in `bin/rexec-v0.9.0-rollback/`; the rollback restore was retained but not exercised.
-- No worker baseline, store, or configuration delta applies to this release.
-- Rexec's Go, race, vulnerability, and specification gates passed; live Git cold/warm/corruption repair passed.
-- The web consumer passed 179 unit tests, 309 browser checks, and its production dependency audit with zero findings.
-- The `SV-APX-FULLONLY` specification finding is resolved by moving standard-profile content to §18.2.1.
-- The external helper change passed CI and was merged.
-- Repository and module renamed 2026-09-02: `L3DigitalNet/remote-execution` -> `L3DigitalNet/rexec`, module path `github.com/L3DigitalNet/rexec` (`rev-108`, 82 files).
-- Local checkout moved to `/home/dev/projects/rexec`.
-- Test fixtures keyed on the old string as opaque input, including the golden ID in `internal/workspace/workspace_test.go`, were deliberately left unchanged.
-- `docs/evidence/**` and past session logs keep the old repository name because they record runs that really executed under it.
-- `[sync] exclude` narrowed 2026-09-02 (`rev-254`) from blanket `.claude/` to `.claude/worktrees/`, `.claude/agent-memory/`, `.claude/settings.local.json`.
-  - The prior blanket rule hid `.claude/settings.json` from every remote gate.
-- worker capacity remediated 2026-09-02: free space 14.8 GiB -> 64.7 GiB, workspace usage 55.2 GiB -> 6.3 GiB, `rexec doctor` now clears both prior capacity advisories.
-- Remediation removed the abandoned pre-v0.2 storage roots (`~/.local/state/rexec` 1.6 GiB/22 workspaces/125558 files, `~/.cache/rexec` 64 MiB).
-  - Also removed 199 positively-attributed orphaned workspaces; `/srv/rexec/store-v1` (987 MiB) was deliberately kept.
-  - Detail: `docs/handoff/bugs/014-orphaned-worktree-workspaces-outran-reclaim.md`.
-- v0.7.0 closes GitHub #18 (contained contribution archive), #19 (exact preserve rules), and #20 (compact worker scratch).
-- Signed tag `v0.7.0` points to `rev-002`; self-hosted Release run 33590754032 published the verified assets.
-- `laptop` runs the published linux-amd64 asset; worker runs the v2 manifest, store/layout, and compact `/srv/rexec/s` scratch root.
-- Paired v0.6.0/v1 rollback and v0.7.0/v2 roll-forward both passed; live issue acceptance and `rexec doctor` are ready.
-- The operator reclaim-cadence stopgap tracked since v0.5.0 is retired; `reclaim` remains available for idle cleanup, not a required cadence.
-- Worker-side tmpfs caps for worker are tracked upstream in `private deployment record`, not in this repository.
-- All 28 fleet repositories migrated in the 2026-08-10 cutover; rollback assets retained.
-- Thirteen `internal/*` packages plus `cmd/rexec` implement the full CLI surface (new: `internal/worker` protocol/transaction); see `docs/handoff/architecture.md`.
-- The race-enabled suite is green; package coverage ranges from 81.2% (`internal/runlog`) to 100%.
-- legacy tooling 5.29.0 is reconciled: maintainer handoff 1.17, Markdown Tooling 1.16, and Project Spec 1.11 are resolved.
-- The Go tooling lane uses Go 1.26.5, Make targets, golangci-lint 2.12.2, and govulncheck 1.6.0.
-- The format-3 plan `docs/plans/2026-08-09-rexec-v0-2.md` executed to completion (T1-T13, five live-discovered corrections).
-- Release evidence lives under `docs/evidence/`; v0.9.0 acceptance is recorded under `docs/evidence/rexec-v0.9.0/`.
-- A fleet usage review of 1,421 telemetry records and 4,468 agent invocations is published at `docs/reviews/2026-08-26-rexec-fleet-usage-review.md`.
-- The review's source defect (git-context aborting on rsync exit 24) and diagnostic gaps 1-5, 7 were fixed 2026-08-26.
-- Version-alias 8 was also fixed 2026-08-26; recs 6/13, 8's history reader, and 9-12 landed 2026-08-26 too (26 commits, `rev-285..rev-356`).
-- Spec `docs/specs/rexec-tool.md` is at revision 0.13; FR-029 (#16 dedup) and FR-031 (#17 exclusion protocol) are **implemented, proven, released**.
-- The spec's lifecycle sections are rebased onto the released v0.5.0 baseline; revisions 0.7 and 0.8 shipped in v0.4.0 and v0.5.0 respectively.
-- GitHub #16: the opt-in Git context stored one full object store per workspace; 31 of 49 workspaces held a byte-identical 285 MB pack (8.4 GiB for 285 MB unique data).
-- The fix hardlinks a per-common-directory context reference; a missing, partial, or concurrent reference degrades to a full copy rather than a failure.
-- A released v0.5.0 client privatizes every object of the workspace it materializes, one-time, self-healing on re-materialization by v0.6.0; it never retains sharing.
-- Rollback from v0.6.0: restore the previously released binary (either direction) **and** run `rexec clean --all` in every repo declaring `[sync] git_context = true`.
-- `clean --all` is required: the re-materialized workspace is privatized onto fresh inodes, and a never-re-materialized workspace keeps sharing behind disposal wording.
-- GitHub #17 (FR-031): the wrapper holds a worker-visible exclusion object across sync/execute/`--pull`; `reclaim`/`clean --all` take it exclusively.
-- Bug 011 (`docs/handoff/bugs/011-*.md`): a special-builtin `exec` redirection failure kills dash uncatchably; fixed at seven sites with `command exec` + brace group.
-- Bug 012 (`docs/handoff/bugs/012-*.md`): a bare inode before/after test oracle was falsified by ext4 inode reuse; fixed with a witness hardlink.
-- FR-019 through FR-027, including mirror self-healing (perishable exclusions, nested-worktree purge, bounded divergence recovery), are released in v0.4.0.
-- Issues #9 (wedged mirror), #10 (orphan misreported as local churn), and #11 (sibling worktree leaking into the mirror) are resolved and released in v0.4.0.
-- Remaining owner-decision item (fleet rollout of the new optional keys to the rest of the fleet) is tracked in `docs/TODO.md`.
-- Observed economics: 68.5% of completed invocations run under five seconds at a 4.7:1 transport-to-work ratio, while the top 1% consume 72.1% of remote execution time.
-- The worker runs the v2 worker contract (pinned mise 2026.8.3, store-v2, compact scratch); paired v0.6/v1 rollback is proven in the operations runbook.
-- `docs/usage.md` documents the CLI, migration, and coupled cutover/rollback; revised 2026-08-27 to name v0.5.0.
-- `doctor`, the generated config template, and the direct-Git warning no longer call the Git context read-only; they say sanitized and disposable (`rev-189`).
-- AC-32 Debian parity is live-verified (apt install of ccache on a Debian 13 target); all acceptance criteria now pass on live hardware.
-- Released review fixes harden SSH/config boundaries, canonical path containment, execution logs, cancellation, and concurrent logging.
+- v0.9.0 is deployed; installed `bin/rexec` remains the published Linux asset, SHA-256 `f4bf8ae8b1debfc78edf910b84ca0d20625309a826dca5ced6c1278084e8ae60`.
+- The local reliability-review source is at `rev-268`; it is not released, deployed, or installed.
+- The review fixed all 21 confirmed findings (9 P1, 10 P2, 2 P3); no further confirmed defect remains in the reviewed source.
+- Final `make go-check` at `rev-268` passed all 13 race/coverage packages, lint, tidy/verify/vet/build/audit, and found no called vulnerabilities.
+- Darwin arm64 build-only passed at `rev-100` and `rev-268`; runtime behavior remains unverified.
+- Reviewed source: `rexec doctor` repairs only rejected existing declared exact identities; a missing declared tool or package remains drift.
+- Worker contract remains v2; client spec is revision 0.14 and worker spec is revision 0.8. See `docs/handoff/specs-plans.md`.
+- The current review record is `docs/reviews/2026-09-26-rexec-comprehensive-code-review.md`; publication requires separate authorization.
+- The worker retains the deployed v2 worker baseline, store-v2, and compact `/srv/rexec/s` scratch; this review made no worker or configuration change.
+
+## Current decisions
+
+- Pytest recognition parity is proven; deduplicating its two decision tables remains an owner design decision in `docs/TODO.md`.
