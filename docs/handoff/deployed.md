@@ -10,6 +10,7 @@
   - Live `-v` command/`--pull` smoke passed with command-only stdout and an exact 14-byte artifact.
   - The smoke did not inject tool corruption or live-test every review fix; private regression tests remain the review evidence.
   - No tag or release was created. worker's v2 baseline, store-v2, and configuration are unchanged.
+- reference host: `/usr/local/bin/rexec`, same bytes as laptop (`93415e49…`), copied 2026-10-05 for operations's `rexec-reclaim.timer`; re-copy per OPS-004.
 - The worker on the reference host retains the v2 worker contract deployed with v0.7.0: `worker-baseline-v2`, `store-v2`, and compact scratch at `/srv/rexec/s`.
   - Worker memory caps were recorded deployed with v0.8.0; the external task was closed.
 
@@ -112,8 +113,7 @@
   - Debian's UPG relaxation to 0002 had broken mode-asserting suites (664 vs 644).
 - Worker addition 2026-08-27: `/tmp` is capped at 16 GiB; `tmpfiles` cleans abandoned `/tmp/rexec-*` contents after 1 day.
 - Release channel: self-hosted release workflow (`.github/workflows/release.yml`), through tag `v0.3.0` (run 31726939222).
-- Release channel (cont.): through tag `v0.4.0` (run 33002673900).
-- Release channel (cont.): through tag `v0.4.1` (run 33109931960).
+- Release channel (cont.): through tags `v0.4.0` (run 33002673900) and `v0.4.1` (run 33109931960).
 - Release channel (cont.): through tag `v0.5.0` (run 33130941824) and tag `v0.6.0` (run 33466917559).
 - Rollback: prior v0.1.3 binary bytes and release sums captured; prior fleet configs Git-recoverable.
 - Worker rollback is the manifest-removal switch, proven live (EV-001).
