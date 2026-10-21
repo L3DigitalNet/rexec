@@ -2,7 +2,7 @@ module github.com/L3DigitalNet/rexec
 
 go 1.26.0
 
-toolchain go1.26.5
+toolchain go1.26.9
 
 tool golang.org/x/vuln/cmd/govulncheck
 

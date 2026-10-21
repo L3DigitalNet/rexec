@@ -42,9 +42,9 @@ reason = "mutates authoritative Git state; rexec mirrors the working tree one wa
 
 # Migrates the v0.1.3 [provision.tools.go] probe ("go version"), which declared no
 # version. The exact version is derived from this repository's own source of truth,
-# the `toolchain go1.26.5` directive in go.mod, and is declared unqualified because
+# the `toolchain go1.26.9` directive in go.mod, and is declared unqualified because
 # go is one of the pinned mise release's core names.
-go = "1.26.5"
+go = "1.26.9"
 
 [provision.debian]
 
