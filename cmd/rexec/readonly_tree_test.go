@@ -277,8 +277,10 @@ func TestCleanScratchRemovesReadOnlyTreesAndStaysRetryable(t *testing.T) {
 		if got := strings.TrimSpace(awaitScript(t, done, "clean --cache")); got != outcomeRemoved && got != outcomeAbsent {
 			t.Errorf("retry outcome = %q, want %q or %q", got, outcomeRemoved, outcomeAbsent)
 		}
-		// The next scheduled reclaim, with no candidate at all, sweeps whatever
-		// the failed clean left behind.
+		// The removal script's leading sweep collects whatever the failed clean
+		// left behind. It runs before, and independently of, the candidate list,
+		// which is why an empty list is enough to prove it here; the client
+		// itself only invokes the script when it has at least one candidate.
 		_, done = startShell(t, reclaimWorkspacesScript, "reclaim-test", stub, root, scratchRoot, reclaimCutoff1h())
 		awaitScript(t, done, "reclaim sweep")
 		mustBeGone(t, ns, "the scratch namespace after the retry")

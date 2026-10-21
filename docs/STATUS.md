@@ -2,8 +2,9 @@
 
 ## Current snapshot
 
-- Deployed product source is `main` commit `rev-213`; it matches final tested `rev-268`.
-- `laptop` has the source-built Linux candidate `v0.9.0-57-grev-213`, SHA-256 `93415e49e829f96e1c31c65bbf92743b7b1e12e2fcdda5e6cfef7701b003f478`.
+- Deployed product source is `main` commit `rev-339`: the bug 024 read-only-tree removal fix on top of the reviewed `rev-213`.
+- `laptop` and the build host run source-built `v0.9.0-63-grev-339`, SHA-256 `38b810a93e794c2f2ec3df317594c764ae07865831f6a7df5988684c7f116dd9`.
+- The Go toolchain is `go1.26.9` (`rev-167`), which clears GO-2026-6604. `make go-check` passed at `rev-339`.
 - This is a source deployment, not a new tag or release. Its installed `doctor` and live `-v` command/`--pull` smoke acceptance passed.
 - The review fixed all 21 confirmed findings (9 P1, 10 P2, 2 P3); no further confirmed defect remains in the reviewed source.
 - Final `make go-check` at `rev-268` passed all 13 race/coverage packages, lint, tidy/verify/vet/build/audit, and found no called vulnerabilities.

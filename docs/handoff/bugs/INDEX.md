@@ -25,3 +25,4 @@
 | 021 | pull-canonicalization-lost-requested-basename | Canonical remote source resolution could lose the requested local artifact name |
 | 022 | cleanup-custody-raced-workspace-publication | Orphan scratch cleanup observed absence before taking the workspace arbiter |
 | 023 | release-completeness-was-not-validated | An existing release without every required asset could be treated as complete |
+| 024 | read-only-trees-wedged-worker-removals | Owner `rm -rf` failed on 0555 dirs; scratch lost `.owner` and was refused forever |

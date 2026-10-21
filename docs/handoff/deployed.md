@@ -2,15 +2,15 @@
 
 ## Current environments
 
-- `laptop`: source-built `rexec` `v0.9.0-57-grev-213`, installed 2026-09-26 from `main` `rev-213`.
-  - Installed `bin/rexec` SHA-256 is `93415e49e829f96e1c31c65bbf92743b7b1e12e2fcdda5e6cfef7701b003f478`.
+- `laptop`: source-built `rexec` `v0.9.0-63-grev-339`, installed 2026-10-21 from `main` `rev-339` (bug 024 fix).
+  - Installed `bin/rexec` SHA-256 is `38b810a93e794c2f2ec3df317594c764ae07865831f6a7df5988684c7f116dd9`, built on the worker by `make build` and pulled back.
   - The PATH symlink remains `/home/dev/.local/bin/rexec` -> `/home/dev/projects/rexec/bin/rexec`.
-  - Rollback is `bin/review-rev-213-rollback.vNBl3F/rexec-v0.9.0`, SHA-256 `f4bf8ae8b1debfc78edf910b84ca0d20625309a826dca5ced6c1278084e8ae60`.
-  - Version and checksum checks passed; `rexec doctor` is ready with the v2 baseline and all 38 declared packages.
-  - Live `-v` command/`--pull` smoke passed with command-only stdout and an exact 14-byte artifact.
-  - The smoke did not inject tool corruption or live-test every review fix; private regression tests remain the review evidence.
-  - No tag or release was created. worker's v2 baseline, store-v2, and configuration are unchanged.
-- reference host: `/usr/local/bin/rexec`, same bytes as laptop (`93415e49…`), copied 2026-10-05 for operations's `rexec-reclaim.timer`; re-copy per OPS-004.
+  - Rollback is `bin/bug024-rev-339-rollback/rexec-v0.9.0-57-grev-213`, SHA-256 `93415e49e829f96e1c31c65bbf92743b7b1e12e2fcdda5e6cfef7701b003f478`.
+  - `rexec doctor` is ready. No tag or release was created, and worker's v2 baseline, store-v2 and configuration are unchanged.
+- reference host: `/usr/local/bin/rexec`, the same bytes as laptop (`38b810a9…`), installed 2026-10-21 for operations's `rexec-reclaim.timer`. Re-copy per OPS-004.
+  - Rollback is `/root/rexec-rollback/rexec-v0.9.0-57-grev-213` (`93415e49…`).
+  - The OPS-004 dry run exited 0, and a manual `rexec-reclaim.service` run left `last.json` `exit_code` 0 with no workspace idle longer than 7d.
+- Superseded 2026-10-21: both hosts ran `v0.9.0-57-grev-213` (`93415e49…`), installed 2026-09-26 on laptop and copied to the host 2026-10-05.
 - The worker on the reference host retains the v2 worker contract deployed with v0.7.0: `worker-baseline-v2`, `store-v2`, and compact scratch at `/srv/rexec/s`.
   - Worker memory caps were recorded deployed with v0.8.0; the external task was closed.
 
