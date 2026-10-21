@@ -365,14 +365,18 @@ func (c *Client) validateRemovalBatch(root string, targets []string) ([]string, 
 
 // removeUnderRootPrelude resolves the root and is shared by both removal
 // scripts. A root that never existed is already clean, while a dangling root
-// symlink is deliberately not treated as absent.
-const removeUnderRootPrelude = `if [ ! -e "$1" ] && [ ! -L "$1" ]; then exit 0; fi
+// symlink is deliberately not treated as absent. It also carries
+// [RemoveTreeShellFunctions], which the shared target fragment calls.
+const removeUnderRootPrelude = RemoveTreeShellFunctions + `if [ ! -e "$1" ] && [ ! -L "$1" ]; then exit 0; fi
 root=$(realpath -e -- "$1") || exit 1
 `
 
 // removeUnderRootTarget validates and removes the target in "$2" against the
 // already-resolved "$root". realpath -m supports a missing target below an
-// existing root, so removing something already gone is a success.
+// existing root, so removing something already gone is a success. The removal
+// is rexec_remove_tree rather than a bare `rm -rf`, so a target holding
+// read-only directories (a Go module cache above all) is removed instead of
+// failing the caller on every retry (bug 024).
 //
 // It is a fragment rather than a shell function so that both scripts run
 // byte-identical validation text: a divergence between the single- and
@@ -384,7 +388,7 @@ case "$target" in
   *) printf 'rexec: refusing path outside %s: %s\n' "$root" "$target" >&2; exit 1 ;;
 esac
 printf 'rexec: removing %s\n' "$target" >&2
-rm -rf -- "$target"`
+rexec_remove_tree "$target"`
 
 // removeUnderRootScript runs on the remote host: root in $1, target in $2.
 const removeUnderRootScript = removeUnderRootPrelude + removeUnderRootTarget
@@ -437,7 +441,7 @@ func (c *Client) RemoveManyUnderContainedRoot(ctx context.Context, root string, 
 // removeUnderContainedRootPrelude refuses a symlinked root before resolving it.
 // The `-e`/`-L` test above it is the released idempotence rule: a root that
 // never existed is already clean.
-const removeUnderContainedRootPrelude = `if [ ! -e "$1" ] && [ ! -L "$1" ]; then exit 0; fi
+const removeUnderContainedRootPrelude = RemoveTreeShellFunctions + `if [ ! -e "$1" ] && [ ! -L "$1" ]; then exit 0; fi
 if [ -L "$1" ]; then
   printf 'rexec: refusing a symlinked removal root: %s\n' "$1" >&2; exit 1
 fi
@@ -477,6 +481,14 @@ const removeManyUnderContainedRootScript = removeUnderContainedRootPrelude + rem
 // the window is reduced from "the whole batch" to one syscall boundary per
 // path. The same residual is disclosed in
 // docs/evidence/rexec-v0.6.0/fr031-proof-summary.md.
+//
+// A target holding read-only directories (bug 024) takes a second pass: the
+// first rm fails, rexec_make_tree_writable repairs the directory modes, and the
+// component walk runs AGAIN before the second rm. That is why this loop does not
+// simply call rexec_remove_tree: the repair walk is unbounded in time, and a
+// second rm issued after it without a fresh walk would reopen exactly the
+// whole-interval swap window the walk exists to shrink. `continue 2` resumes the
+// outer per-target loop once a pass has removed its target.
 const removeManyUnderContainedRootLoop = `shift
 for arg in "$@"; do
   set -- "$root" "$arg"
@@ -485,20 +497,27 @@ for arg in "$@"; do
     "$root"/*) ;;
     *) printf 'rexec: refusing path outside %s: %s\n' "$root" "$target" >&2; exit 1 ;;
   esac
-  rest=${target#"$root"/}
-  prefix=$root
-  if [ -L "$prefix" ]; then
-    printf 'rexec: refusing a symlinked removal root: %s\n' "$prefix" >&2; exit 1
-  fi
-  while [ "$rest" != "${rest#*/}" ]; do
-    prefix=$prefix/${rest%%/*}
-    rest=${rest#*/}
+  for pass in 1 2; do
+    rest=${target#"$root"/}
+    prefix=$root
     if [ -L "$prefix" ]; then
-      printf 'rexec: refusing symlinked path %s\n' "$prefix" >&2; exit 1
+      printf 'rexec: refusing a symlinked removal root: %s\n' "$prefix" >&2; exit 1
     fi
+    while [ "$rest" != "${rest#*/}" ]; do
+      prefix=$prefix/${rest%%/*}
+      rest=${rest#*/}
+      if [ -L "$prefix" ]; then
+        printf 'rexec: refusing symlinked path %s\n' "$prefix" >&2; exit 1
+      fi
+    done
+    if [ "$pass" = 2 ]; then
+      rm -rf -- "$target" || exit 1
+      continue 2
+    fi
+    printf 'rexec: removing %s\n' "$target" >&2
+    rm -rf -- "$target" 2>/dev/null && continue 2
+    rexec_make_tree_writable "$target"
   done
-  printf 'rexec: removing %s\n' "$target" >&2
-  rm -rf -- "$target" || exit 1
 done`
 
 // ResolveUnderRoot returns target's canonical remote path after verifying that

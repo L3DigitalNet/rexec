@@ -563,8 +563,8 @@ func releasesObjectAtRename(t *testing.T) string {
 func holdsRootThroughDeletion(t *testing.T) string {
 	t.Helper()
 	return injectOnce(t, reclaimWorkspacesScript,
-		"    [ \"$1\" != root ] || exec 6<&-\n    rm -rf -- \"$grave\" || :\n",
-		"    rm -rf -- \"$grave\" || :\n    [ \"$1\" != root ] || exec 6<&-\n")
+		"    [ \"$1\" != root ] || exec 6<&-\n    rexec_remove_tree \"$grave\" || :\n",
+		"    rexec_remove_tree \"$grave\" || :\n    [ \"$1\" != root ] || exec 6<&-\n")
 }
 
 // renameAnchor is the shipped script's rename-success branch, up to and

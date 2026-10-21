@@ -26,7 +26,7 @@ func TestRemoveManyUnderRootUsesOneRoundTrip(t *testing.T) {
 		`realpath -e -- "$1"`,
 		`realpath -m -- "$2"`,
 		`"$root"/*`,
-		`rm -rf -- "$target"`,
+		`rexec_remove_tree "$target"`,
 		"/srv/rexec/ws/repo/pkg",
 		"/srv/rexec/ws/repo/.claude/worktrees/leg-a",
 		`'/srv/rexec/ws/repo/stale dir'`,

@@ -783,7 +783,7 @@ func TestRemoveUnderRootCommand(t *testing.T) {
 		`realpath -e -- "$1"`,
 		`realpath -m -- "$2"`,
 		`"$root"/*`,
-		`rm -rf -- "$target"`,
+		`rexec_remove_tree "$target"`,
 		`rexec-remove /srv/rexec /srv/rexec/ws/repo-abc123`,
 	} {
 		if !strings.Contains(got, want) {

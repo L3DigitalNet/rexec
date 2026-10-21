@@ -379,7 +379,7 @@ func TestReclaimScriptsPinTheirGuards(t *testing.T) {
 	// Rename first, delete after: an in-place `rm -rf` leaves a half-emptied tree
 	// that a starting run would still adopt as its workspace.
 	if !strings.Contains(reclaimWorkspacesScript, `mv -- "$target" "$grave"`) ||
-		!strings.Contains(reclaimWorkspacesScript, `rm -rf -- "$grave"`) {
+		!strings.Contains(reclaimWorkspacesScript, `rexec_remove_tree "$grave"`) {
 		t.Error("the removal script no longer renames the workspace aside before deleting it")
 	}
 	if strings.Contains(reclaimWorkspacesScript, `rm -rf -- "$target"`) {

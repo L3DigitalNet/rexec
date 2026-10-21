@@ -634,21 +634,24 @@ func cmdCleanTarget(ctx context.Context, inv targetInvocation) (int, error) {
 	})
 }
 
+// cleanScratchScript is `clean --cache`'s removal of the caller's own compact
+// scratch namespace. The collision fence and the rename-then-delete are
+// scratchNamespaceRemoveFunctions', shared with both workspace removers, so a
+// failed deletion leaves a `.reclaim-scratch-*` grave for `reclaim` to sweep
+// rather than an unmarked namespace the fence would refuse forever (bug 024).
+// The absence check stays here only because this script, unlike the others,
+// reports absent and removed as distinct outcomes.
 const cleanScratchScript = `set -u
 root="$1"
 token="$2"
 identity="$3"
-owner="$root/$token/` + worker.ScratchOwnerFileName + `"
 case "$token" in ??????????) ;; *) printf 'failed\n'; exit 0 ;; esac
 case "$token" in *[!0-9a-f]*) printf 'failed\n'; exit 0 ;; esac
 [ -d "$root" ] && [ ! -L "$root" ] || { printf 'failed\n'; exit 0; }
+` + scratchNamespaceRemoveFunctions + `
 target="$root/$token"
 if [ ! -e "$target" ] && [ ! -L "$target" ]; then printf 'absent\n'; exit 0; fi
-[ -d "$target" ] && [ ! -L "$target" ] || { printf 'failed\n'; exit 0; }
-[ -f "$owner" ] && [ ! -L "$owner" ] || { printf 'failed\n'; exit 0; }
-[ "$(cat -- "$owner" 2>/dev/null)" = "$identity" ] || { printf 'failed\n'; exit 0; }
-rm -rf -- "$target" || :
-if [ ! -e "$target" ] && [ ! -L "$target" ]; then printf 'removed\n'; else printf 'failed\n'; fi`
+if rexec_remove_scratch_namespace "$root" "$token" "$identity"; then printf 'removed\n'; else printf 'failed\n'; fi`
 
 // removeScratchNamespace removes only the compact namespace whose full owner
 // marker matches identity. Its caller retains the workspace exclusion custody
@@ -736,8 +739,13 @@ func (rc *runContext) removeScratchNamespace(ctx context.Context, view workerVie
 // which it is because the grave is a sibling in the same directory) and util-
 // linux `flock` new enough for `-E`. The embedded
 // [remote.ExclusionShellFunctions] add `timeout`, `stat`, `readlink` and
-// /proc/self/fd and state their own reasons; nothing here is new to the
-// worker baseline SPEC-8T82 fixes.
+// /proc/self/fd, and the embedded scratchNamespaceRemoveFunctions add `mv -T`
+// plus [remote.RemoveTreeShellFunctions]' `find` and `chmod`; each states its
+// own reasons, and nothing here is new to the worker baseline SPEC-8T82 fixes.
+//
+// The grave and the scratch namespace are deleted with rexec_remove_tree, never
+// a bare `rm -rf`, so a workspace holding read-only directories (a Go module
+// cache) is removed rather than failing every retry (bug 024).
 //
 // Descriptor contract: fd 7 is the exclusion object and fd 6 the workspaces-
 // root arbitration lock, both owned by the embedded rules; run.go's wrapper
@@ -761,9 +769,9 @@ scratchroot="${3:-$root}"
 scratchtoken="${4:-0000000000}"
 deadline='` + strconv.Itoa(int(remote.ExclusionOpenVerifyDeadline.Seconds())) + `'
 object_name='` + remote.ExclusionObjectName + `'
-scratchowner='` + worker.ScratchOwnerFileName + `'
 
 ` + remote.ExclusionShellFunctions + `
+` + scratchNamespaceRemoveFunctions + `
 
 # Exit 66 means "no usable object at the workspace path", the caller's signal to
 # take the objectless custody instead. Every classified outcome is printed here
@@ -845,7 +853,7 @@ remove_workspace() {
   grave="$root/.reclaim-$base.$$"
   if mv -- "$target" "$grave"; then
     [ "$1" != root ] || exec 6<&-
-    rm -rf -- "$grave" || :
+    rexec_remove_tree "$grave" || :
     if [ ! -e "$grave" ]; then
       printf 'removed\n'
     else
@@ -859,15 +867,11 @@ remove_workspace() {
 
 # The compact namespace is outside the workspace tree, so it must be removed
 # while this remover still owns the same custody. A mismatched full-identity
-# marker is a truncated-token collision and is retained, never adopted.
+# marker is a truncated-token collision and is retained, never adopted; the
+# fence and the rename-then-delete are scratchNamespaceRemoveFunctions', shared
+# with reclaim.
 remove_scratch() {
-  scratch="$scratchroot/$scratchtoken"
-  [ ! -e "$scratch" ] && [ ! -L "$scratch" ] && return 0
-  [ -d "$scratch" ] && [ ! -L "$scratch" ] || return 1
-  [ -f "$scratch/$scratchowner" ] && [ ! -L "$scratch/$scratchowner" ] || return 1
-  [ "$(cat -- "$scratch/$scratchowner" 2>/dev/null)" = "$base" ] || return 1
-  rm -rf -- "$scratch" || return 1
-  [ ! -e "$scratch" ] && [ ! -L "$scratch" ]
+  rexec_remove_scratch_namespace "$scratchroot" "$scratchtoken" "$base"
 }
 
 # Structural containment, as in reclaim: the root never comes from the client,
@@ -1380,11 +1384,15 @@ lockdir=${lock%/*}
 # of it.
 if ! { command exec 9>"$lock"; } 2>/dev/null; then exit 6; fi
 flock 9 || exit 6
+` + remote.RemoveTreeShellFunctions + `
+# rexec_remove_tree, not a bare rm -rf: an interrupted tool install is exactly
+# where a read-only Go module cache is left behind, and the owner's rm cannot
+# delete inside it (bug 024).
 for base in "$@"; do
   case "$base" in ''|.|..|*/*) continue ;; esac
   target="$temp/$base"
   [ -d "$target" ] || continue
-  rm -rf -- "$target" && printf 'rexec-reclaimed %s\n' "$base"
+  rexec_remove_tree "$target" && printf 'rexec-reclaimed %s\n' "$base"
 done`
 
 // reclaimResidue removes the named orphan directories and reports what went.

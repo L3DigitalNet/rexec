@@ -874,6 +874,14 @@ func spanLostWarning(code int, loss spanLoss) string {
 // the parent is not re-resolved at cleanup (H4). Without them `rm -rf` follows
 // the planted link and deletes somewhere else entirely on the worker.
 //
+// The leaf is deleted with [remote.RemoveTreeShellFunctions]' rexec_remove_tree,
+// not a bare `rm -rf`: a requested command that leaves a read-only directory in
+// its TMPDIR (a Go module cache, a test fixture's `dr-xr-xr-x` home) would
+// otherwise leave the whole invocation directory behind on every run, which is
+// how the residue that wedged `reclaim` on the worker accumulated (bug 024). The
+// repair pass runs only after a failed rm and only restores directory modes
+// below the already-validated leaf.
+//
 // LIMITATION (Codex round-3 review), and not one FR-031 closes: the checks
 // above are validated at cleanup TIME, not held across it — there is no lock
 // protecting the window between the check and the `rm -rf`. A background
@@ -892,7 +900,8 @@ func spanLostWarning(code int, loss spanLoss) string {
 // stream requires changing both counterparts in the same commit.
 //
 // Requirements beyond the POSIX shell: util-linux `flock(1)` for the lease and
-// GNU `readlink -f` for the cleanup containment check, both guaranteed by the
+// GNU `readlink -f` for the cleanup containment check, plus GNU `find` and
+// `chmod` for the cleanup's read-only-tree repair, all guaranteed by the
 // Debian worker baseline the compatibility probe validates.
 // wrapperExitNoProvenHold is the wrapper's own status for every no-proven-hold
 // outcome: an unusable object, a lock it could not take, a token that is not
@@ -949,6 +958,7 @@ owner="$parent/` + worker.ScratchOwnerFileName + `"
 shift 8
 
 ` + remote.ExclusionShellFunctions + `
+` + remote.RemoveTreeShellFunctions + `
 
 # FR-031 execution hold and proven-hold handshake, run before the workspace
 # lease and the scratch setup so that a wrapper which cannot prove custody has
@@ -1094,7 +1104,7 @@ cleanup() {
   real=$(readlink -f -- "$scratch" 2>/dev/null || :)
   if [ -n "$real" ] && [ ! -L "$parent" ] && [ ! -L "$scratch" ] && [ -d "$scratch" ]; then
     case "$real" in
-      "$realparent"/?*) rm -rf -- "$real" ;;
+      "$realparent"/?*) rexec_remove_tree "$real" ;;
     esac
   fi
   touch -- "$stamp" 2>/dev/null || :

@@ -782,6 +782,16 @@ func confirmReclaim(yes, interactive bool, in io.Reader, out io.Writer, count in
 // retrying; checking existence reports the true outcome regardless of which
 // invocation's `rm` actually did the work.
 //
+// Every deletion here -- the graves, the leftover sweep and the scratch
+// namespace -- goes through [remote.RemoveTreeShellFunctions]' rexec_remove_tree
+// rather than a bare `rm -rf` (bug 024). Worker content routinely holds
+// directories without the owner write bit (Go's module cache is all 0555), the
+// owner's `rm -rf` cannot unlink anything inside them, and a bare rm therefore
+// failed on such a tree on every run forever: a grave on a read-only module
+// cache sat in the workspaces root for three weeks on the worker. The repair pass
+// only restores directory modes inside the tree being deleted; its containment
+// reasoning and its residual are stated where it is defined.
+//
 // The containment discipline mirrors the residue reclamation in manage.go and
 // is structural rather than advisory: a name that is empty, ".", ".." or that
 // carries a slash is skipped, so even a listing that was wrong or a response
@@ -806,7 +816,9 @@ func confirmReclaim(yes, interactive bool, in io.Reader, out io.Writer, count in
 // util-linux `flock` new enough to accept `-E`, all part of the Debian worker
 // baseline the compatibility probe validates. The embedded
 // [remote.ExclusionShellFunctions] add coreutils `timeout` and `readlink` plus
-// /proc/self/fd, and state their own reasons; none of them is new to this
+// /proc/self/fd, and the embedded scratchNamespaceRemoveFunctions and
+// [remote.RemoveTreeShellFunctions] add GNU `mv -T`, `chmod` and find's
+// `-perm`/`-exec`; each states its own reasons, and none of them is new to this
 // script's baseline.
 //
 // Descriptor contract, which is fixed numbers because POSIX sh has no portable
@@ -841,9 +853,9 @@ case "$2" in
 esac
 deadline='` + strconv.Itoa(int(remote.ExclusionOpenVerifyDeadline.Seconds())) + `'
 object_name='` + remote.ExclusionObjectName + `'
-scratchowner='` + worker.ScratchOwnerFileName + `'
 
 ` + remote.ExclusionShellFunctions + `
+` + scratchNamespaceRemoveFunctions + `
 
 # remove_locked is the object-bearing custody: the exclusion object is acquired
 # exclusively and non-blockingly and fd 7 is retained across the rename AND the
@@ -1004,7 +1016,7 @@ remove_workspace() {
   if mv -- "$target" "$grave"; then
     [ "$leased" -eq 0 ] || exec 8>&-
     [ "$1" != root ] || exec 6<&-
-    rm -rf -- "$grave" || :
+    rexec_remove_tree "$grave" || :
     if [ ! -e "$grave" ]; then
       printf 'removed\0%s\0' "$base"
     else
@@ -1019,21 +1031,32 @@ remove_workspace() {
 
 # Scratch is external to the workspace rename, so it is removed before the
 # custody is released. The full-identity marker is the collision fence: a
-# mismatched namespace is retained and reported failed rather than adopted.
+# mismatched namespace is retained and reported failed rather than adopted. The
+# fence, the rename-then-delete and the success oracle all live in
+# scratchNamespaceRemoveFunctions (cmd/rexec/scratch_namespace.go), shared with
+# both clean scripts.
 remove_scratch() {
-  scratch="$scratchroot/$scratchtoken"
-  [ ! -e "$scratch" ] && [ ! -L "$scratch" ] && return 0
-  [ -d "$scratch" ] && [ ! -L "$scratch" ] || return 1
-  [ -f "$scratch/$scratchowner" ] && [ ! -L "$scratch/$scratchowner" ] || return 1
-  [ "$(cat -- "$scratch/$scratchowner" 2>/dev/null)" = "$base" ] || return 1
-  rm -rf -- "$scratch" || return 1
-  [ ! -e "$scratch" ] && [ ! -L "$scratch" ]
+  rexec_remove_scratch_namespace "$scratchroot" "$scratchtoken" "$base"
 }
 
+# Graves are condemned trees, so the sweep needs no custody (see the header).
+# The scratch-root sweep is the only collector for a scratch grave whose
+# deletion failed -- here or in a clean -- and it selects only that grave name
+# (cross-file contract with scratchGravePrefix). It runs only on a scratch root
+# that is a real directory: the per-candidate guard below has not run yet, and
+# sweeping through a symlinked scratch root would delete outside it. With an
+# unpaired argument list the scratch root IS the workspaces root, which the
+# first sweep already covers.
 for leftover in "$root"/.reclaim-*; do
   [ -e "$leftover" ] || continue
-  rm -rf -- "$leftover" || :
+  rexec_remove_tree "$leftover" || :
 done
+if [ "$scratchroot" != "$root" ] && [ -d "$scratchroot" ] && [ ! -L "$scratchroot" ]; then
+  for leftover in "$scratchroot"/` + scratchGravePrefix + `*; do
+    [ -e "$leftover" ] || [ -L "$leftover" ] || continue
+    rexec_remove_tree "$leftover" || :
+  done
+fi
 while [ "$#" -gt 0 ]; do
   base="$1"
   shift
