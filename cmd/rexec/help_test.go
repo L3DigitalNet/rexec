@@ -837,3 +837,92 @@ func TestParseRejectsUnknownTopic(t *testing.T) {
 		}
 	}
 }
+
+// evidenceReceipts is the EV-001 document every help text that states a transport
+// cost must name; TestHelpTransportEvidenceExists checks that the file is real.
+const evidenceReceipts = "docs/evidence/issue-25-transport/receipts.md"
+
+// TestHelpDocumentsMultiplexedTransport pins the GitHub #25 deliverables (SPEC-IUFN
+// §18.7) in the overview, which owns the full statement: one master per run or sync,
+// the control-directory location and residue, precedence over the user's ssh
+// configuration, no fallback, the MaxSessions dependency, batched retrieval with its
+// aliased-path exception, and the costs that remain with their evidence.
+func TestHelpDocumentsMultiplexedTransport(t *testing.T) {
+	t.Parallel()
+
+	overview := overviewHelp()
+	for _, want := range []string{
+		"TRANSPORT",
+		"one ssh multiplexing master per invocation",
+		"rexec-mux-<pid>-<random>",
+		"$XDG_RUNTIME_DIR, else /tmp; $TMPDIR is never used",
+		"0700",
+		"parent-death signal",
+		"next run or sync removes it",
+		"override any connection-sharing setting in your ~/.ssh/config",
+		"no opt-out key and no direct fallback",
+		"MaxSessions",
+		"one round trip",
+		"one shared rsync",
+		"retried once",
+		"prefix of another",
+		"keep one direct\n  connection per step",
+		"What remains",
+		"not guaranteed",
+		evidenceReceipts,
+	} {
+		if !strings.Contains(overview, want) {
+			t.Errorf("the overview does not state %q", want)
+		}
+	}
+}
+
+// TestHelpTransportReachesEveryAffectedTopic is the T11.1 inventory made
+// executable: every help page that describes the transport, ssh configuration or
+// --pull carries the transport statement that applies to it.
+func TestHelpTransportReachesEveryAffectedTopic(t *testing.T) {
+	t.Parallel()
+
+	config, _ := lookupTopic("config")
+	logging, _ := lookupTopic("logging")
+	exitCodes, _ := lookupTopic("exit-codes")
+	cases := []struct {
+		name string
+		text string
+		want []string
+	}{
+		{"sync", subcommandHelp["sync"], []string{
+			"one ssh multiplexing master", "overriding any connection-sharing setting",
+			"no opt-out", "no direct fallback", "rexec-mux-<pid>-<random>", evidenceReceipts,
+		}},
+		{"setup", subcommandHelp["setup"], []string{"one direct ssh connection per step", "TRANSPORT"}},
+		{"doctor", subcommandHelp["doctor"], []string{"direct ssh connection per step", "TRANSPORT"}},
+		{"clean", subcommandHelp["clean"], []string{"one direct ssh connection per step", "TRANSPORT"}},
+		{"reclaim", subcommandHelp["reclaim"], []string{"one direct ssh connection per step", "TRANSPORT"}},
+		{"config topic", config.body, []string{
+			"multiplexing master", "override any connection-sharing", "no key to turn multiplexing off", evidenceReceipts,
+		}},
+		{"logging topic", logging.body, []string{"multiplexing master's life", "teardown"}},
+		{"exit-codes topic", exitCodes.body, []string{
+			"multiplexing master cannot be set up", "client_config", "worker_unavailable",
+			"pre_command_cancelled", "the diagnostic says the master exited",
+		}},
+	}
+	for _, c := range cases {
+		for _, want := range c.want {
+			if !strings.Contains(c.text, want) {
+				t.Errorf("%s help does not state %q", c.name, want)
+			}
+		}
+	}
+}
+
+// TestHelpTransportEvidenceExists keeps the cited cost evidence real: a help text that
+// names a receipts path must name a file that exists in the repository.
+func TestHelpTransportEvidenceExists(t *testing.T) {
+	t.Parallel()
+
+	if _, err := os.Stat(filepath.Join("..", "..", filepath.FromSlash(evidenceReceipts))); err != nil {
+		t.Errorf("cited evidence %s: %v", evidenceReceipts, err)
+	}
+}

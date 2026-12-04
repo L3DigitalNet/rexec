@@ -224,7 +224,7 @@ OPTIONS
   --shell 'expr'      Run expr through the worker's shell instead of an argv. Not
                       combinable with the -- form.
   --pull path         Copy a worker path back after the command completes. Repeatable;
-                      relative to the repository root; .. is rejected.
+                      relative to the repository root; .. is rejected. See TRANSPORT.
   --no-wait           Fail immediately when another rexec invocation holds this
                       workspace, instead of waiting for it. Valid for run, sync and clean.
   -v, -vv             Diagnostics on stderr at info and debug level. Run and sync also
@@ -269,11 +269,46 @@ PARALLELISM
   concurrency option you supplied yourself is always kept as written; cargo and go are
   never rewritten. See rexec help parallel.
 
+TRANSPORT
+  Run and sync open one ssh multiplexing master per invocation and send every worker
+  session through it, rsync's remote shell included, so an invocation pays one ssh
+  handshake instead of one per step. The master belongs to that invocation alone and is
+  stopped when it ends, including on Ctrl-C and SIGTERM. If rexec is killed with SIGKILL,
+  the Linux parent-death signal stops the master too.
+
+  The master's control socket lives in a private 0700 directory named
+  rexec-mux-<pid>-<random> under $XDG_RUNTIME_DIR, else /tmp; $TMPDIR is never used. A
+  killed client can leave that inert directory behind, and the next run or sync removes it.
+
+  rexec places ControlMaster, ControlPath and ControlPersist on the command line, so for
+  run and sync they override any connection-sharing setting in your ~/.ssh/config. There
+  is no opt-out key and no direct fallback: a session that cannot reach the master fails
+  instead of opening a connection of its own. Before the workspace is held, a dead master
+  is replaced; once it is held, losing the master is transport loss, classified by phase
+  like any other, and the diagnostic says the multiplexing master exited. The worker's
+  sshd must allow at least three sessions per connection; the OpenSSH default MaxSessions
+  of 10 is enough.
+
+  --pull resolves every requested path in one round trip and sends all direct paths in
+  one shared rsync. A path reached through a symlink, a duplicate, and a request that is a
+  prefix of another go one at a time. If the shared transfer fails, each of its paths is
+  retried once, so a failure is still reported against its own path.
+
+  setup, doctor, clean, reclaim and the other management commands keep one direct
+  connection per step.
+
+  What remains: one ssh handshake per invocation, one round trip for each remaining step,
+  and one rsync startup for the shared pull plus one for each aliased path. The git
+  context is the largest remaining phase. Durations depend on the round-trip time to the
+  worker and are not guaranteed; the measured medians are in
+  docs/evidence/issue-25-transport/receipts.md.
+
 EXIT CODES
 %s
 PREREQUISITES
   * An ssh alias for the worker in ~/.ssh/config. rexec never duplicates hostname, user,
-    port or key settings; it passes one validated destination operand to ssh.
+    port or key settings; it passes one validated destination operand to ssh. For run and
+    sync it overrides your connection-sharing settings; see TRANSPORT.
   * Noninteractive key-based authentication: rexec connects with BatchMode=yes and will
     not answer a password prompt.
   * rsync and a POSIX shell on both machines, and git locally. Enabling [sync].git_context
@@ -322,6 +357,9 @@ another worker family rather than reporting the explicit requirement as converge
   --upgrade   Also upgrade the declared packages, not just install the missing ones.
   -v, -vv     Diagnostics on stderr at info and debug level.
 
+Setup keeps one direct ssh connection per step; only run and sync share a multiplexing
+master (see rexec --help, TRANSPORT).
+
 Packages are installed with non-interactive apt as separate argument values, never through
 a shell. Doing so runs sudo on the worker and may prompt for a password on your terminal;
 --check never mutates and therefore never prompts. Debian is the supported worker family:
@@ -355,7 +393,9 @@ client-protocol-v2, store-v2 and worker-layout-v2; its mise release and platform
 worker roots it reports, including a disk-backed, non-symlink compact scratch root;
 storage categories and free space; declared tools; the executables [project] requires;
 the effective Debian package list; declared project requirements; and whether the mirror
-carries git metadata, which it does only when [sync] git_context is enabled.
+carries git metadata, which it does only when [sync] git_context is enabled. Doctor keeps one
+direct ssh connection per step rather than a multiplexing master (see rexec --help,
+TRANSPORT).
 
   -v, -vv     Diagnostics on stderr at info and debug level.
 
@@ -397,6 +437,14 @@ Converge the declared tool environment and synchronize the repository to the wor
 without running a command. Useful for prewarming a large repository or a cold tool
 install, measuring synchronization cost, or debugging exclude rules. The workspace lock is
 held for the transfer, exactly as it is during a run.
+
+Like a run, sync opens one ssh multiplexing master for the invocation and sends every
+worker session through it, overriding any connection-sharing setting in your ssh
+configuration. The master's control socket is in a private rexec-mux-<pid>-<random>
+directory under $XDG_RUNTIME_DIR, else /tmp, removed when sync ends. There is no opt-out
+and no direct fallback. The remaining cost, one handshake plus a round trip per step, is
+measured in docs/evidence/issue-25-transport/receipts.md and is not a guaranteed
+duration. See rexec --help, TRANSPORT.
 
   --no-wait   Fail immediately when another rexec invocation holds this workspace.
   -v, -vv     Diagnostics on stderr at info and debug level.
@@ -460,6 +508,9 @@ Plain clean removes every [sync].preserve path because those paths live inside t
 its matching scratch namespace. A scratch ownership mismatch is refused rather than
 deleting a namespace that a truncated token collision may belong to.
 
+Clean keeps one direct ssh connection per step; only run and sync share a multiplexing
+master (see rexec --help, TRANSPORT).
+
 With --all, a workspace held by a live invocation is not removed: it is reported as in use
 on the worker and was kept, retry when that run has finished, and the command still exits 0,
 because a removal declined for that reason is not a failure.
@@ -520,6 +571,9 @@ below until every caller of that repository is upgraded -- that is the status qu
 regression, and it imposes no install ordering. A workspace with no exclusion object at
 all is governed by the lease-only rules below until the first current-client invocation
 creates one.
+
+Reclaim keeps one direct ssh connection per step; only run and sync share a multiplexing
+master (see rexec --help, TRANSPORT).
 
 Two limitations the exclusion object does not close:
 
@@ -694,6 +748,12 @@ COMPILED DEFAULTS
 schema has no default: it is the one required declaration. Zero and negative values mean
 "disabled" to OpenSSH, which is why the ranges above start at 1 rather than treating 0 as
 "unset".
+
+The [ssh] options apply to the one multiplexing master that run and sync open, and to
+the direct connections of the management commands. For run and sync, rexec's own
+ControlMaster, ControlPath and ControlPersist options override any connection-sharing
+setting in ~/.ssh/config; there is no key to turn multiplexing off. See rexec --help,
+TRANSPORT, and docs/evidence/issue-25-transport/receipts.md for what it costs and saves.
 
 ----------------------------------------------------------------------------------------
 ROOT CONFIG: <repository-root>/.rexec.toml
@@ -1304,6 +1364,10 @@ diagnostics.log always appends debug-level detail whatever -v you passed. Concur
 invocations may interleave lines, but invocation_id ties every line to its history record.
 The terminal keeps the level you asked for.
 
+For run and sync, diagnostics.log also records the multiplexing master's life: the control
+directory base chosen, its start, readiness and exit, any replacement, and the teardown
+result. No history field is added for it. See rexec --help, TRANSPORT.
+
 Each history record carries:
 
   invocation_id     correlation key shared with diagnostics.log
@@ -1397,6 +1461,12 @@ Notes:
     decide, so nothing further was transferred, started, or retrieved. %d is used when
     the loss was observed inside synchronization or its Git-context materialization, %d
     otherwise; either way the command provably never started.
+  * A run or sync whose ssh multiplexing master cannot be set up exits %d with reason
+    client_config (no usable control directory, or an ssh that cannot be started), %d with
+    worker_unavailable (it cannot connect or authenticate), or %d with pre_command_cancelled
+    (cancelled while waiting for it). Nothing is transferred and no command starts. A
+    master lost later adds no status or reason: each session it carried is classified by
+    its phase, and the diagnostic says the master exited.
   * %d also covers reason pull_refused_exclusion_lost (ERR-013): the command had already
     started under its own wrapper hold and runs to completion, but the retrieval that
     would follow is refused before it begins or aborted in flight, because the hold that
@@ -1404,5 +1474,6 @@ Notes:
     diagnostic and in history.jsonl, and any artifact bytes already retrieved are left in
     place rather than deleted.
 `, exitCodeTable(), statusClientOrCancelled, statusSyncFailure, statusCompletionUnknown, statusPullOnly,
-		statusClientOrCancelled, statusSyncFailure, statusSyncFailure, statusClientOrCancelled, statusPullOnly)
+		statusClientOrCancelled, statusSyncFailure, statusSyncFailure, statusClientOrCancelled,
+		statusClientOrCancelled, statusWorkerUnavailable, statusClientOrCancelled, statusPullOnly)
 }

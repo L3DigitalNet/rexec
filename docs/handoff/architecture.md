@@ -28,6 +28,10 @@
 - `internal/exec` — runs client subprocesses such as ssh and rsync; requested commands execute only on the worker.
   - On Linux, cancellation retains verified process-group identity through TERM, grace, group KILL, and reap; ordinary output drain has no cancellation deadline.
 - `internal/remote` — the SSH transport that runs a local intent as a remote command.
+  - `mux.go`/`muxdir.go`: one SSH master per run or `sync`, socket in a `0700` `rexec-mux-<pid>-<random>/s` under `$XDG_RUNTIME_DIR` else `/tmp`.
+  - Every session and rsync shell rides it (`ControlMaster=no`, `ProxyCommand=false` guard): no direct fallback. setup, doctor, clean, reclaim stay direct (WH-006).
+  - A dead master is replaced only before the FR-031 span is held; later loss is phase-classified transport loss. Cost evidence: `docs/evidence/issue-25-transport/receipts.md`.
+  - Batched `--pull`: one resolution round trip, one shared rsync for direct paths; aliased or overlapping paths go singly; a failed shared transfer retries each path once.
   - `stamp.go` defines the `last-used` marker refreshed on every run/sync; `reclaim` reads its age and `flock`s it to prove no run holds the workspace.
 - `internal/sync` — mirrors the authoritative local repository onto the remote workspace.
   - Nested linked Git worktrees are auto-excluded from the mirror; discovery failure fails closed with exit 21.
