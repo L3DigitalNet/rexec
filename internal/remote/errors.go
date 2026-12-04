@@ -153,8 +153,7 @@ func (e *Error) ExitCode() int { return e.Kind.ExitCode() }
 // KindOf reports the FailureKind carried by err, or FailureNone if err is nil
 // or carries no classification.
 func KindOf(err error) FailureKind {
-	var re *Error
-	if errors.As(err, &re) {
+	if re, ok := errors.AsType[*Error](err); ok {
 		return re.Kind
 	}
 	return FailureNone

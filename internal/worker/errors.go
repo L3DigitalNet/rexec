@@ -136,8 +136,7 @@ func (e *Error) Error() string {
 // ReasonOf reports the Reason carried by err, or an empty Reason when err is
 // not a worker-protocol failure.
 func ReasonOf(err error) Reason {
-	var we *Error
-	if errors.As(err, &we) {
+	if we, ok := errors.AsType[*Error](err); ok {
 		return we.Reason
 	}
 	return ""

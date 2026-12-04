@@ -398,8 +398,7 @@ func TestPullReportsAllFailures(t *testing.T) {
 		t.Errorf("error %q must not name the path that succeeded", msg)
 	}
 
-	var pe *PullError
-	if !errors.As(err, &pe) {
+	if _, ok := errors.AsType[*PullError](err); !ok {
 		t.Fatalf("error = %v, want a *PullError", err)
 	}
 	if code, ok := ExitCode(err); !ok || code != 23 {

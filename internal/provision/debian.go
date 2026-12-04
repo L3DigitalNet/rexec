@@ -17,7 +17,7 @@ type Debian struct {
 // NewDebian returns a Debian provider that issues its remote commands through
 // runner.
 func NewDebian(runner Runner) *Debian {
-	return &Debian{host: host{runner: runner, pm: aptManager{}}}
+	return &Debian{runner: runner, pm: aptManager{}}
 }
 
 var _ Provider = (*Debian)(nil)

@@ -83,8 +83,7 @@ func TestDispatchRejectsUnknownSubcommand(t *testing.T) {
 	if code != exitUsage {
 		t.Errorf("code = %d, want %d", code, exitUsage)
 	}
-	var ue *usageError
-	if !errors.As(err, &ue) {
+	if _, ok := errors.AsType[*usageError](err); !ok {
 		t.Errorf("err = %v, want a usageError", err)
 	}
 }

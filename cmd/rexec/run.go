@@ -509,8 +509,7 @@ func (rc *runContext) execute(
 				rc.terminateRemoteGroup(ctx, group)
 			}
 			cause := runErr
-			var transportErr *remote.Error
-			if errors.As(runErr, &transportErr) {
+			if transportErr, ok := errors.AsType[*remote.Error](runErr); ok {
 				cause = transportErr.Err
 			}
 			return rc.fail(rec, reasonWorkerUnavailable, &remote.Error{

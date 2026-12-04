@@ -154,8 +154,7 @@ func (e *Error) Error() string {
 // ReasonOf reports the Reason carried by err, or an empty Reason when err is
 // not a configuration rejection.
 func ReasonOf(err error) Reason {
-	var ce *Error
-	if errors.As(err, &ce) {
+	if ce, ok := errors.AsType[*Error](err); ok {
 		return ce.Reason
 	}
 	return ""

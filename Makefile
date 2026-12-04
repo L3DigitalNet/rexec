@@ -1,7 +1,7 @@
 GO_FILES := $(shell find . -type f -name '*.go' -not -path './vendor/*' -not -path './.tools/*')
 GO_PACKAGES := $(shell go list ./... 2>/dev/null)
 GOLANGCI_LINT := .tools/bin/golangci-lint
-GOLANGCI_LINT_VERSION := v2.12.2
+GOLANGCI_LINT_VERSION := v2.15.0
 # golangci-lint keys cache entries by absolute source path. On the shared
 # worker, its user-wide default can mix findings from concurrent checkouts.
 # Keep this cache inside the checkout; callers may override it explicitly.

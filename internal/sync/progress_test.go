@@ -131,8 +131,7 @@ func TestProgressCancellation(t *testing.T) {
 	argv := BuildArgs("rsync", withTrailingSlash(source), withTrailingSlash(dest), nil, nil, false)
 	argv = append(argv[:1], append([]string{"--bwlimit=128"}, argv[1:]...)...)
 	_, _, err := s.runProgress(ctx, exec.Cmd{Argv: argv}, "mirror-transfer")
-	var cancellation *exec.CancelError
-	if !errors.As(err, &cancellation) {
+	if _, ok := errors.AsType[*exec.CancelError](err); !ok {
 		t.Fatalf("cancellation error = %v, want CancelError", err)
 	}
 }

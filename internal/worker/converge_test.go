@@ -607,7 +607,10 @@ func TestChannelLossReleasesColdInstallLock(t *testing.T) {
 		t.Fatalf("deliver SIGHUP: %v", err)
 	}
 	select {
-	case <-done:
+	case err := <-done:
+		if err == nil {
+			t.Fatal("convergence reported success after channel loss")
+		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("convergence did not return after channel loss")
 	}

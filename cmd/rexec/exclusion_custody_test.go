@@ -1009,7 +1009,9 @@ func TestPublicationUnlockGapStampOrderingNegativeControl(t *testing.T) {
 		}
 		_ = stdin.Close()
 		select {
-		case <-reaped:
+		case err := <-reaped:
+			// The holder was just SIGKILLed, so a non-nil Wait error is expected.
+			_ = err
 		case <-time.After(5 * time.Second):
 			t.Error("mutated holder was not reaped after its process group was killed")
 		}

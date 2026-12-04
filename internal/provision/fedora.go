@@ -13,7 +13,7 @@ type Fedora struct {
 // NewFedora returns a Fedora provider that issues its remote commands through
 // runner.
 func NewFedora(runner Runner) *Fedora {
-	return &Fedora{host: host{runner: runner, pm: rpmManager{}}}
+	return &Fedora{runner: runner, pm: rpmManager{}}
 }
 
 var _ Provider = (*Fedora)(nil)

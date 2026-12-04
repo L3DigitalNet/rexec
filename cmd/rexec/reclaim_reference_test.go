@@ -382,8 +382,7 @@ func TestReclaimReferenceReleasedClient(t *testing.T) {
 
 	out, err := osexec.Command("sh", "-c", releasedWorkspaceListScript, "rexec-workspace-list", root).Output() // #nosec G204 -- the released script is a fixed constant and the root is this test's own temporary directory.
 	if err != nil {
-		var exitErr *osexec.ExitError
-		if errors.As(err, &exitErr) {
+		if exitErr, ok := errors.AsType[*osexec.ExitError](err); ok {
 			t.Fatalf("released listing script exited %v, stderr: %s", err, exitErr.Stderr)
 		}
 		t.Fatalf("run the released listing script: %v", err)
@@ -433,8 +432,7 @@ func TestReclaimReferenceReleasedClient(t *testing.T) {
 	out, err = osexec.Command("sh", "-c", releasedReclaimWorkspacesScript, "rexec-reclaim-workspaces", // #nosec G204 -- the released script is a fixed constant and the arguments are this test's own fixture names.
 		root, strconv.FormatInt(cutoff, 10), name).Output()
 	if err != nil {
-		var exitErr *osexec.ExitError
-		if errors.As(err, &exitErr) {
+		if exitErr, ok := errors.AsType[*osexec.ExitError](err); ok {
 			t.Fatalf("released removal script exited %v, stderr: %s", err, exitErr.Stderr)
 		}
 		t.Fatalf("run the released removal script: %v", err)

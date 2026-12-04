@@ -93,10 +93,7 @@ func waitCommand(ctx context.Context, cmd *osexec.Cmd, cancellationSent *atomic.
 					killErr = nil
 				}
 				closeErr := closeStreams(streams)
-				for remaining > 0 {
-					<-drained
-					remaining--
-				}
+				discardDrains(drained, remaining)
 				cmd.WaitDelay = terminateGrace
 				return errors.Join(observationErr, killErr, closeErr, cmd.Wait())
 			}
@@ -132,10 +129,7 @@ func waitCommand(ctx context.Context, cmd *osexec.Cmd, cancellationSent *atomic.
 					killErr = nil
 				}
 				closeErr := closeStreams(streams)
-				for remaining > 0 {
-					<-drained
-					remaining--
-				}
+				discardDrains(drained, remaining)
 				cmd.WaitDelay = terminateGrace
 				return errors.Join(observationErr, killErr, closeErr, cmd.Wait())
 			}
@@ -145,10 +139,7 @@ func waitCommand(ctx context.Context, cmd *osexec.Cmd, cancellationSent *atomic.
 				if exited != nil {
 					observationErr = <-exited
 				}
-				for remaining > 0 {
-					<-drained
-					remaining--
-				}
+				discardDrains(drained, remaining)
 				cmd.WaitDelay = terminateGrace
 				return errors.Join(err, killErr, closeErr, observationErr, cmd.Wait())
 			}
@@ -167,10 +158,7 @@ func waitCommand(ctx context.Context, cmd *osexec.Cmd, cancellationSent *atomic.
 			if exited != nil {
 				observationErr = <-exited
 			}
-			for remaining > 0 {
-				<-drained
-				remaining--
-			}
+			discardDrains(drained, remaining)
 			cmd.WaitDelay = terminateGrace
 			return errors.Join(killErr, observationErr, cmd.Wait())
 		}
@@ -188,6 +176,17 @@ func closeStreams(streams []outputStream) error {
 		}
 	}
 	return closeErr
+}
+
+// discardDrains waits for the remaining copy goroutines on a forced-stop
+// path. Their errors are dropped deliberately: closeStreams has just closed
+// the readers under them, so a copy failure there is the expected consequence
+// of the kill, not an independent fault to report alongside it.
+func discardDrains(drained <-chan error, remaining int) {
+	for ; remaining > 0; remaining-- {
+		err := <-drained
+		_ = err
+	}
 }
 
 func killCommand(cmd *osexec.Cmd) error {

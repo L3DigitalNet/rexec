@@ -196,8 +196,7 @@ func interpretResult(c Cmd, waitErr error, cancellationSent bool, ctxErr error) 
 		return 0, nil
 	}
 
-	var exitErr *osexec.ExitError
-	if errors.As(waitErr, &exitErr) {
+	if exitErr, ok := errors.AsType[*osexec.ExitError](waitErr); ok {
 		code := exitCode(exitErr)
 		if sig, ok := signalOf(exitErr); ok {
 			return code, &SignalError{Argv: c.operationArgv(), Signal: sig, Code: code}

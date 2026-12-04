@@ -39,27 +39,22 @@ func classify(err error) int {
 		return 0
 	}
 
-	var ue *usageError
-	if errors.As(err, &ue) {
+	if _, ok := errors.AsType[*usageError](err); ok {
 		return exitUsage
 	}
-	var re *remote.Error
-	if errors.As(err, &re) {
+	if re, ok := errors.AsType[*remote.Error](err); ok {
 		if code := re.ExitCode(); code != 0 {
 			return code
 		}
 		return remote.ExitClientFailure
 	}
-	var pe *sync.PullError
-	if errors.As(err, &pe) {
+	if _, ok := errors.AsType[*sync.PullError](err); ok {
 		return remote.ExitArtifactFailure
 	}
-	var rse *sync.RsyncError
-	if errors.As(err, &rse) {
+	if _, ok := errors.AsType[*sync.RsyncError](err); ok {
 		return remote.ExitSyncFailure
 	}
-	var ute *provision.UnsatisfiedToolsError
-	if errors.As(err, &ute) {
+	if _, ok := errors.AsType[*provision.UnsatisfiedToolsError](err); ok {
 		return exitSetupUnsatisfied
 	}
 	switch {
@@ -132,8 +127,7 @@ func failureKind(err error) string {
 	if exec.IsStartFailure(err) {
 		return ""
 	}
-	var pe *sync.PullError
-	if errors.As(err, &pe) {
+	if _, ok := errors.AsType[*sync.PullError](err); ok {
 		return remote.ArtifactFailure.String()
 	}
 	// Checked before the SyncFailure group, which ErrMirrorDiverged would

@@ -184,8 +184,7 @@ func TestParseRejectsAmbiguity(t *testing.T) {
 			if err == nil {
 				t.Fatalf("parse(%q) = %+v, want a usage error", tc.args, inv)
 			}
-			var ue *usageError
-			if !errors.As(err, &ue) {
+			if _, ok := errors.AsType[*usageError](err); !ok {
 				t.Fatalf("parse(%q) error %v is not a *usageError", tc.args, err)
 			}
 			if classify(err) != exitUsage {
@@ -487,8 +486,7 @@ func TestTargetParserRejectsRemovedSurface(t *testing.T) {
 			if err == nil {
 				t.Fatalf("parseTarget(%v) succeeded; the option is removed", tc.args)
 			}
-			var ue *usageError
-			if !errors.As(err, &ue) {
+			if _, ok := errors.AsType[*usageError](err); !ok {
 				t.Errorf("error %v is not a *usageError", err)
 			}
 			if !strings.Contains(err.Error(), tc.wantMessage) {

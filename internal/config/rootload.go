@@ -248,8 +248,8 @@ func classifyLegacy(key string) (string, string) {
 		}
 	}
 	leaf := key
-	if i := strings.LastIndex(key, "."); i >= 0 {
-		leaf = key[i+1:]
+	if _, after, ok := strings.CutLast(key, "."); ok {
+		leaf = after
 	}
 	if legacyLeafKeys[leaf] {
 		if guidance, ok := legacyKeys[leaf]; ok {
@@ -261,11 +261,11 @@ func classifyLegacy(key string) (string, string) {
 }
 
 func parentKey(key string) string {
-	i := strings.LastIndex(key, ".")
-	if i < 0 {
+	before, _, ok := strings.CutLast(key, ".")
+	if !ok {
 		return ""
 	}
-	return key[:i]
+	return before
 }
 
 // definedKeys records which effective settings the document declared, so
@@ -920,8 +920,7 @@ func parseTool(key string, value any) (Tool, error) {
 // every rejection points at the same coordinate space regardless of which
 // helper produced it.
 func requalify(err error, key string) error {
-	var ce *Error
-	if errors.As(err, &ce) {
+	if ce, ok := errors.AsType[*Error](err); ok {
 		return &Error{Reason: ce.Reason, Key: key, Message: ce.Message}
 	}
 	return fmt.Errorf("%s: %w", key, err)

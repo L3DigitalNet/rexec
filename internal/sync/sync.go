@@ -352,8 +352,7 @@ func (e *RsyncError) Error() string {
 // ExitCode returns rsync's exit status for err, and whether err was an
 // *RsyncError at all.
 func ExitCode(err error) (int, bool) {
-	var re *RsyncError
-	if errors.As(err, &re) {
+	if re, ok := errors.AsType[*RsyncError](err); ok {
 		return re.Code, true
 	}
 	return 0, false

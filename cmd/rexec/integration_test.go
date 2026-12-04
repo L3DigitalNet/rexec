@@ -153,8 +153,7 @@ func (s sandbox) run(t *testing.T, args ...string) result {
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
-		var exitErr *osexec.ExitError
-		if !errors.As(err, &exitErr) {
+		if _, ok := errors.AsType[*osexec.ExitError](err); !ok {
 			t.Fatalf("running rexec %v: %v (stderr: %s)", args, err, stderr.String())
 		}
 	}

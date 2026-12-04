@@ -287,8 +287,8 @@ func TestWriteReclaimReportAnnotatesTheCurrentWorkspace(t *testing.T) {
 	t.Parallel()
 
 	candidates := []reclaimCandidate{
-		{workspaceRow: workspaceRow{name: "oldest", kiB: 2 * 1024 * 1024, signal: signalSubtree}, idle: 480 * time.Hour},
-		{workspaceRow: workspaceRow{name: "mine", kiB: 1024, signal: signalStamp}, idle: 48 * time.Hour, current: true},
+		{name: "oldest", kiB: 2 * 1024 * 1024, signal: signalSubtree, idle: 480 * time.Hour},
+		{name: "mine", kiB: 1024, signal: signalStamp, idle: 48 * time.Hour, current: true},
 	}
 	listing := workspaceListing{unmeasured: []string{"unreadable-ws"}, unreadable: 2}
 	var b strings.Builder
@@ -499,8 +499,7 @@ func TestReclaimWorkspacesScriptReportsRemovedWhenGraveIsGoneDespiteRMFailure(t 
 	cmd.Env = append(os.Environ(), "PATH="+stubDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	out, err := cmd.Output()
 	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 			t.Fatalf("script exited %v, stderr: %s", err, exitErr.Stderr)
 		}
 		t.Fatalf("run script: %v", err)
@@ -1194,8 +1193,7 @@ func runReclaimScript(t *testing.T, root, stubDir string, names ...string) map[s
 	}
 	out, err := cmd.Output()
 	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 			t.Fatalf("script exited %v, stderr: %s", err, exitErr.Stderr)
 		}
 		t.Fatalf("run removal script: %v", err)

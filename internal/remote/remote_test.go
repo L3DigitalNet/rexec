@@ -592,8 +592,7 @@ func TestRunErrorUnchangedWithoutEnvironment(t *testing.T) {
 	if !errors.As(err, &re) || re.Err.Error() != cause.Error() {
 		t.Fatalf("err = %v, want the exec error verbatim", err)
 	}
-	var redacted *redactedError
-	if errors.As(err, &redacted) {
+	if _, ok := errors.AsType[*redactedError](err); ok {
 		t.Fatal("an env-free request must not be wrapped for redaction")
 	}
 }
