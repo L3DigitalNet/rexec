@@ -179,11 +179,11 @@ Trust boundaries: the control directory is private local state; nothing in it is
 | REQ-005 | Run and `sync` own, seal, and tear down the master on every controlled exit path and classify master failures and loss exactly as ERR-014 and FR-040 state, with history unchanged | `spec:docs/specs/rexec-tool.md` FR-038, FR-040, ERR-014, EC-037, EC-038 | Must | T5 | T5 | PV-T5-001, PV-T5-002 |
 | REQ-006 | One round trip resolves and classifies every requested path with the existing containment rule and fails closed on a malformed response | `spec:docs/specs/rexec-tool.md` FR-041 | Must | T6 | T6 | PV-T6-001 |
 | REQ-007 | Retrieval uses one shared transfer for direct paths and per-path transfers for aliased paths, attributes failures per path, and preserves every destination, type, and no-delete property | `spec:docs/specs/rexec-tool.md` FR-041, FR-012, FR-013, EC-041, EC-042, EC-043 | Must | T7 | T7 | PV-T7-001 |
-| REQ-008 | Against a real OpenSSH client and server: teardown on every exit path including client `SIGKILL`, precedence over a user master, the fallback guard, concurrent isolation, span-holder release on a killed multiplexed session, per-phase master-kill parity, cold-lock replacement, convergence backstop parity, local workspace-lock release, and exit-status parity | `spec:docs/specs/rexec-tool.md` FR-038, FR-040, NFR-002, EC-034, EC-039, EC-040, §17.1 | Must | T8 | T8 | PV-T8-001 |
+| REQ-008 | Against a real OpenSSH client and server: teardown on every exit path including client `SIGKILL`, precedence over a user master, the fallback guard, concurrent isolation, span-holder release on a killed multiplexed session, per-phase master-kill parity, cold-lock replacement, convergence backstop parity, local workspace-lock release, and exit-status parity | `spec:docs/specs/rexec-tool.md` FR-038, FR-040, NFR-002, EC-034, EC-039, EC-040, §17.1 | Must | T8 | T8, T13 | PV-T8-001, PV-T13-001 |
 | REQ-009 | The full repository gate, the loopback suite, and the spec and Markdown checks pass on the integrated tree | `spec:docs/specs/rexec-tool.md` §17.1 | Must | T9 | T9 | PV-T9-001 |
 | REQ-010 | Live reference-worker acceptance records NFR-007 receipts with byte-identical outputs and repeats the cancellation, master-loss, and client-`SIGKILL` cases | `spec:docs/specs/rexec-tool.md` NFR-007, §18.5, §17.1 | Must | T10 | T10 | PV-T10-001 |
-| REQ-011 | Usage, help, and handoff architecture describe the multiplexed transport, batched retrieval, and the irreducible costs with the receipts as evidence | `spec:docs/specs/rexec-tool.md` §18.7, §17.1 | Must | T11 | T11 | PV-T11-001 |
-| REQ-012 | §17.3 rows and §17.1 items for the GitHub #25 requirements record their proofs, and the handoff index points at this plan | `spec:docs/specs/rexec-tool.md` §17.1, §17.3 | Must | T12 | T12 | PV-T12-001 |
+| REQ-011 | Usage, help, and handoff architecture describe the multiplexed transport, batched retrieval, and the irreducible costs with the receipts as evidence | `spec:docs/specs/rexec-tool.md` §18.7, §17.1 | Must | T11 | T11, T14 | PV-T11-001, PV-T14-001 |
+| REQ-012 | §17.3 rows and §17.1 items for the GitHub #25 requirements record their proofs, and the handoff index points at this plan | `spec:docs/specs/rexec-tool.md` §17.1, §17.3 | Must | T12 | T12, T15 | PV-T12-001, PV-T15-001 |
 
 ## 7. Verification and Evidence Strategy
 
@@ -211,6 +211,9 @@ Trust boundaries: the control directory is private local state; nothing in it is
 | T10 | Live acceptance and receipts | active | verification | P5 | T9 | REQ-010 | PV-T10-001 | no / none |
 | T11 | Documentation | active | documentation | P5 | T10 | REQ-011 | PV-T11-001 | no / none |
 | T12 | Specification records and handoff index | active | documentation | P5 | T11 | REQ-012 | PV-T12-001 | no / none |
+| T13 | Real-OpenSSH cancellation parity in the remaining phases | active | verification | P5 | T5, T8, T12 | REQ-008 | PV-T13-001 | yes / none |
+| T14 | Remaining-cost documentation | active | documentation | P5 | T11, T12 | REQ-011 | PV-T14-001 | yes / none |
+| T15 | Specification records for the corrections | active | documentation | P5 | T12, T13, T14 | REQ-012 | PV-T15-001 | no / none |
 
 ## 9. Implementation Tasks
 
@@ -615,6 +618,100 @@ Trust boundaries: the control directory is private local state; nothing in it is
   - **T12.3 VERIFY REFERENCES** — run the `go test -list` existence check, the spec checks, and the Markdown checks.
   - **T12.4 Verify Task** — run PV-T12-001; commit with the required `Plan-*` trailers.
 
+#### T13: Real-OpenSSH cancellation parity in the remaining phases
+
+- **disposition:** active
+- **outcome:** Cancellation by Ctrl-C and `SIGTERM` classifies the same under the multiplexed transport as under the released direct transport, against a real OpenSSH client and server, during Git-context materialization, at the pre-command go-ahead boundary, and during retrieval; a master that never becomes ready and a failed teardown are proven end to end.
+- **work_type:** verification
+- **checkpoint:** one green commit with task, requirement, proof IDs, and the required `Plan-*` checkpoint trailers
+- **boundary:** cross-task
+- **depends_on:** [T5, T8, T12]
+- **dependency_reason:** ordering-only: extends the T5 and T8 test files and EV-003 after T12's inventory discovered that T8 proved cancellation parity only in synchronization and execution
+- **discovered_from:** [T12]
+- **corrects:** [T8]
+- **requirements:** [REQ-008]
+- **proof:** [PV-T13-001]
+- **source_refs:** [spec:docs/specs/rexec-tool.md#171-definition-of-done, spec:docs/specs/rexec-tool.md#71-functional-requirements]
+- **consumes:** [the T1 loopback harness, the T8 matrix and its staging helpers]
+- **produces:** [additional loopback matrix cases, an end-to-end teardown-failure case, an updated EV-003]
+- **preserves:** [the existing 21 cases and their assertions; no production code change]
+- **invariants:** [each new case runs the real client in a child process with the released direct transport as its oracle; the matrix still fails unless every case completes]
+- **executor_discretion:** [how each phase is held open for the signal; whether the teardown-failure case uses the loopback server or the in-process fake ssh]
+- **files:** [`cmd/rexec/mux_loopback_test.go` (test; owner T8), `cmd/rexec/mux_lifecycle_test.go` (test; owner T5), `docs/evidence/issue-25-transport/loopback-proof-summary.md` (modify; owner T8)]
+- **parallel_safe:** yes
+- **conflicts_with:** []
+- **supersedes:** []
+- **superseded_by:** []
+- **evidence:** [EV-003]
+- **recovery:** a divergence from the direct oracle blocks this task and appends a correction task against the owning implementation task (T4, T5, or T7)
+- **acceptance:** PV-T13-001 proves that SIGINT to the process group and `SIGTERM` during Git-context materialization, at the go-ahead boundary, and during retrieval each produce the direct oracle's exit status and reason; that a master which never becomes ready against the loopback server maps per ERR-014; that a teardown failure leaves the invocation's exit status unchanged and surfaces only as a diagnostic; and that the matrix's case-count assertion covers the new cases
+- **sub-tasks:**
+  - **T13.1 STAGE** — add the cancellation cases for the three phases, the never-ready master case, and the teardown-failure case.
+  - **T13.2 RUN** — run `rexec -- go test -tags loopback ./cmd/rexec/ -run Loopback -count=1 -v` and `rexec -- go test ./cmd/rexec/ -count=1`.
+  - **T13.3 CAPTURE EVIDENCE** — update EV-003 with the new cases; the orchestrator checkpoints with the required `Plan-*` trailers.
+
+#### T14: Remaining-cost documentation
+
+- **disposition:** active
+- **outcome:** `docs/usage.md` and `rexec help` name every irreducible cost §18.7 lists, including the Git-context phase's sequential sessions (WH-005) and the worker-side work itself, with EV-001 as their evidence.
+- **work_type:** documentation
+- **checkpoint:** one green commit with task, requirement, proof IDs, and the required `Plan-*` checkpoint trailers
+- **boundary:** cross-task
+- **depends_on:** [T11, T12]
+- **dependency_reason:** ordering-only: extends T11's documentation after T12's inventory discovered the two omitted costs
+- **discovered_from:** [T12]
+- **corrects:** [T11]
+- **requirements:** [REQ-011]
+- **proof:** [PV-T14-001]
+- **source_refs:** [spec:docs/specs/rexec-tool.md#187-documentation-deliverables]
+- **consumes:** [`docs/evidence/issue-25-transport/receipts.md`]
+- **produces:** [updated remaining-cost text and help assertions]
+- **preserves:** [every other T11 section; the help topic inventory]
+- **invariants:** [no document claims a duration as a guarantee; every cost statement cites EV-001]
+- **executor_discretion:** [wording]
+- **files:** [`docs/usage.md` (modify; owner T11), `cmd/rexec/help.go` (modify; owner T11), `cmd/rexec/help_test.go` (test; owner T11)]
+- **parallel_safe:** yes
+- **conflicts_with:** []
+- **supersedes:** []
+- **superseded_by:** []
+- **evidence:** [ephemeral]
+- **recovery:** restore the last green checkpoint
+- **acceptance:** PV-T14-001 proves that `docs/usage.md` and the help `TRANSPORT` section name all five §18.7 irreducible costs, that the help tests assert the two added costs, and that the Markdown checks exit `0`
+- **sub-tasks:**
+  - **T14.1 UPDATE** — add the two costs to `docs/usage.md` and the help `TRANSPORT` section and extend the help test.
+  - **T14.2 VERIFY** — run `rexec -- go test ./cmd/rexec/ -run Help -count=1` and the Markdown checks; checkpoint with the required `Plan-*` trailers.
+
+#### T15: Specification records for the corrections
+
+- **disposition:** active
+- **outcome:** SPEC-IUFN §17.1's second and fourth GitHub #25 items and the FR-038 and ERR-014 §17.3 clauses reflect T13 and T14, and the handoff index records the final spec revision.
+- **work_type:** documentation
+- **checkpoint:** one green commit with task, requirement, proof IDs, and the required `Plan-*` checkpoint trailers
+- **boundary:** cross-task
+- **depends_on:** [T12, T13, T14]
+- **dependency_reason:** ordering-only: extends T12's records; the records cite the tests and text T13 and T14 produce
+- **discovered_from:** [T12]
+- **corrects:** []
+- **requirements:** [REQ-012]
+- **proof:** [PV-T15-001]
+- **source_refs:** [spec:docs/specs/rexec-tool.md#171-definition-of-done, spec:docs/specs/rexec-tool.md#173-requirement-to-test-traceability, repo:docs/handoff/specs-plans.md]
+- **consumes:** [T13 test names, the updated EV-003, T14 documentation]
+- **produces:** [SPEC-IUFN revision 0.18 records]
+- **preserves:** [every requirement, decision, and edge-case text; no scope change]
+- **invariants:** [an item is ticked only when its named tests and evidence exist]
+- **executor_discretion:** [wording of the revision row]
+- **files:** [`docs/specs/rexec-tool.md` (modify; owner T12), `docs/handoff/specs-plans.md` (modify; owner T12)]
+- **parallel_safe:** no
+- **conflicts_with:** []
+- **supersedes:** []
+- **superseded_by:** []
+- **evidence:** [ephemeral]
+- **recovery:** restore the last green checkpoint
+- **acceptance:** PV-T15-001 proves every newly named test exists by `go test -list` with and without the `loopback` tag, and that the spec, handoff, and Markdown checks pass
+- **sub-tasks:**
+  - **T15.1 UPDATE** — tick the met items, update the status notes and §17.3 clauses, add revision 0.18, and update the handoff index.
+  - **T15.2 VERIFY** — run the existence check and the spec, handoff, and Markdown checks; checkpoint with the required `Plan-*` trailers.
+
 ## 10. Integration, Migration, and Recovery
 
 ### 10.1 Integration Sequence
@@ -624,6 +721,7 @@ Trust boundaries: the control directory is private local state; nothing in it is
 3. T5 binds run and `sync`; from this checkpoint the candidate multiplexes.
 4. T6 then T7 batch retrieval on top of the multiplexed lifecycle.
 5. T8 and T9 prove the integrated tree; T10 proves it live; T11 and T12 document and record it.
+6. T13 and T14 correct the gaps T12's inventory discovered in T8's cancellation coverage and T11's cost list; T15 records them.
 
 ### 10.2 Migration / State / Configuration Transition
 
@@ -710,6 +808,9 @@ A failure in T8, T9, or T10 blocks that task. The executor appends a correction 
 | PV-T10-001 | REQ-010 | T10 | live operational | §18.5 method; worker-side SHA-256; independent `reclaim --dry-run` | The T10 sub-task procedure | NFR-007 comparative and structural criteria hold; live cases classify as specified | The baseline build's per-session connection count must appear in the shim log, proving the counter works | worker reference worker | EV-001, EV-002 |
 | PV-T11-001 | REQ-011 | T11 | documentation inspection | §18.7 GitHub #25 deliverables | `rexec -- go test ./cmd/rexec/ -run Help -count=1` plus the Markdown checks | Each deliverable is present and cites EV-001 for costs | A topic that describes `--pull` and was left unchanged must be caught by the T11.1 inventory | local | ephemeral |
 | PV-T12-001 | REQ-012 | T12 | documentation inspection | Test and evidence existence | `rexec -- go test -list . ./internal/... ./cmd/...` plus the spec and Markdown checks | Every named test and evidence path exists; checks pass | A row citing a nonexistent test must fail the existence check | local | ephemeral |
+| PV-T13-001 | REQ-008 | T13 | real-OpenSSH integration | The released direct transport's exit status and reason for the same signal in the same phase | `rexec -- go test -tags loopback ./cmd/rexec/ -run Loopback -count=1 -v` and `rexec -- go test ./cmd/rexec/ -count=1` | Every new case matches its oracle and the matrix reports all cases passed | The case-count assertion must fail if a new case is skipped | worker with OpenSSH client and server | EV-003 |
+| PV-T14-001 | REQ-011 | T14 | documentation inspection | §18.7 irreducible-cost list | `rexec -- go test ./cmd/rexec/ -run Help -count=1` plus the Markdown checks | All five costs are named and cite EV-001 | Removing either added cost must fail the help test | local | ephemeral |
+| PV-T15-001 | REQ-012 | T15 | documentation inspection | Test and evidence existence | `rexec -- go test -list . ./internal/... ./cmd/...` and the same with `-tags loopback`, plus the spec, handoff, and Markdown checks | Every named test exists; checks pass | A record citing a nonexistent test must fail the existence check | local | ephemeral |
 
 ## Appendix C. Durable Evidence
 
