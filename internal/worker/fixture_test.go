@@ -282,8 +282,8 @@ func (t *localTransport) Run(ctx context.Context, op Op) (int, error) {
 	cmd.Stdout = op.Stdout
 	cmd.Stderr = op.Stderr
 	// The shell gets its own process group just as sshd would give it a session,
-	// so the channel-loss proofs can deliver SIGHUP to the whole transaction the
-	// way sshd does without signalling the test binary itself.
+	// so the SIGHUP proofs can signal the whole transaction without signalling
+	// the test binary itself.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 5 * time.Second
@@ -311,7 +311,7 @@ func (t *localTransport) Run(ctx context.Context, op Op) (int, error) {
 }
 
 // lastPGID reports the process group of the most recently started operation,
-// used by the channel-loss proof to deliver SIGHUP the way sshd would.
+// used by the SIGHUP proofs to signal the whole transaction.
 func (t *localTransport) lastPGID() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()

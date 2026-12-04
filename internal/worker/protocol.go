@@ -329,11 +329,17 @@ func activationBinsArgv(paths []string) []string {
 // /bin/sh: a pid reused as a group id could otherwise name an unrelated group,
 // including this shell's own.
 //
-// Channel loss reaches this script as SIGHUP from sshd, which is why HUP is
-// trapped alongside TERM and INT. Because setsid puts the install in its own
-// session, sshd's signal no longer reaches it as a side effect, so the trap —
-// not the ssh session teardown — is now solely responsible for stopping the
-// install, and it escalates TERM to KILL itself instead of exiting immediately.
+// HUP is trapped alongside TERM and INT so that whichever of them reaches the
+// transaction stops it the same way. Do not assume a lost SSH channel delivers
+// one: on the Debian 13 reference worker (OpenSSH 10.0p2), sshd sends no signal
+// to a command without a pty when its channel or connection is lost (observed
+// 2026-12-04, docs/evidence/issue-25-transport/live-acceptance.md). An
+// abandoned transaction is bounded by its own deadline watchdog, or ends
+// earlier when it next writes to or reads from the dead channel. Because setsid
+// puts the install in its own session, no session teardown reaches it as a side
+// effect either, so the trap is solely responsible for stopping the install
+// when a signal does arrive, and it escalates TERM to KILL itself instead of
+// exiting immediately.
 // The escalation polls for the group's death rather than sleeping out the whole
 // grace, so the ordinary case still releases the lock at once. The session
 // leader records its pid before it execs the phase command, so the only window in

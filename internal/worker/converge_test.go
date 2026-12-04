@@ -457,7 +457,10 @@ func assertGrandchildTerminated(t *testing.T, w *fakeWorker) {
 	t.Fatalf("grandchild %d survived termination", pid)
 }
 
-// Channel loss reaches the transaction as SIGHUP, exactly as sshd delivers it.
+// A SIGHUP to the transaction's group must stop the whole remote process group.
+// The test delivers it directly: a pty session or another sshd configuration may
+// send it on channel loss, but the reference worker's sshd does not (see the
+// HUP comment above convergeScript in protocol.go).
 func TestChannelLossTerminatesRemoteProcessGroup(t *testing.T) {
 	w := newFakeWorker(t)
 	w.configureMise(map[string]string{"FAKE_SLEEP": "30"})
@@ -615,9 +618,11 @@ func TestCompletedConvergeReleasesColdInstallLock(t *testing.T) {
 	}
 }
 
-// Channel loss must release the lock within the termination grace, not hold it
-// for the remainder of the deadline: the client is gone, and the next request
-// arrives on a new connection that would otherwise block.
+// A SIGHUP to the transaction must release the lock within the termination
+// grace, not hold it for the remainder of the deadline: the client is gone, and
+// the next request arrives on a new connection that would otherwise block. This
+// proves the trap's behavior once the signal arrives; on the reference worker a
+// lost channel delivers no signal, so the deadline watchdog bounds that case.
 func TestChannelLossReleasesColdInstallLock(t *testing.T) {
 	w := newFakeWorker(t)
 	w.configureMise(map[string]string{"FAKE_SLEEP": "30"})
