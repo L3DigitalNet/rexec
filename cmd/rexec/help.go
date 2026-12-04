@@ -298,7 +298,9 @@ TRANSPORT
   connection per step.
 
   What remains: one ssh handshake per invocation, one round trip for each remaining step,
-  and one rsync startup for the shared pull plus one for each aliased path. The git
+  one rsync startup for the shared pull plus one for each aliased path, the git context's
+  sequential guard and transfer sessions (each still one round trip), and the
+  worker-side work itself (file transfer, tool convergence and your command). The git
   context is the largest remaining phase. Durations depend on the round-trip time to the
   worker and are not guaranteed; the measured medians are in
   docs/evidence/issue-25-transport/receipts.md.

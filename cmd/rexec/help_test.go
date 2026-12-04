@@ -868,6 +868,8 @@ func TestHelpDocumentsMultiplexedTransport(t *testing.T) {
 		"prefix of another",
 		"keep one direct\n  connection per step",
 		"What remains",
+		"sequential guard and transfer sessions",
+		"worker-side work itself",
 		"not guaranteed",
 		evidenceReceipts,
 	} {
