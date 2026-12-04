@@ -19,7 +19,7 @@ rexec help [topic]
 
 Every command runs on the worker. There is no local execution path and no fallback: any failure before the command start fails the invocation with a classified status, and the requested command provably never ran anywhere. Once the command may have started, it is never retried, because the worker may already have had side effects. To run something locally, run it directly — `rexec` is not in that path.
 
-This page describes v0.9.0 and the v2 worker contract introduced in v0.7.0. The normative contract is split between `docs/specs/rexec-tool.md` (client) and `docs/specs/rexec-worker-lxc.md` (worker). A client release that changes the worker contract requires a coupled upgrade or rollback; v0.9.0 changes only the client.
+This page describes v0.10.0 and the v2 worker contract introduced in v0.7.0. The normative contract is split between `docs/specs/rexec-tool.md` (client) and `docs/specs/rexec-worker-lxc.md` (worker). A client release that changes the worker contract requires a coupled upgrade or rollback; v0.10.0 changes only the client.
 
 ## PREREQUISITES
 
@@ -45,7 +45,7 @@ ln -sf "$PWD/bin/rexec" ~/.local/bin/rexec
 Make sure `~/.local/bin` is on `PATH`. Update with `git pull && make build`; `rexec --version` reports the release version. Machines without a clone or a Go toolchain can instead download a versioned binary (linux-amd64, darwin-arm64) with a checksum from GitHub Releases and install it under the plain `rexec` name:
 
 ```bash
-install -m 0755 rexec-v0.9.0-linux-amd64 ~/.local/bin/rexec
+install -m 0755 rexec-v0.10.0-linux-amd64 ~/.local/bin/rexec
 ```
 
 `go install ./cmd/rexec` also remains available as a from-source path.
