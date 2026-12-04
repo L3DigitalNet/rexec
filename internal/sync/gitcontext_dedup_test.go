@@ -1252,6 +1252,16 @@ func TestIntegrationDedupMetadataDriftIsNotRepaired(t *testing.T) {
 
 			// It clears only when every entry naming the inode is gone: each
 			// workspace and, through `rexec reclaim`, the reference itself.
+			//
+			// The descriptor pins the drifted inode while its last name is
+			// unlinked. Without it the filesystem may hand the freed number
+			// straight to the fresh object, and the inequality below would
+			// fail on a recycled number rather than on a surviving inode.
+			pin, err := os.Open(inWorkspace(a))
+			if err != nil {
+				t.Fatalf("pin the drifted inode: %v", err)
+			}
+			defer func() { _ = pin.Close() }()
 			for _, ws := range []string{a, b, c} {
 				if err := os.RemoveAll(ws); err != nil {
 					t.Fatalf("clean %s: %v", ws, err)
