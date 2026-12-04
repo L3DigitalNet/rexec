@@ -2,14 +2,14 @@
 
 ## Current environments
 
-- `laptop`: source-built `rexec` `v0.9.0-67-grev-110`, installed 2026-12-04 from `main` `rev-110` (GitHub #26 rust fix).
-  - Installed `bin/rexec` SHA-256 is `740c53761fd311249dd6f0034b1e8134eb70b6a09ed60319207fcebbc8dfeb2d`, built on the worker by `make build VERSION=v0.9.0-67-grev-110` and pulled back.
+- `laptop`: published `rexec` v0.10.0, installed 2026-12-04 from the Linux release asset (GitHub #25, #26).
+  - `bin/rexec` SHA-256 is `44cc3625389d68cb3c49701bc737ab76203c5e3f444e9d48445dcd5caf54ad9b`; signed tag `v0.10.0` targets `rev-177`; Release workflow `47322365109` passed.
   - The PATH symlink remains `/home/dev/.local/bin/rexec` -> `/home/dev/projects/rexec/bin/rexec`.
-  - Rollback is `bin/issue26-rev-110-rollback/rexec-v0.9.0-63-grev-339`, SHA-256 `38b810a93e794c2f2ec3df317594c764ae07865831f6a7df5988684c7f116dd9`.
-  - `rexec doctor` is ready and a command plus `--pull` smoke exited 0.
-  - No tag or release was created; worker's baseline and store-v2 are unchanged.
-- reference host: `/usr/local/bin/rexec` still runs `v0.9.0-63-grev-339` (`38b810a9…`) and lags laptop; re-copy per OPS-004 (queued in `docs/TODO.md`).
-  - Its rollback remains `/root/rexec-rollback/rexec-v0.9.0-57-grev-213` (`93415e49…`).
+  - Rollback unit `bin/rexec-v0.10.0-rollback/` holds `v0.9.0-67-grev-110` (`740c5376…`) with a README restore procedure.
+  - `rexec doctor` is ready and a batched two-path `--pull` smoke exited 0; evidence in `docs/evidence/rexec-v0.10.0/release-acceptance.md`.
+- reference host: `/usr/local/bin/rexec` runs v0.10.0 (same SHA-256), installed 2026-12-04 per OPS-004.
+  - Its rollback is `/root/rexec-rollback/rexec-v0.9.0-63-grev-339` (`38b810a9…`); the reclaim dry run from the stub exited 0.
+- Superseded 2026-12-04: laptop ran source build `v0.9.0-67-grev-110` (`740c5376…`) and the build host `v0.9.0-63-grev-339`.
 - Superseded 2026-12-04: laptop ran `v0.9.0-63-grev-339` (`38b810a9…`), installed 2026-10-21 (bug 024 fix).
 - The worker on the reference host retains the v2 worker contract deployed with v0.7.0: `worker-baseline-v2`, `store-v2`, and compact scratch at `/srv/rexec/s`.
   - Worker memory caps were recorded deployed with v0.8.0; the external task was closed.
