@@ -603,12 +603,243 @@ func (c *Client) ArtifactIsDirUnderRoot(ctx context.Context, root, target string
 	}
 }
 
+// resolveUnderRootScript's containment rule — `realpath -e` of root and target,
+// target strictly below root by the quoted "$root"/* pattern — is repeated per
+// target by resolveManyUnderRootScript; a change to the rule must be made to
+// both. Only the batch script guards against `$()` stripping a trailing newline
+// from a canonical name; see its comment.
 const resolveUnderRootScript = `root=$(realpath -e -- "$1") || exit 1
 target=$(realpath -e -- "$2") || exit 1
 case "$target" in
   "$root"/*) printf '%s\n' "$target" ;;
   *) printf 'rexec: refusing path outside %s: %s\n' "$root" "$target" >&2; exit 1 ;;
 esac`
+
+// ResolvedArtifact is one requested target's outcome in a
+// [Client.ResolveManyUnderRoot] batch (plan contract pull-resolution-v1).
+//
+// Exactly one of Err and Canonical is set. Canonical is the absolute,
+// symlink-free worker path strictly below the batch's canonical root; IsDir is
+// meaningful only with it. Err carries the same classification
+// [Client.ResolveUnderRoot] gave that path alone: ClientFailure for a target
+// rejected locally, RemoteExit for one that does not resolve or resolves
+// outside the root, ControlFailure for a canonical path that cannot be
+// represented on one line.
+type ResolvedArtifact struct {
+	Target    string
+	Canonical string
+	IsDir     bool
+	Err       error
+}
+
+// ResolvedArtifacts is a [Client.ResolveManyUnderRoot] result. Paths holds one
+// record per requested target, in request order. Root is the canonical worker
+// root, empty only when no target reached the worker.
+type ResolvedArtifacts struct {
+	Root  string
+	Paths []ResolvedArtifact
+}
+
+// Reason tokens of resolveManyUnderRootScript's `err` records. They are the
+// only reasons the parser accepts.
+const (
+	resolveReasonUnresolvable    = "unresolvable"
+	resolveReasonOutsideRoot     = "outside-root"
+	resolveReasonUnrepresentable = "unrepresentable"
+)
+
+// ResolveManyUnderRoot resolves and classifies every target in one worker
+// session (spec FR-041, plan D-009). Each target gets [Client.ResolveUnderRoot]'s
+// containment rule independently — root and target both exist under
+// `realpath -e` and the canonical target lies strictly below the canonical root
+// — and [Client.ArtifactIsDirUnderRoot]'s type answer, so a record equals the
+// pair of single-path calls it replaces.
+//
+// A per-path failure is that record's Err and never affects a sibling. The
+// returned error is reserved for failures of the batch as a whole, which fail
+// every path: a root that does not resolve (RemoteExit, as each single-path
+// call reported it), a transport or start failure, or a response that does not
+// frame exactly one record per target sent (ControlFailure). Targets rejected
+// locally are not sent; when none remain, or targets is empty, no session is
+// opened and Root is empty.
+func (c *Client) ResolveManyUnderRoot(ctx context.Context, root string, targets []string) (ResolvedArtifacts, error) {
+	if strings.ContainsAny(root, "\r\n") {
+		return ResolvedArtifacts{}, &Error{Kind: ClientFailure, Op: "resolve", Host: c.Host,
+			Err: errors.New("remote resolution paths must not contain newlines")}
+	}
+
+	paths := make([]ResolvedArtifact, len(targets))
+	// Targets travel as argv after the script, never as script text, so no
+	// name can alter the script; the newline rejection below is the released
+	// pre-session rule, and the script itself refuses a canonical path that
+	// would break its one-line record.
+	argv := []string{"sh", "-c", resolveManyUnderRootScript, "rexec-resolve-many", root}
+	type sentTarget struct {
+		index     int
+		validated string
+	}
+	sent := make([]sentTarget, 0, len(targets))
+	for i, target := range targets {
+		paths[i].Target = target
+		validated, err := safety.ValidateUnderRoot(root, target)
+		if err == nil && strings.ContainsAny(validated, "\r\n") {
+			err = errors.New("remote resolution paths must not contain newlines")
+		}
+		if err != nil {
+			paths[i].Err = &Error{Kind: ClientFailure, Op: "resolve", Host: c.Host, Err: err}
+			continue
+		}
+		argv = append(argv, validated)
+		sent = append(sent, sentTarget{index: i, validated: validated})
+	}
+	if len(sent) == 0 {
+		return ResolvedArtifacts{Paths: paths}, nil
+	}
+
+	var stdout, stderr strings.Builder
+	code, err := c.RunControl(ctx, "resolve", Command{Argv: argv, Stdout: &stdout, Stderr: &stderr})
+	if err != nil {
+		return ResolvedArtifacts{}, err
+	}
+	if code != 0 {
+		return ResolvedArtifacts{}, &Error{Kind: RemoteExit, Op: "resolve", Host: c.Host,
+			Err: fmt.Errorf("remote command exited %d%s", code, detail(stderr.String()))}
+	}
+
+	canonicalRoot, records, err := parseResolveMany(stdout.String(), len(sent))
+	if err != nil {
+		return ResolvedArtifacts{}, &Error{Kind: ControlFailure, Op: "resolve", Host: c.Host,
+			Err: fmt.Errorf("malformed batch resolution response: %w", err)}
+	}
+	for j, st := range sent {
+		rec, i, requested := records[j], st.index, st.validated
+		switch rec.reason {
+		case "":
+			paths[i].Canonical, paths[i].IsDir = rec.canonical, rec.isDir
+		case resolveReasonUnrepresentable:
+			paths[i].Err = &Error{Kind: ControlFailure, Op: "resolve", Host: c.Host,
+				Err: fmt.Errorf("remote resolver returned an invalid path for %s", requested)}
+		case resolveReasonOutsideRoot:
+			paths[i].Err = &Error{Kind: RemoteExit, Op: "resolve", Host: c.Host,
+				Err: fmt.Errorf("refusing path outside %s: %s", canonicalRoot, requested)}
+		default:
+			paths[i].Err = &Error{Kind: RemoteExit, Op: "resolve", Host: c.Host,
+				Err: fmt.Errorf("remote path %s does not resolve to an existing path", requested)}
+		}
+	}
+	return ResolvedArtifacts{Root: canonicalRoot, Paths: paths}, nil
+}
+
+// resolveRecord is one parsed target record: reason is empty for `ok`.
+type resolveRecord struct {
+	canonical string
+	isDir     bool
+	reason    string
+}
+
+// parseResolveMany parses resolveManyUnderRootScript's output for want targets.
+//
+// The parse is fail-closed because the output is untrusted worker data and its
+// records carry no target identity: attribution is purely positional. A
+// response with a record missing, added, or out of place would otherwise pin
+// one path's canonical source — the source a later rsync pulls from — on
+// another path, so any deviation in count, order, token, or path shape rejects
+// the whole response instead of salvaging the records that look right. Every
+// `ok` path is also re-checked to lie strictly below the header root, so a
+// response cannot widen the containment the script enforced.
+//
+// Two records with valid shapes swapped between paths are not detectable here:
+// the D-009 framing carries no index or echo to check them against.
+func parseResolveMany(stdout string, want int) (string, []resolveRecord, error) {
+	body, terminated := strings.CutSuffix(stdout, "\n")
+	if !terminated {
+		return "", nil, errors.New("response is not newline-terminated")
+	}
+	if strings.ContainsRune(body, '\r') {
+		return "", nil, errors.New("response contains a carriage return")
+	}
+	lines := strings.Split(body, "\n")
+	if len(lines) != want+1 {
+		return "", nil, fmt.Errorf("got %d lines, want a header and %d records", len(lines), want)
+	}
+
+	root, ok := strings.CutPrefix(lines[0], "root\t")
+	if !ok || !path.IsAbs(root) || path.Clean(root) != root {
+		return "", nil, errors.New("first line is not a canonical root header")
+	}
+	records := make([]resolveRecord, want)
+	for i, line := range lines[1:] {
+		status, rest, _ := strings.Cut(line, "\t")
+		switch status {
+		case "ok":
+			kind, canonical, found := strings.Cut(rest, "\t")
+			if !found || (kind != "d" && kind != "f") {
+				return "", nil, fmt.Errorf("record %d has no valid type", i+1)
+			}
+			if !strings.HasPrefix(canonical, root+"/") || len(canonical) == len(root)+1 || path.Clean(canonical) != canonical {
+				return "", nil, fmt.Errorf("record %d path is not canonical below the root", i+1)
+			}
+			records[i] = resolveRecord{canonical: canonical, isDir: kind == "d"}
+		case "err":
+			switch rest {
+			case resolveReasonUnresolvable, resolveReasonOutsideRoot, resolveReasonUnrepresentable:
+				records[i] = resolveRecord{reason: rest}
+			default:
+				return "", nil, fmt.Errorf("record %d has an unknown reason", i+1)
+			}
+		default:
+			return "", nil, fmt.Errorf("record %d has an unknown status token", i+1)
+		}
+	}
+	return root, records, nil
+}
+
+// resolveManyUnderRootScript is ResolveManyUnderRoot's worker side: $1 is the
+// root and every later argument a validated absolute target. Its output is the
+// D-009 framing parseResolveMany reads — a `root<TAB>canonical` header, then
+// per target, in order, `ok<TAB>d|f<TAB>canonical` or `err<TAB>reason` — so the
+// reason tokens and record shapes here and in the parser change together.
+//
+// rexec_canon appends a sentinel inside the command substitution because `$()`
+// strips every trailing newline: a canonical name ending in one would
+// otherwise come back as a different, shorter path, which could exist and
+// escape. Only the one newline realpath itself prints is then removed, and any
+// CR or LF left marks the path unrepresentable on a line. A root in that state
+// cannot head the response, so it fails the batch on stderr instead.
+//
+// The type test mirrors ArtifactIsDirUnderRoot's probe: `[ -d ]` is a
+// directory and anything else that exists — a regular file, FIFO, socket, or
+// device — is `f`. A target that vanishes between realpath and the test is
+// unresolvable, as the released probe's non-zero exit reported it.
+const resolveManyUnderRootScript = `nl='
+'
+cr=$(printf '\r')
+rexec_canon() {
+  canonical=$(realpath -e -- "$1" 2>/dev/null && printf x) || return 1
+  canonical=${canonical%x}
+  canonical=${canonical%"$nl"}
+}
+rexec_canon "$1" || { printf 'rexec: cannot resolve root %s\n' "$1" >&2; exit 1; }
+root=$canonical
+case "$root" in
+  *"$nl"*|*"$cr"*) printf 'rexec: canonical root is not representable\n' >&2; exit 1 ;;
+esac
+shift
+printf 'root\t%s\n' "$root"
+for path do
+  if ! rexec_canon "$path"; then printf 'err\tunresolvable\n'; continue; fi
+  case "$canonical" in
+    *"$nl"*|*"$cr"*) printf 'err\tunrepresentable\n'; continue ;;
+  esac
+  case "$canonical" in
+    "$root"/*) ;;
+    *) printf 'err\toutside-root\n'; continue ;;
+  esac
+  if [ -d "$canonical" ]; then printf 'ok\td\t%s\n' "$canonical"
+  elif [ -e "$canonical" ]; then printf 'ok\tf\t%s\n' "$canonical"
+  else printf 'err\tunresolvable\n'
+  fi
+done`
 
 // Termination bounds for TerminateGroup. The grace is what the remote script
 // spends between TERM and KILL; the timeout additionally covers connecting to a
