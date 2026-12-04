@@ -772,12 +772,34 @@ A failure in T8, T9, or T10 blocks that task. The executor appends a correction 
 
 ## 13. Close-out
 
-- **Completed:** pending.
-- **Decisions / deviations harvested:** pending.
-- **Risks closed / accepted:** pending.
-- **Deferred/discovered work filed:** pending; WH-005 and WH-006 are the known follow-ups.
-- **Source/ADR/handoff reconciliation:** pending; T12 updates the handoff index, and the session's maintainer handoff close-out records state.
-- **Scratch teardown:** only after no irreplaceable evidence remains.
+- **Completed:** 2026-12-04. T1 through T15 are done with `Plan-*` checkpoints on `main`. T13 to T15 were appended during execution, because T12's inventory found that T8 had proven cancellation parity only in synchronization and execution, and that T11 had omitted two §18.7 costs. Final verification ran at `rev-197`: `make go-check`, the race run, the full loopback suite (30 of 30 matrix cases), the release build for both platforms with checksums, the spec checks, the Markdown checks, and plan validation all exited `0`. The race run first failed on a pre-existing timing flake in `TestProgressStreamsLocalRsync`, which this plan did not touch. It was fixed in `rev-287` and then passed.
+- **Decisions / deviations harvested:**
+  - The loopback harness is tagged `loopback && linux`.
+  - The control-directory budget assumes the 10-digit maximum `MkdirTemp` suffix.
+  - Every session argv is built through `sessionArgv`, the single replacement choke point. `rsync --rsh` inherits it, so `remoteShell` did not change.
+  - Retrieval goes only through `ResolveManyUnderRoot`. The single-path resolvers remain as a parity reference with no production caller (`rev-316`).
+  - SPEC-IUFN revisions 0.16 to 0.18 record the owner's answers to OQ-006 and OQ-007 and the traceability. The Deviations Log has no entry.
+- **Plan defects found:**
+  - REQ-008 shortened the spec's "cancellation and channel-loss parity in every phase" to "per-phase master-kill parity". T13 corrected the resulting proof gap.
+  - PV-T9-001's `-run Loopback` filter selects no `internal/sshtest` test, so that package was also run in full (EV-004).
+- **Risks closed / accepted:**
+  - A-007 held on OpenSSH 10.0p2 and 10.6p1.
+  - NFR-007 held live on the reference worker (EV-001).
+  - Accepted residuals:
+    - Batched-resolution records carry no index, so a swapped pair of well-formed records is undetectable. Containment still holds per path.
+    - Cancelling during master readiness can take up to the termination grace (about 2 s), because a master that is not ready ignores `-O exit`.
+    - Teardown waits up to 100 ms on failure to attach the master-exit clause.
+    - The go-ahead cancellation case holds the worker wrapper just before it reports the lock. No production hook can hold the instant between that report and the go-ahead.
+- **Deferred/discovered work filed:**
+  - GitHub #27: the reference worker's sshd sends no SIGHUP to a non-pty command on channel loss, so an abandoned cold install holds its lock until its own deadline. This is worker scope, under SPEC-8T82 FR-007.
+  - The comment that claimed otherwise was corrected in `rev-382`.
+  - WH-005 (Git-context round trips, about 8.7 s median, the largest remaining phase) and WH-006 (management commands) remain the known follow-ups.
+- **Source/ADR/handoff reconciliation:**
+  - SPEC-IUFN 0.18 ticks every GitHub #25 §17.1 item.
+  - `docs/handoff/specs-plans.md` records the plan as executed.
+  - The session's maintainer handoff close-out records state.
+  - The change is unreleased. Release and the build host re-copy follow OPS-004.
+- **Scratch teardown:** the execution state under `.project-pipeline/` is removed after this harvest. All evidence is committed under `docs/evidence/issue-25-transport/`.
 
 ## Appendix A. Interface and State Contracts
 
