@@ -116,6 +116,14 @@ func cmdRunTarget(ctx context.Context, inv targetInvocation) (int, error) {
 	slog.Debug("run", "host", rc.root.Remote.Host, "workspace_id", rc.workspaceID, "repo_root", rc.ws.Root, "argv", argv)
 
 	code, err := rc.lifecycle(ctx, inv, argv, rec)
+	// Teardown point of the multiplexing lifecycle (plan D-008, FR-038): the
+	// body has returned, so its deferred span release and any remote group
+	// termination — the last sessions that may ride the master — have ended,
+	// and the record is not finished yet, so the teardown result still reaches
+	// diagnostics.log and the master-exit clause the diagnostic rec.finish
+	// logs. The status is already decided and closeMux never changes it
+	// (ERR-014).
+	code, err = rc.closeMux(code, err)
 	rec.finish(code, err)
 	return code, err
 }
@@ -124,6 +132,13 @@ func cmdRunTarget(ctx context.Context, inv targetInvocation) (int, error) {
 // through the recorder exactly once.
 func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv []string, rec *runRecorder) (int, error) {
 	rc.enterPhase(rec, phaseCompatibility)
+	// First worker contact (FR-038): the master is ready before the
+	// compatibility probe, so the probe and every later session ride it.
+	// Its failures are ERR-014's, classified at this phase; cmdRunTarget's
+	// closeMux releases whatever openMux had created.
+	if err := rc.openMux(ctx); err != nil {
+		return rc.failMux(ctx, rec, phaseCompatibility, err)
+	}
 	transport := newWorkerTransport(rc.client)
 	convergeStart := time.Now()
 	compat, err := worker.Probe(ctx, transport, worker.RequiredBackends(rc.root.Tools))
@@ -227,6 +242,12 @@ func (rc *runContext) lifecycle(ctx context.Context, inv targetInvocation, argv 
 		}
 		return rc.fail(rec, spanFailureReason(err), err)
 	}
+	// Seal point (plan D-006, FR-040, EC-038): from here the holder rides the
+	// master, so a master that exits takes the span with it and must fail the
+	// invocation through ERR-012/ERR-013 — a replacement now would let later
+	// sessions carry on over a new connection after the span they depend on
+	// is gone. Sealing goes first, before any other session can start.
+	rc.sealMux()
 	// Released by holder-process death alone: this defer is the graceful path,
 	// and an abandoned, killed or disconnected client releases the same hold
 	// with no cleanup step at all.

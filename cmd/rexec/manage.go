@@ -385,10 +385,22 @@ func cmdPathTarget(ctx context.Context, _ targetInvocation) (int, error) {
 // cmdSyncTarget converges the declared prerequisites and synchronizes the
 // mirror without running a requested command (AW-003).
 func cmdSyncTarget(ctx context.Context, inv targetInvocation) (int, error) {
-	return runManaged(ctx, inv, runlog.ModeSync, func(ctx context.Context, rc *runContext, rec *runRecorder) (int, error) {
+	return runManaged(ctx, inv, runlog.ModeSync, func(ctx context.Context, rc *runContext, rec *runRecorder) (code int, err error) {
+		// Teardown point of the multiplexing lifecycle (plan D-008, FR-038),
+		// sync's counterpart of cmdRunTarget's. Deferred first so it runs
+		// last: after the span release and the workspace-lock release
+		// deferred below, and before runManaged's rec.finish. It rewrites the
+		// named results only to add the master-exit clause; the status stays
+		// the body's (ERR-014).
+		defer func() { code, err = rc.closeMux(code, err) }()
 		rc.progress = newProgressReporter(ctx, os.Stderr, inv.opts.verbose || inv.opts.veryVerbose)
 		defer rc.progress.close()
 		rc.enterPhase(rec, phaseCompatibility)
+		// First worker contact (FR-038): ready before openWorker's
+		// compatibility probe, exactly as run's is before worker.Probe.
+		if err := rc.openMux(ctx); err != nil {
+			return rc.failMux(ctx, rec, phaseCompatibility, err)
+		}
 		view, err := rc.openWorker(ctx)
 		if err != nil {
 			return rc.failWorker(ctx, rec, phaseCompatibility, err)
@@ -428,6 +440,9 @@ func cmdSyncTarget(ctx context.Context, inv targetInvocation) (int, error) {
 			}
 			return rc.fail(rec, spanFailureReason(err), err)
 		}
+		// Seal point (plan D-006, EC-038), as in run: the holder now rides
+		// the master, so a master lost from here on is never replaced.
+		rc.sealMux()
 		// Released by holder-process death alone: this defer is the graceful
 		// path, and a killed or disconnected client releases the same hold with
 		// no cleanup step at all.

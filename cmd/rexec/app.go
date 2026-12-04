@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/L3DigitalNet/rexec/internal/config"
 	"github.com/L3DigitalNet/rexec/internal/remote"
@@ -119,6 +121,10 @@ type runContext struct {
 
 	client   *remote.Client
 	progress *progressReporter
+
+	// mux is the invocation's SSH multiplexing state, set by openMux for run
+	// and sync only and released by closeMux (see invocationMux).
+	mux *invocationMux
 }
 
 // newRunContext discovers the repository and loads its root configuration.
@@ -231,6 +237,193 @@ func (rc *runContext) remoteShell() []string {
 		return nil
 	}
 	return argv[:len(argv)-3]
+}
+
+// ── SSH multiplexing lifecycle (FR-038 to FR-040, ERR-014; mux-lifecycle-v1) ──
+//
+// Run and sync, and nothing else, give their invocation one OpenSSH
+// multiplexing master and route every session through it. The order is a
+// contract with three fixed points, and each call site states which one it is:
+//
+//  1. openMux runs at first worker contact — before worker.Probe in run and
+//     before openWorker in sync — so not one worker session, the compatibility
+//     probe included, opens a connection of its own.
+//  2. sealMux runs immediately after acquireSpan succeeds. Until then a session
+//     that finds the master exited first starts a replacement (EC-037); after
+//     it never, because the span holder rode the lost master and its loss is
+//     ERR-012/ERR-013's to classify (EC-038, plan D-006).
+//  3. closeMux runs in the outer run or sync function after the lifecycle body
+//     has returned — so after the span holder's release and any remote group
+//     termination, both of which may still need the master — and before
+//     rec.finish, while diagnostics are still open (plan D-008).
+//
+// SCOPE: every other operation (setup, doctor, clean, reclaim, path, status)
+// keeps an unbound Client and therefore the released argv byte for byte
+// (WH-006, plan D-005); nothing here is reachable from them.
+
+// controlDirOptions supplies the FR-039 control-directory inputs. It is a
+// variable only so that a test can make every candidate base unusable, which
+// the real /tmp fallback never is; production always uses the real
+// environment.
+var controlDirOptions = remote.DefaultControlDirOptions
+
+// muxOp names the multiplexing master in a remote.Error.
+const muxOp = "ssh multiplexing master"
+
+// masterExitSettle bounds how long closeMux waits to observe a master exit
+// that has not been reaped yet when the invocation failed. A master's death and
+// its sessions' exit 255 are near-simultaneous and observed on different
+// goroutines, so a failure can reach closeMux a moment before the master's
+// exit does. The wait only decides whether the diagnostic carries the
+// master-exit clause; it never changes a status, and a successful invocation
+// never waits.
+const masterExitSettle = 100 * time.Millisecond
+
+// invocationMux is what closeMux must release, which depends on how far
+// openMux got: only a control directory, a started master that never became
+// ready (or whose readiness wait was cancelled), or a bound, ready master.
+type invocationMux struct {
+	dir     *remote.ControlDir
+	master  *remote.Master
+	binding *remote.MuxBinding
+}
+
+// openMux creates the control directory, starts the master and waits for it
+// to be ready, then binds the client to it.
+//
+// The returned error is classified by failMux under ERR-014. Whatever was
+// created before a failure stays recorded on rc.mux, so closeMux tears it down
+// on the failure path too: a master whose readiness wait was cancelled is
+// still running, and the control directory exists from the first step.
+func (rc *runContext) openMux(ctx context.Context) error {
+	dir, err := remote.CreateControlDir(controlDirOptions())
+	if err != nil {
+		return &remote.Error{Kind: remote.ClientFailure, Op: muxOp, Host: rc.client.Host, Err: err}
+	}
+	rc.mux = &invocationMux{dir: dir}
+	for _, line := range dir.Diagnostics {
+		slog.Info("ssh multiplexing control directory", "detail", line)
+	}
+	slog.Info("ssh multiplexing control directory created", "base", dir.Base, "path", dir.Path)
+
+	start := time.Now()
+	master, err := rc.client.StartMaster(dir)
+	if err != nil {
+		return &remote.Error{Kind: remote.ClientFailure, Op: muxOp, Host: rc.client.Host, Err: err}
+	}
+	rc.mux.master = master
+	slog.Info("ssh multiplexing master started", "control_path", dir.SocketPath)
+	if err := master.WaitReady(ctx); err != nil {
+		if _, exited := errors.AsType[*remote.MasterExitError](err); exited {
+			// A connection, host-key or authentication failure: the worker
+			// could not be reached, exactly as a direct session's 255 at first
+			// contact would have said.
+			slog.Info("ssh multiplexing master exited before it was ready", "elapsed_ms", time.Since(start).Milliseconds())
+			return &remote.Error{Kind: remote.RemoteUnavailable, Op: muxOp, Host: rc.client.Host, Err: err}
+		}
+		// Caller cancellation is returned unchanged for failMux to recognise;
+		// anything else is a readiness check that could not even start.
+		if ctx.Err() != nil {
+			return err
+		}
+		return &remote.Error{Kind: remote.ClientFailure, Op: muxOp, Host: rc.client.Host, Err: err}
+	}
+	slog.Info("ssh multiplexing master ready", "latency_ms", time.Since(start).Milliseconds())
+	rc.mux.binding = remote.NewMuxBinding(dir, master)
+	rc.client.Mux = rc.mux.binding
+	return nil
+}
+
+// failMux classifies an openMux failure under ERR-014: caller cancellation is
+// `21`/pre_command_cancelled and outranks the rest, as it does for every
+// pre-command failure (failWorker); a master that exited before it was ready
+// is `20`/worker_unavailable; no usable control directory, or an ssh that
+// cannot be started, is `21`/client_config. Nothing was transferred and no
+// command started in any of them.
+func (rc *runContext) failMux(ctx context.Context, rec *runRecorder, phase string, err error) (int, error) {
+	if cancelled := rc.cancellation(ctx, rec, phase); cancelled != nil {
+		return rc.fail(rec, reasonPreCommandCancelled, cancelled)
+	}
+	if remote.KindOf(err) == remote.RemoteUnavailable {
+		return rc.fail(rec, reasonWorkerUnavailable, err)
+	}
+	return rc.fail(rec, reasonClientConfig, err)
+}
+
+// sealMux ends master replacement for the rest of the invocation. Its one
+// call site per operation is immediately after acquireSpan succeeds.
+func (rc *runContext) sealMux() {
+	if rc.mux != nil && rc.mux.binding != nil {
+		rc.mux.binding.Seal()
+	}
+}
+
+// closeMux tears the invocation's master down and returns the outcome it was
+// given, its diagnostic extended with the FR-040 master-exit clause when the
+// invocation failed after its master had exited.
+//
+// The status is never changed: by the time this runs it is decided (ERR-014),
+// so every teardown failure — a master that ignored `-O exit`, a socket or
+// directory that could not be removed — is a diagnostic line and nothing more.
+func (rc *runContext) closeMux(code int, err error) (int, error) {
+	m := rc.mux
+	if m == nil {
+		return code, err
+	}
+	rc.mux = nil
+	if m.binding != nil {
+		for _, line := range m.binding.TakeDiagnostics() {
+			slog.Info("ssh multiplexing", "event", line)
+		}
+		if err != nil {
+			err = withMasterExit(err, m.binding.Master())
+		}
+	}
+
+	var diags []string
+	switch {
+	case m.binding != nil:
+		diags = m.binding.Teardown()
+	case m.master != nil:
+		diags = m.master.Teardown()
+	default:
+		if rmErr := m.dir.Remove(); rmErr != nil {
+			diags = append(diags, rmErr.Error())
+		}
+	}
+	for _, line := range diags {
+		slog.Warn("ssh multiplexing teardown", "detail", line)
+	}
+	slog.Info("ssh multiplexing master torn down", "control_dir", m.dir.Path, "clean", len(diags) == 0)
+	return code, err
+}
+
+// withMasterExit appends the clause FR-040 and EC-038 require on the
+// diagnostic of a session lost with the master: which master exit the loss
+// followed. The classification already happened by the existing per-phase
+// rules, which is why the error is wrapped rather than replaced — every
+// errors.As and errors.Is the history record and the caller apply still see
+// the original.
+func withMasterExit(err error, master *remote.Master) error {
+	res, exited := master.Exit()
+	if !exited {
+		timer := time.NewTimer(masterExitSettle)
+		defer timer.Stop()
+		select {
+		case <-master.Done():
+			res, _ = master.Exit()
+		case <-timer.C:
+			return err
+		}
+	}
+	cause := fmt.Sprintf("exit %d", res.Code)
+	if res.Err != nil {
+		cause += ": " + res.Err.Error()
+	}
+	if tail := strings.TrimSpace(master.Stderr()); tail != "" {
+		cause += ": " + tail
+	}
+	return fmt.Errorf("%w; the invocation's ssh multiplexing master had exited (%s)", err, cause)
 }
 
 // userConfigPath resolves ~/.config/rexec/config.toml (spec §14.1) through
