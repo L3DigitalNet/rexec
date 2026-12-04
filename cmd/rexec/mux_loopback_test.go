@@ -2,9 +2,9 @@
 
 package main
 
-// PV-T8-001: the real-OpenSSH re-proof matrix for run and sync's
-// per-invocation multiplexing (spec FR-038, FR-040, NFR-002, EC-034, EC-037 to
-// EC-040, ERR-014, IR-005, §17.1; plan T8, REQ-008).
+// PV-T8-001 and PV-T13-001: the real-OpenSSH re-proof matrix for run and
+// sync's per-invocation multiplexing (spec FR-038, FR-040, NFR-002, EC-034,
+// EC-037 to EC-040, ERR-014, IR-005, §17.1; plan T8 and T13, REQ-008).
 //
 // Every case drives the production lifecycle — run() itself, signal handling
 // included — against internal/sshtest's loopback sshd with the system ssh and
@@ -89,9 +89,10 @@ import (
 )
 
 // lbExpectedCases is the size of the REQ-008 matrix in
-// TestLoopbackMuxProofMatrix. PV-T8-001 asserts that exactly this many cases
-// ran to completion, so a skipped or silently dropped case fails the proof.
-const lbExpectedCases = 21
+// TestLoopbackMuxProofMatrix: PV-T8-001's 21 cases and PV-T13-001's 9. Both
+// proofs assert that exactly this many cases ran to completion, so a skipped
+// or silently dropped case fails them.
+const lbExpectedCases = 30
 
 // Transport modes of one invocation; see the file comment for the direct
 // oracle's construction.
@@ -111,7 +112,7 @@ const lbHelperEnv = "REXEC_LOOPBACK_HELPER"
 // It always prepends -F with the case's client configuration (OpenSSH reads
 // the user configuration from the password-database home, not $HOME, so
 // without -F the developer's own ~/.ssh/config would apply). Beyond that it
-// does three things, all keyed on the shape of the argv rexec built:
+// does five things, all keyed on the shape of the argv rexec built:
 //
 //   - A master (`-o ControlMaster=yes`) records its pid in $LB_STATE/masters
 //     before exec, so the pid is the master's own; the per-phase kill and the
@@ -124,6 +125,21 @@ const lbHelperEnv = "REXEC_LOOPBACK_HELPER"
 //     those); after a staged loss ($LB_STATE/down) it is refused a connection
 //     the way an unreachable network refuses it, by a ProxyCommand that fails
 //     at once — the same immediate exit 255 the multiplexed guard produces.
+//   - A session matching $LB_HOLD, once per invocation, runs the real client
+//     with its standard input withheld: the connection (or channel) is made
+//     and the remote end starts, but it never receives a byte, so an rsync
+//     server or the command wrapper blocks in its first read with the phase
+//     in flight on the transport. It publishes $LB_STATE/held and stays so
+//     until the client cancels it; the cancellation cases signal the client
+//     there. The hold is applied after the direct-mode stripping, so both
+//     modes hold the same session at the same point. With $LB_HOLD_AFTER set,
+//     only a session that starts after one matching it can be held: rsync's
+//     secluded arguments keep paths and most options off a transfer's argv,
+//     so a pass is told apart from an identical-looking earlier one by the
+//     control session that precedes it.
+//   - With $LB_REFUSE_EXIT set, `-O exit` fails as a control socket that does
+//     not answer would, and the master is left running for teardown's
+//     escalation (ERR-014's teardown-failure case).
 //
 // Cross-file contract: the stripped set must equal remote.MuxBinding's
 // sessionOptions (internal/remote/remote.go). An option added there and not
@@ -139,6 +155,7 @@ for a do
 	if [ -n "$prev" ]; then
 		case "$prev$a" in
 		-oControlMaster=yes) kind=master ;;
+		-Oexit) kind=exit ;;
 		-O*) kind=op ;;
 		esac
 		prev=
@@ -155,7 +172,11 @@ if [ "$kind" = master ]; then
 	printf '%s\n' "$$" >> "$st/masters"
 	exec "$LB_REAL_SSH" -F "$LB_CONFIG" "$@"
 fi
-if [ "$kind" = op ]; then
+if [ "$kind" = exit ] && [ -n "${LB_REFUSE_EXIT:-}" ]; then
+	printf 'loopback shim: -O exit refused\n' >&2
+	exit 255
+fi
+if [ "$kind" = op ] || [ "$kind" = exit ]; then
 	exec "$LB_REAL_SSH" -F "$LB_CONFIG" "$@"
 fi
 if [ -n "${LB_TRIGGER:-}" ]; then
@@ -208,6 +229,29 @@ if [ "${LB_MODE:-mux}" = direct ]; then
 	fi
 fi
 printf '%s\000' "$*" >> "$st/sessions"
+if [ -n "${LB_HOLD_AFTER:-}" ]; then
+	case "$*" in
+	$LB_HOLD_AFTER) : > "$st/hold-armed" ;;
+	esac
+fi
+if [ -n "${LB_HOLD:-}" ] && { [ -z "${LB_HOLD_AFTER:-}" ] || [ -e "$st/hold-armed" ]; }; then
+	case "$*" in
+	$LB_HOLD)
+		if mkdir "$st/holding" 2>/dev/null; then
+			{
+				: > "$st/held"
+				i=0
+				while [ "$i" -lt 2400 ]; do
+					i=$((i + 1))
+					sleep 0.05
+				done
+				printf 'loopback shim: the held session was never cancelled\n' >&2
+			} | "$LB_REAL_SSH" -F "$LB_CONFIG" "$@"
+			exit $?
+		fi
+		;;
+	esac
+fi
 exec "$LB_REAL_SSH" -F "$LB_CONFIG" "$@"
 `
 
@@ -436,6 +480,12 @@ type lbInvocation struct {
 	// state is the shim's state directory; empty allocates one. A requested
 	// command that publishes the trigger itself must know it in advance.
 	state string
+	// hold and holdAfter are the shim's $LB_HOLD and $LB_HOLD_AFTER session
+	// patterns; refuseExit sets $LB_REFUSE_EXIT. See lbShimScript for all
+	// three.
+	hold       string
+	holdAfter  string
+	refuseExit bool
 }
 
 // lbRun is one started client.
@@ -518,7 +568,12 @@ func (e *lbEnv) start(t *testing.T, inv lbInvocation) *lbRun {
 		"LB_CONFIG="+e.cfg,
 		"LB_REAL_SSH="+e.realSSH,
 		"LB_TRIGGER="+inv.trigger,
+		"LB_HOLD="+inv.hold,
+		"LB_HOLD_AFTER="+inv.holdAfter,
 	)
+	if inv.refuseExit {
+		r.cmd.Env = append(r.cmd.Env, "LB_REFUSE_EXIT=1")
+	}
 	r.cmd.Stdout, r.cmd.Stderr = r.output, r.output
 	// Its own process group, so an emulated terminal Ctrl-C reaches the
 	// client's foreground group and never this test.
@@ -823,9 +878,20 @@ func TestLoopbackMuxProofMatrix(t *testing.T) {
 		// A shell killed by SIGTERM is reported by the command wrapper as the
 		// conventional 128+15.
 		{"exit status parity/signal death", lbExitParity("kill -TERM $$", 128+int(syscall.SIGTERM), reasonCommandExit)},
+		// PV-T13-001 from here: cancellation parity in the phases cases 3 and
+		// 4 do not reach, the never-ready master, and teardown failure.
+		{"cancellation/SIGINT: Git-context materialization", lbPhaseCancel(syscall.SIGINT, lbCancelGitContext)},
+		{"cancellation/SIGTERM: Git-context materialization", lbPhaseCancel(syscall.SIGTERM, lbCancelGitContext)},
+		{"cancellation/SIGINT: before the go-ahead", lbPhaseCancel(syscall.SIGINT, lbCancelBeforeGoAhead)},
+		{"cancellation/SIGTERM: before the go-ahead", lbPhaseCancel(syscall.SIGTERM, lbCancelBeforeGoAhead)},
+		{"cancellation/SIGINT: retrieval", lbPhaseCancel(syscall.SIGINT, lbCancelRetrieval)},
+		{"cancellation/SIGTERM: retrieval", lbPhaseCancel(syscall.SIGTERM, lbCancelRetrieval)},
+		{"master never ready", lbNeverReadyMaster},
+		{"teardown failure/-O exit refused", lbTeardownFailure(lbRefusedExit)},
+		{"teardown failure/control directory not removable", lbTeardownFailure(lbStrayEntry)},
 	}
 	if len(cases) != lbExpectedCases {
-		t.Fatalf("the matrix declares %d cases, PV-T8-001 expects %d", len(cases), lbExpectedCases)
+		t.Fatalf("the matrix declares %d cases, PV-T8-001 and PV-T13-001 expect %d", len(cases), lbExpectedCases)
 	}
 	passed := 0
 	for _, tc := range cases {
@@ -839,9 +905,9 @@ func TestLoopbackMuxProofMatrix(t *testing.T) {
 		})
 	}
 	if passed != lbExpectedCases {
-		t.Fatalf("PV-T8-001: %d of %d loopback cases passed; a skipped or failed case cannot satisfy the proof", passed, lbExpectedCases)
+		t.Fatalf("PV-T8-001/PV-T13-001: %d of %d loopback cases passed; a skipped or failed case cannot satisfy the proof", passed, lbExpectedCases)
 	}
-	t.Logf("PV-T8-001: %d of %d loopback cases passed", passed, lbExpectedCases)
+	t.Logf("PV-T8-001/PV-T13-001: %d of %d loopback cases passed", passed, lbExpectedCases)
 }
 
 // ── Teardown (FR-038, EC-034, EC-039) ──
@@ -1313,6 +1379,354 @@ func lbSeedHistory(t *testing.T, sb *lbSandbox) {
 		t.Fatalf("write staged.txt: %v", err)
 	}
 	gitInSandbox(t, sb.repo, "add", "staged.txt")
+}
+
+// ── Cancellation per phase (FR-040, ERR-007, ERR-008, FR-011; PV-T13-001) ──
+
+// lbCancelPhase is one phase a cancellation lands in: the session the shim
+// holds in flight there, the worker-side process that proves the hold reached
+// the remote end, and the classification the released transport gives a
+// cancellation in that phase.
+type lbCancelPhase struct {
+	gitContext bool
+	args       func(sb *lbSandbox) []string
+	hold       string
+	holdAfter  string
+	inFlight   func(args []string) bool
+	// notRun, when set, is a file the requested command would create: its
+	// absence afterwards is ERR-008's "no command started".
+	notRun     func(sb *lbSandbox) string
+	wantStatus int
+	wantReason outcomeReason
+	wantPhase  string
+}
+
+// lbRsyncServer matches the worker-side end of an rsync transfer: the receiver,
+// or with sender the sender, whose short-option cluster begins with flags when
+// flags is set. The local rsync client never runs --server, and the shim and
+// the ssh client carry the remote command as one argument, so neither can
+// match.
+func lbRsyncServer(sender bool, flags string) func([]string) bool {
+	return func(args []string) bool {
+		if len(args) < 3 || filepath.Base(args[0]) != "rsync" || args[1] != "--server" || (args[2] == "--sender") != sender {
+			return false
+		}
+		return flags == "" || slices.ContainsFunc(args, func(a string) bool { return strings.HasPrefix(a, flags) })
+	}
+}
+
+// lbMetadataPassFlags opens the server-side option cluster of a Git-context
+// pass that preserves times. Every Git-context transfer is preceded by a
+// rexec-verify control session (internal/sync verifyPassDest), and of the
+// transfers after the first of those only the mutable-metadata and state
+// passes carry -t: the object passes drop it by design
+// (gitContextObjectModeFlags). The first match is therefore the metadata
+// pass. A change to rsync's flag rendering makes the hold never happen, which
+// fails the case loudly rather than holding a different pass.
+const lbMetadataPassFlags = "-slDtp"
+
+var (
+	// The mutable-metadata pass: a fail-closed Git-context transfer, held with
+	// the synchronization passes before it and the object passes after the
+	// arming session excluded (see lbMetadataPassFlags). Paths and long
+	// options cannot select it: rsync's secluded arguments keep them off the
+	// argv. The reference object pass would be the wrong session to hold: it
+	// is best-effort and its failure is swallowed (internal/sync
+	// PushGitContext). The patterns have no quote characters; see the shell
+	// trap at lbPushPattern.
+	lbCancelGitContext = lbCancelPhase{
+		gitContext: true,
+		args:       func(*lbSandbox) []string { return []string{"--", "true"} },
+		holdAfter:  "*rexec-verify*",
+		hold:       "*rsync --server " + lbMetadataPassFlags + "*",
+		inFlight:   lbRsyncServer(false, lbMetadataPassFlags),
+		wantStatus: statusClientOrCancelled, wantReason: reasonPreCommandCancelled, wantPhase: phaseGitContext,
+	}
+	// The command wrapper's session with its stdin withheld: the wrapper has
+	// started on the worker and reported its process group, and is blocked
+	// reading the identity triple that precedes its proven-hold report, so the
+	// client cannot have sent the go-ahead. FR-031 makes that answer the
+	// pre-command boundary; cases 3 and 4 are the same signals one decision
+	// later, while the command runs, and must be 23 where these are 21.
+	lbCancelBeforeGoAhead = lbCancelPhase{
+		args: func(sb *lbSandbox) []string {
+			return []string{"--", "sh", "-c", "printf x > " + shell.Quote(filepath.Join(sb.flags, "ran"))}
+		},
+		hold: "*" + strings.TrimSpace(runGroupSentinel) + "*",
+		inFlight: func(args []string) bool {
+			return len(args) > 3 && args[0] == "sh" && args[1] == "-c" && args[3] == "rexec-group"
+		},
+		notRun:     func(sb *lbSandbox) string { return filepath.Join(sb.flags, "ran") },
+		wantStatus: statusClientOrCancelled, wantReason: reasonPreCommandCancelled, wantPhase: phaseExecute,
+	}
+	// The command has succeeded, so ERR-008's pull_cancelled owns the status;
+	// caller cancellation outranks the span loss the cancellation itself
+	// causes (run.go), so unlike the master-kill retrieval case only one
+	// reason is acceptable.
+	lbCancelRetrieval = lbCancelPhase{
+		args: func(*lbSandbox) []string {
+			return []string{"--pull", "dist", "--", "sh", "-c", "mkdir -p dist && printf artifact > dist/a"}
+		},
+		hold:       lbPullPattern,
+		inFlight:   lbRsyncServer(true, ""),
+		wantStatus: statusPullOnly, wantReason: reasonPullCancelled, wantPhase: phasePull,
+	}
+)
+
+// lbPhaseCancel: the client is cancelled — SIGINT to its whole process group
+// as a terminal's Ctrl-C is, or SIGTERM to the process alone as kill(1) does —
+// while the phase's session is in flight on the transport, first over the
+// direct oracle and then multiplexed. The direct run's status, reason and
+// phase decide; the multiplexed run must equal them and, because its master
+// was live throughout, must neither open a second connection nor carry the
+// master-exit clause.
+func lbPhaseCancel(sig syscall.Signal, tc lbCancelPhase) func(t *testing.T) {
+	return func(t *testing.T) {
+		e := lbSetup(t)
+		results := map[string]lbResult{}
+		for _, mode := range []string{lbDirect, lbMux} {
+			extra := ""
+			if tc.gitContext {
+				extra = "\n[sync]\ngit_context = true\n"
+			}
+			sb := e.newSandbox(t, extra)
+			if tc.gitContext {
+				lbSeedHistory(t, sb)
+			}
+			before := e.connections(t)
+			r := e.start(t, lbInvocation{mode: mode, sb: sb, args: tc.args(sb), hold: tc.hold, holdAfter: tc.holdAfter})
+			if !lbWaitFor(90*time.Second, func() bool { return lbExists(filepath.Join(r.state, "held")) }) {
+				t.Fatalf("%s: the phase's session was never held%s", mode, r.report(t))
+			}
+			// Positive control for the absence check after the signal, and
+			// proof that the phase really is in flight on the worker rather
+			// than queued in the client.
+			if !lbWaitFor(30*time.Second, func() bool { return len(lbRemoteProcs(t, e, tc.inFlight)) > 0 }) {
+				t.Fatalf("%s: the held session's worker-side process never started%s", mode, r.report(t))
+			}
+			if mode == lbMux {
+				lbAssertTokenLive(t, r.base, 3)
+			}
+			target := r.cmd.Process.Pid
+			if sig == syscall.SIGINT {
+				target = -target
+			}
+			if err := syscall.Kill(target, sig); err != nil {
+				t.Fatalf("signal the client: %v", err)
+			}
+			res := r.wait(t)
+			results[mode] = res
+			t.Logf("%s: status %d, outcome %s, phase %s", mode, res.code, res.outcome, res.phase)
+			if res.code != tc.wantStatus || res.outcome != string(tc.wantReason) || res.phase != tc.wantPhase {
+				t.Errorf("%s: %d/%s in %s, want %d/%s in %s%s", mode, res.code, res.outcome, res.phase,
+					tc.wantStatus, tc.wantReason, tc.wantPhase, r.report(t))
+			}
+			if !lbWaitFor(10*time.Second, func() bool { return len(lbRemoteProcs(t, e, tc.inFlight)) == 0 }) {
+				t.Errorf("%s: the cancelled phase's worker-side process outlived the client: %s", mode,
+					lbDescribe(lbRemoteProcs(t, e, tc.inFlight)))
+			}
+			if tc.notRun != nil && lbExists(tc.notRun(sb)) {
+				t.Errorf("%s: the requested command ran although no go-ahead was sent", mode)
+			}
+			if mode == lbDirect {
+				lbAssertDirectArgv(t, r)
+				// Negative control for the multiplexed count below.
+				if got := e.connections(t) - before; got < 3 {
+					t.Errorf("the direct oracle opened %d connection(s); per-session connections were expected", got)
+				}
+				r.inv.sb.assertLocksReleased(t, e)
+				continue
+			}
+			if strings.Contains(res.stderr, masterExitClause) {
+				t.Errorf("a cancellation with a live master carries the master-exit clause:\n%s", res.stderr)
+			}
+			if got := len(r.masters(t)); got != 1 {
+				t.Errorf("masters started = %d, want 1", got)
+			}
+			// EC-039: everything after the signal — the span release and any
+			// remote group termination — rode the still-live master.
+			if got := e.connections(t) - before; got != 1 {
+				t.Errorf("server connections = %d, want 1: cancellation must not open a standalone connection while the master lives", got)
+			}
+			r.assertTornDown(t)
+		}
+		lbAssertParity(t, results[lbDirect], results[lbMux], false)
+	}
+}
+
+// lbRemoteProcs returns the live worker-side processes of this case's server
+// — descendants of its sshd listener — whose argv satisfies match. Ancestry,
+// not a path on the command line, is what scopes them: rsync's secluded
+// arguments (-s) carry every path over the protocol, so a worker-side rsync's
+// argv names no file at all.
+func lbRemoteProcs(t *testing.T, e *lbEnv, match func([]string) bool) []int {
+	t.Helper()
+	table := lbProcTable()
+	var pids []int
+	frontier := sshtest.ProcessesMentioning(t, filepath.Join(filepath.Dir(e.srv.ConfigPath), "sshd_config"))
+	for len(frontier) > 0 {
+		var next []int
+		for pid, p := range table {
+			if !slices.Contains(frontier, p.ppid) {
+				continue
+			}
+			next = append(next, pid)
+			data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline")) // #nosec G304 -- /proc entry.
+			if err == nil && lbLive(pid) && match(strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")) {
+				pids = append(pids, pid)
+			}
+		}
+		frontier = next
+	}
+	return pids
+}
+
+// ── Never-ready master (ERR-014, FR-038; PV-T13-001) ──
+
+// lbNeverReadyMaster: the master reaches the real server and fails to
+// authenticate, so readiness never arrives. ERR-014 is the oracle — the
+// released client's first contact is the compatibility probe, which this
+// harness answers in process — and requires 20/worker_unavailable before the
+// probe, with no worker session and, under FR-040, no direct connection
+// standing in for the master.
+//
+// Authentication is made to fail by the case's client configuration alone
+// (PubkeyAuthentication off ahead of the harness's own key), so the master's
+// argv is exactly rexec's and the refusal is the real server's.
+func lbNeverReadyMaster(t *testing.T) {
+	e := lbSetup(t)
+	e.cfg = e.srv.WriteConfig(t, "no_auth_config", "PubkeyAuthentication no")
+	sb := e.newSandbox(t, "")
+	before := e.connections(t)
+	r := e.start(t, lbInvocation{mode: lbMux, sb: sb, args: []string{"--", "sh", "-c", "printf x > " + shell.Quote(filepath.Join(sb.flags, "ran"))}})
+	res := r.wait(t)
+	t.Logf("status %d, outcome %s, phase %s", res.code, res.outcome, res.phase)
+	if res.code != statusWorkerUnavailable || res.outcome != string(reasonWorkerUnavailable) || res.phase != phaseCompatibility {
+		t.Errorf("%d/%s in %s, want %d/%s in %s%s", res.code, res.outcome, res.phase,
+			statusWorkerUnavailable, reasonWorkerUnavailable, phaseCompatibility, r.report(t))
+	}
+	if !strings.Contains(res.stderr, "Permission denied") {
+		t.Errorf("the diagnostic does not carry the master's authentication failure:\n%s", res.stderr)
+	}
+	if got := len(r.masters(t)); got != 1 {
+		t.Errorf("masters started = %d, want 1", got)
+	}
+	if sessions := lbRead(filepath.Join(r.state, "sessions")); sessions != "" {
+		t.Errorf("worker sessions were started after the master failed: %q", strings.ReplaceAll(sessions, "\x00", "\n"))
+	}
+	if lbExists(filepath.Join(sb.flags, "ran")) {
+		t.Errorf("the requested command ran")
+	}
+	if got := e.connections(t) - before; got != 1 {
+		t.Errorf("server connections = %d, want 1: the master's attempt alone, with no direct fallback", got)
+	}
+	r.assertTornDown(t)
+
+	// Negative control for the count: a direct session under the same
+	// configuration also fails, and is still logged as a connection, so a
+	// fallback would have been counted above even though it could not
+	// authenticate either.
+	before = e.connections(t)
+	if direct := e.srv.Run(t, e.cfg, e.srv.Alias, "true"); direct.ExitCode != 255 {
+		t.Errorf("a direct session under the failing configuration exited %d, want 255: %s", direct.ExitCode, direct.Stderr)
+	}
+	if got := e.connections(t) - before; got != 1 {
+		t.Errorf("the failed direct session was logged as %d connection(s), want 1", got)
+	}
+}
+
+// ── Teardown failure (ERR-014; PV-T13-001) ──
+
+// The two ways ERR-014 names for teardown to fail.
+const (
+	// The master does not leave on `-O exit` and must be escalated.
+	lbRefusedExit = "refused exit"
+	// The control directory holds an entry that is not the master's socket,
+	// which FR-039's removal refuses to delete.
+	lbStrayEntry = "stray entry"
+)
+
+// lbTeardownFailure: the same invocation runs twice, once with a clean
+// teardown and once with a teardown that fails, and its observable outcome —
+// status, reason, phase, stdout — must be identical. The failure must appear
+// only in diagnostics. The command exits 3 rather than 0 so that "unchanged"
+// cannot be confused with a teardown failure collapsing to success.
+func lbTeardownFailure(kind string) func(t *testing.T) {
+	return func(t *testing.T) {
+		e := lbSetup(t)
+		results := map[bool]lbResult{}
+		for _, failing := range []bool{false, true} {
+			sb := e.newSandbox(t, "")
+			args := sb.waitCommand("cmd")
+			args[len(args)-1] += "; exit 3"
+			r := e.start(t, lbInvocation{mode: lbMux, sb: sb, args: args, refuseExit: failing && kind == lbRefusedExit})
+			sb.waitStarted(t, "cmd", r)
+			masters := r.masters(t)
+			if len(masters) != 1 {
+				t.Fatalf("masters %v, want one%s", masters, r.report(t))
+			}
+			ctlDir := lbControlDir(masters[0])
+			stray := filepath.Join(ctlDir, "stray")
+			if failing && kind == lbStrayEntry {
+				if err := os.WriteFile(stray, []byte("x"), 0o600); err != nil {
+					t.Fatalf("plant the stray entry: %v", err)
+				}
+			}
+			sb.release(t)
+			res := r.wait(t)
+			results[failing] = res
+			t.Logf("failing teardown %v: status %d, outcome %s, phase %s", failing, res.code, res.outcome, res.phase)
+			if res.code != 3 || res.outcome != string(reasonCommandExit) || res.stdout != "cmd-done" {
+				t.Errorf("failing teardown %v: status %d/%s, stdout %q; want 3/%s, %q%s", failing,
+					res.code, res.outcome, res.stdout, reasonCommandExit, "cmd-done", r.report(t))
+			}
+			diag := lbRead(filepath.Join(sb.repo, runlog.DirName, runlog.DiagnosticsName))
+			want := map[string]string{lbRefusedExit: "-O exit failed", lbStrayEntry: "remove control directory"}[kind]
+			if !failing {
+				// Control: the same invocation tears down cleanly, so the
+				// failure text below is the staged failure's and nothing else.
+				if strings.Contains(res.stderr, "ssh multiplexing teardown") || !strings.Contains(diag, "clean=true") {
+					t.Errorf("the control run's teardown was not clean:\nstderr:\n%s\ndiagnostics:\n%s", res.stderr, diag)
+				}
+				r.assertTornDown(t)
+				continue
+			}
+			if !strings.Contains(res.stderr, want) {
+				t.Errorf("stderr diagnostics lack the teardown failure %q:\n%s", want, res.stderr)
+			}
+			if !strings.Contains(diag, "ssh multiplexing teardown") || !strings.Contains(diag, "clean=false") {
+				t.Errorf("diagnostics.log does not record the failed teardown:\n%s", diag)
+			}
+			if strings.Contains(res.stdout, want) || strings.Contains(res.stdout, "teardown") {
+				t.Errorf("the teardown failure reached stdout: %q", res.stdout)
+			}
+			if rec, ok := lbLastRecord(t, sb.repo); !ok || rec.CommandExitCode == nil || *rec.CommandExitCode != 3 {
+				t.Errorf("history record %+v does not carry the command's own status", rec)
+			}
+			if kind == lbRefusedExit {
+				// The escalation still stopped the master: nothing remains.
+				r.assertTornDown(t)
+				continue
+			}
+			// The refused removal leaves exactly the directory it would not
+			// delete; every process is gone and both locks are free.
+			for _, token := range []string{r.base, e.cfg} {
+				if pids := sshtest.ProcessesMentioning(t, token); len(pids) != 0 {
+					t.Errorf("processes outlived the client: %v", lbDescribe(pids))
+				}
+			}
+			if !lbExists(stray) {
+				t.Errorf("the stray entry was deleted: removal must refuse what is not the master's socket")
+			}
+			if got := lbEntries(t, r.base); len(got) != 1 || got[0] != filepath.Base(ctlDir) {
+				t.Errorf("control base holds %v, want only the refused directory %s", got, filepath.Base(ctlDir))
+			}
+			sb.assertLocksReleased(t, e)
+		}
+		if a, b := results[false], results[true]; a.code != b.code || a.outcome != b.outcome || a.phase != b.phase || a.stdout != b.stdout {
+			t.Errorf("a failed teardown changed the outcome: clean %+v, failed %+v", a, b)
+		}
+	}
 }
 
 // ── Replacement before the span (EC-037) ──
