@@ -522,9 +522,14 @@ done`
 
 // ResolveUnderRoot returns target's canonical remote path after verifying that
 // both it and root exist and that the resolved target is strictly below the
-// resolved root. It is the remote-filesystem boundary used before an operation
-// such as artifact transfer that could otherwise follow a symlink outside the
-// workspace.
+// resolved root.
+//
+// It has no production caller: since the batched retrieval (spec FR-041),
+// every --pull path resolves through [Client.ResolveManyUnderRoot]. It is kept
+// as the released single-path behavior that ResolveManyUnderRoot's parity
+// tests compare against. Do not wire it back into retrieval: its `$()` capture
+// strips trailing newlines from a canonical name, so a target whose real name
+// ends in a newline can resolve to a different, existing sibling.
 func (c *Client) ResolveUnderRoot(ctx context.Context, root, target string) (string, error) {
 	validated, err := safety.ValidateUnderRoot(root, target)
 	if err != nil {
@@ -570,8 +575,8 @@ func (c *Client) ResolveUnderRoot(ctx context.Context, root, target string) (str
 }
 
 // ArtifactIsDirUnderRoot reports whether a contained, existing artifact is a
-// directory. Pull uses this with ResolveUnderRoot's canonical source when a
-// symlink changes the basename and rsync needs an exact destination name.
+// directory. Like [Client.ResolveUnderRoot] it has no production caller and is
+// kept as the parity reference for ResolveManyUnderRoot's type answer.
 func (c *Client) ArtifactIsDirUnderRoot(ctx context.Context, root, target string) (bool, error) {
 	// Keep the root-relative request: a canonical absolute source may be
 	// lexically outside an aliased root before ResolveUnderRoot resolves it.

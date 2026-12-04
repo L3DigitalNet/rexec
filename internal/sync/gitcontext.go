@@ -605,8 +605,9 @@ func (s *Syncer) PushGitContext(ctx context.Context, gc GitContext, reference st
 // remote.Client.VerifyContainedPath: one round trip that lstats the same
 // component chain and accepts the same missing destination. Two shapes were
 // tried and rejected before that hook existed, and neither may be reintroduced
-// here -- ResolveRemotePath resolves with `realpath -e` and cannot tell the
-// legitimately absent destination above from a symlinked one, and reusing
+// here -- the former ResolveRemotePath hook resolved with `realpath -e` and
+// could not tell the legitimately absent destination above from a symlinked
+// one, and reusing
 // RemoveRemote as a probe makes a broken removal hook fail a materialization
 // that must degrade instead
 // (TestGitContextDegradesSilentlyWithoutTheReference). A nil hook is the
