@@ -884,8 +884,8 @@ func TestCancellationAfterPossibleStartTerminatesTheProcessGroup(t *testing.T) {
 	if err == nil {
 		t.Fatal("a cancelled command reported no diagnostic")
 	}
-	if strings.Contains(p.rsyncCommands(t), "dist") {
-		t.Error("artifacts were pulled after an unknown completion")
+	if got := retrievalTransfers(t, p); len(got) != 0 {
+		t.Errorf("artifacts were pulled after an unknown completion: %q", got)
 	}
 	if pid := readPID(t, pidFile); pid > 0 && processAlive(pid) {
 		t.Errorf("remote process %d survived cancellation; the process group was not terminated", pid)
@@ -977,8 +977,8 @@ func TestPostStartCancellationTerminatesTheDetachedRemoteGroup(t *testing.T) {
 	if err == nil {
 		t.Fatal("a cancelled command reported no diagnostic")
 	}
-	if strings.Contains(p.rsyncCommands(t), "dist") {
-		t.Error("artifacts were pulled after an unknown completion")
+	if got := retrievalTransfers(t, p); len(got) != 0 {
+		t.Errorf("artifacts were pulled after an unknown completion: %q", got)
 	}
 	rec := onlyRecord(t, p)
 	if rec.Outcome != string(reasonCompletionUnknownCancelled) || rec.RemoteExecution != "possibly-started" {
@@ -1253,6 +1253,74 @@ func TestPullEscapeIsRejectedBeforeTransfer(t *testing.T) {
 	}
 	if got := p.rsyncCommands(t); got != "" {
 		t.Errorf("a traversing --pull reached rsync: %q", got)
+	}
+}
+
+// retrievalTransfers returns the logged rsync invocations that retrieved
+// artifacts: those whose destination, the final operand, is local. Pushes and
+// the Git-context materialization both write to HOST:PATH, so the destination
+// tells the directions apart without depending on any artifact name — the
+// shared retrieval transfer names only the canonical root in its argv.
+func retrievalTransfers(t *testing.T, p *inproc) []string {
+	t.Helper()
+	var pulls []string
+	for line := range strings.SplitSeq(strings.TrimSpace(p.rsyncCommands(t)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 0 && !strings.HasPrefix(fields[len(fields)-1], fakeHost+":") {
+			pulls = append(pulls, line)
+		}
+	}
+	return pulls
+}
+
+// PV-T7-001 end to end (spec FR-041): run resolves every --pull path in one
+// batched worker session — never the single-path resolver or type probe — and
+// retrieves the direct paths in one shared rsync plus one per-path transfer
+// per renamed symlink, so retrieval costs two sessions at N = 1, 5, and 25.
+func TestPullBatchedRetrievalSessions(t *testing.T) {
+	for _, tc := range []struct{ direct, aliased int }{{1, 0}, {5, 0}, {25, 0}, {5, 2}} {
+		t.Run(fmt.Sprintf("direct=%d/aliased=%d", tc.direct, tc.aliased), func(t *testing.T) {
+			p := newInproc(t)
+			p.rootConfig(t, "")
+			installFakeWorker(t)
+
+			script := "mkdir -p reports build"
+			args := []string{}
+			for i := range tc.direct {
+				script += fmt.Sprintf("; : > reports/r%02d.txt", i)
+				args = append(args, "--pull", fmt.Sprintf("reports/r%02d.txt", i))
+			}
+			for i := range tc.aliased {
+				script += fmt.Sprintf("; : > build/v%02d.txt; ln -s build/v%02d.txt latest%02d", i, i, i)
+				args = append(args, "--pull", fmt.Sprintf("latest%02d", i))
+			}
+			if code := run(append(args, "--", "sh", "-c", script)); code != 0 {
+				t.Fatalf("exit status = %d, want 0", code)
+			}
+
+			var batched, single int
+			for _, argv := range p.sessionArgvs(t) {
+				switch {
+				case strings.Contains(argv, "rexec-resolve-many"):
+					batched++
+				case strings.Contains(argv, "rexec-resolve "), strings.Contains(argv, "rexec-artifact-type"):
+					single++
+				}
+			}
+			if batched != 1 || single != 0 {
+				t.Errorf("resolution sessions: batched = %d, single-path = %d; want 1 and 0", batched, single)
+			}
+			pulls := retrievalTransfers(t, p)
+			var shared int
+			for _, line := range pulls {
+				if strings.Contains(line, "--files-from=-") {
+					shared++
+				}
+			}
+			if shared != 1 || len(pulls) != 1+tc.aliased {
+				t.Errorf("retrieval transfers = %q; want one shared transfer plus %d per-path", pulls, tc.aliased)
+			}
+		})
 	}
 }
 

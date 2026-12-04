@@ -130,14 +130,37 @@ func (e *UnstableTreeError) Unwrap() error { return ErrUnstableTree }
 // Standard error still streams to the user.
 type RunFunc func(ctx context.Context, c exec.Cmd) (string, int, error)
 
-// ResolveRemotePathFunc resolves one root-relative artifact on the remote host.
+// ResolvedPull is one requested artifact's outcome in a [PullResolution].
 //
-// Implementations must canonicalize both root and candidate on the remote
-// filesystem, reject missing candidates, and return an absolute canonical
-// candidate only when it remains strictly below the canonical root. Pull uses
-// the returned path as rsync's source, so an intermediate symlink can never
-// redirect rsync outside the worktree.
-type ResolveRemotePathFunc func(ctx context.Context, root, relative string) (string, error)
+// Exactly one of Err and Canonical is set. Canonical is the absolute,
+// symlink-free source path strictly below the resolution's Root; IsDir is
+// meaningful only with it. Pull treats Err as that path's own failure and
+// never lets it affect a sibling.
+type ResolvedPull struct {
+	Canonical string
+	IsDir     bool
+	Err       error
+}
+
+// PullResolution is a [ResolveRemotePathsFunc] answer: the canonical root and
+// one record per requested relative path, in request order.
+type PullResolution struct {
+	Root  string
+	Paths []ResolvedPull
+}
+
+// ResolveRemotePathsFunc resolves and classifies every root-relative artifact
+// of one retrieval in a single worker round trip (spec FR-041).
+//
+// Implementations must canonicalize root and each candidate on the remote
+// filesystem, report a missing candidate or one outside the canonical root as
+// that path's own Err, and return a non-nil error only when the batch as a
+// whole failed. Pull fails every path closed on that error and on any answer
+// whose record count, root, or canonical paths break this contract, because
+// the canonical paths become rsync's sources: an intermediate symlink must
+// never redirect a transfer outside the worktree. cmd/rexec adapts
+// remote.Client.ResolveManyUnderRoot to this shape.
+type ResolveRemotePathsFunc func(ctx context.Context, root string, relatives []string) (PullResolution, error)
 
 // Syncer performs one workspace's synchronization against one remote host.
 //
@@ -214,15 +237,11 @@ type Syncer struct {
 	progressOnce    stdsync.Once
 	progressCapable bool
 
-	// ResolveRemotePath securely resolves a hosted artifact before rsync sees
-	// it. Hosted pulls fail closed when this callback is nil. Local-mode pulls
-	// perform the equivalent check directly on the local filesystem.
-	ResolveRemotePath ResolveRemotePathFunc
-
-	// RemoteArtifactIsDir classifies the same root-relative artifact when its
-	// canonical basename differs from the requested destination name. It must
-	// reject missing paths and paths outside root, matching ResolveRemotePath.
-	RemoteArtifactIsDir func(ctx context.Context, root, relative string) (bool, error)
+	// ResolveRemotePaths securely resolves every hosted artifact of one Pull
+	// in one round trip before rsync sees any of them. Hosted pulls fail
+	// closed when this callback is nil. Local-mode pulls perform the
+	// equivalent check directly on the local filesystem.
+	ResolveRemotePaths ResolveRemotePathsFunc
 
 	// RemoveRemote deletes root-relative paths from the mirror, in one round
 	// trip, on behalf of the nested-worktree purge and the divergence recovery
@@ -247,7 +266,7 @@ type Syncer struct {
 	// remote.Client.VerifyContainedPath; it is a separate hook from
 	// RemoveRemote because a probe implemented by removal would make a broken
 	// removal hook fail a materialization that must degrade instead, and
-	// separate from ResolveRemotePath because `realpath -e` cannot tell that
+	// separate from ResolveRemotePaths because `realpath -e` cannot tell that
 	// legitimate absence from an escape.
 	//
 	// Git-context materialization preserves the released nil-hook behavior and

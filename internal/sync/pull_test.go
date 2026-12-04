@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	osexec "os/exec"
 	"path"
@@ -67,17 +68,19 @@ func TestPullRenamedRemoteArtifact(t *testing.T) {
 		t.Run(fmt.Sprintf("directory=%t", directory), func(t *testing.T) {
 			f := &fakeRunner{passes: []pass{{code: 23}}}
 			s, local := newPullSyncer(t, f)
-			s.ResolveRemotePath = func(context.Context, string, string) (string, error) {
-				return "/srv/rexec/wt/versioned", nil
-			}
-			s.RemoteArtifactIsDir = func(_ context.Context, root, relative string) (bool, error) {
-				if root != s.RemoteWorktree || relative != "latest" {
-					t.Fatalf("artifact type inputs = (%q, %q), want worktree and requested relative path", root, relative)
+			s.ResolveRemotePaths = func(_ context.Context, root string, relatives []string) (PullResolution, error) {
+				if root != s.RemoteWorktree || !slices.Equal(relatives, []string{"latest"}) {
+					t.Fatalf("resolution inputs = (%q, %q), want worktree and requested relative path", root, relatives)
 				}
-				return directory, nil
+				return PullResolution{Root: root, Paths: []ResolvedPull{{Canonical: "/srv/rexec/wt/versioned", IsDir: directory}}}, nil
 			}
 			if err := s.Pull(t.Context(), []string{"latest"}, ""); err == nil {
 				t.Fatal("Pull(latest) with partial transfer = nil, want error")
+			}
+			// A renamed path is aliased (D-011): its own per-path transfer, no
+			// shared transfer, and no attribution retry after its failure.
+			if len(f.calls) != 1 {
+				t.Fatalf("rsync invocations = %d, want 1", len(f.calls))
 			}
 			argv := f.calls[0]
 			wantSource, wantDest := "worker:/srv/rexec/wt/versioned", filepath.Join(local, "latest")
@@ -98,11 +101,8 @@ func TestPullRenamedRemoteArtifact(t *testing.T) {
 func TestPullRenamedFileRejectsDirectoryDestination(t *testing.T) {
 	f := &fakeRunner{}
 	s, local := newPullSyncer(t, f)
-	s.ResolveRemotePath = func(context.Context, string, string) (string, error) {
-		return "/srv/rexec/wt/versioned", nil
-	}
-	s.RemoteArtifactIsDir = func(context.Context, string, string) (bool, error) {
-		return false, nil
+	s.ResolveRemotePaths = func(_ context.Context, root string, _ []string) (PullResolution, error) {
+		return PullResolution{Root: root, Paths: []ResolvedPull{{Canonical: "/srv/rexec/wt/versioned"}}}, nil
 	}
 	if err := os.Mkdir(filepath.Join(local, "latest"), 0o700); err != nil {
 		t.Fatal(err)
@@ -149,17 +149,42 @@ func newPullSyncer(t *testing.T, f *fakeRunner) (*Syncer, string) {
 		LocalRoot:      root,
 		RemoteWorktree: "/srv/rexec/wt",
 		Run:            f.run,
-		ResolveRemotePath: func(_ context.Context, remoteRoot, relative string) (string, error) {
-			return path.Join(remoteRoot, relative), nil
+		ResolveRemotePaths: func(_ context.Context, remoteRoot string, relatives []string) (PullResolution, error) {
+			res := PullResolution{Root: remoteRoot}
+			for _, relative := range relatives {
+				res.Paths = append(res.Paths, ResolvedPull{Canonical: path.Join(remoteRoot, relative)})
+			}
+			return res, nil
 		},
 	}, root
+}
+
+// listing records the --files-from list of each transfer the wrapped
+// fakeRunner sees, in call order; a per-path transfer records "".
+type listing struct {
+	*fakeRunner
+	lists []string
+}
+
+func (l *listing) run(ctx context.Context, c exec.Cmd) (string, int, error) {
+	var list []byte
+	if c.Stdin != nil {
+		var err error
+		if list, err = io.ReadAll(c.Stdin); err != nil {
+			return "", -1, err
+		}
+	}
+	l.lists = append(l.lists, string(list))
+	return l.fakeRunner.run(ctx, c)
 }
 
 func TestPullBuildsReverseArgs(t *testing.T) {
 	t.Parallel()
 
 	f := &fakeRunner{passes: []pass{{}}}
+	l := &listing{fakeRunner: f}
 	s, root := newPullSyncer(t, f)
+	s.Run = l.run
 
 	if err := s.Pull(t.Context(), []string{"reports/coverage.xml"}, ""); err != nil {
 		t.Fatalf("Pull: %v", err)
@@ -168,16 +193,16 @@ func TestPullBuildsReverseArgs(t *testing.T) {
 		t.Fatalf("rsync invocations = %d, want 1", len(f.calls))
 	}
 
+	// A direct path rides the shared transfer (D-010): canonical root and
+	// destination root, both trailing-slashed, with the path listed relative
+	// to them, so it lands where the per-path parent pairing put it.
 	argv := f.calls[0]
-	wantSource := "worker:/srv/rexec/wt/reports/coverage.xml"
-	wantDest := filepath.Join(root, "reports") + "/"
-	if got := argv[len(argv)-2]; got != wantSource {
-		t.Errorf("source = %q, want %q", got, wantSource)
+	want := []string{DefaultRsyncPath, "-rlptD", "-s", "--no-implied-dirs", "--from0", "--files-from=-", "--", "worker:/srv/rexec/wt/", root + "/"}
+	if !slices.Equal(argv, want) {
+		t.Errorf("argv = %q, want %q", argv, want)
 	}
-	// The destination is the parent directory, trailing-slashed, so files and
-	// directories behave identically.
-	if got := argv[len(argv)-1]; got != wantDest {
-		t.Errorf("dest = %q, want %q", got, wantDest)
+	if got := l.lists[0]; got != "reports/coverage.xml\x00" {
+		t.Errorf("files-from list = %q, want the requested relative path", got)
 	}
 	if slices.Contains(argv, "--delete") {
 		t.Errorf("pull must not delete: %q", argv)
@@ -204,16 +229,18 @@ func TestPullTrailingSlashIsNormalized(t *testing.T) {
 	t.Parallel()
 
 	f := &fakeRunner{passes: []pass{{}}}
+	l := &listing{fakeRunner: f}
 	s, root := newPullSyncer(t, f)
+	s.Run = l.run
 
 	if err := s.Pull(t.Context(), []string{"dist/"}, ""); err != nil {
 		t.Fatalf("Pull: %v", err)
 	}
 	argv := f.calls[0]
-	// The source must lose its trailing slash (rsync would nest the directory's
-	// contents into the parent instead of the directory itself).
-	if got := argv[len(argv)-2]; got != "worker:/srv/rexec/wt/dist" {
-		t.Errorf("source = %q, want %q", got, "worker:/srv/rexec/wt/dist")
+	// The listed path must lose its trailing slash: it names the directory
+	// itself, which lands at <root>/dist, rather than its contents.
+	if got := l.lists[0]; got != "dist\x00" {
+		t.Errorf("files-from list = %q, want %q", got, "dist\x00")
 	}
 	if got := argv[len(argv)-1]; got != root+"/" {
 		t.Errorf("dest = %q, want %q", got, root+"/")
@@ -248,8 +275,12 @@ func TestPullLocalMode(t *testing.T) {
 	if err := s.Pull(t.Context(), []string{"dist"}, ""); err != nil {
 		t.Fatalf("Pull: %v", err)
 	}
-	if got := f.calls[0][len(f.calls[0])-2]; got != filepath.Join(remote, "dist") {
-		t.Errorf("source = %q, want an unprefixed local path", got)
+	canonicalRemote, err := filepath.EvalSymlinks(remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.calls[0][len(f.calls[0])-2]; got != canonicalRemote+"/" {
+		t.Errorf("source = %q, want the unprefixed local canonical root %q", got, canonicalRemote+"/")
 	}
 }
 
@@ -258,7 +289,7 @@ func TestPullRequiresRemoteResolver(t *testing.T) {
 
 	f := &fakeRunner{}
 	s, _ := newPullSyncer(t, f)
-	s.ResolveRemotePath = nil
+	s.ResolveRemotePaths = nil
 
 	err := s.Pull(t.Context(), []string{"dist"}, "")
 	if err == nil || !strings.Contains(err.Error(), "remote artifact resolver is required") {
@@ -273,19 +304,26 @@ func TestPullUsesCanonicalRemoteSource(t *testing.T) {
 	t.Parallel()
 
 	f := &fakeRunner{passes: []pass{{}}}
+	l := &listing{fakeRunner: f}
 	s, _ := newPullSyncer(t, f)
-	s.ResolveRemotePath = func(_ context.Context, root, relative string) (string, error) {
-		if root != "/srv/rexec/wt" || relative != "reports/result.txt" {
-			t.Fatalf("resolver inputs = (%q, %q)", root, relative)
+	s.Run = l.run
+	s.ResolveRemotePaths = func(_ context.Context, root string, relatives []string) (PullResolution, error) {
+		if root != "/srv/rexec/wt" || !slices.Equal(relatives, []string{"reports/result.txt"}) {
+			t.Fatalf("resolver inputs = (%q, %q)", root, relatives)
 		}
-		return "/canonical/rexec/wt/reports/result.txt", nil
+		return PullResolution{Root: "/canonical/rexec/wt", Paths: []ResolvedPull{{Canonical: "/canonical/rexec/wt/reports/result.txt"}}}, nil
 	}
 
 	if err := s.Pull(t.Context(), []string{"reports/result.txt"}, ""); err != nil {
 		t.Fatalf("Pull: %v", err)
 	}
-	if got := f.calls[0][len(f.calls[0])-2]; got != "worker:/canonical/rexec/wt/reports/result.txt" {
-		t.Errorf("source = %q, want canonical remote source", got)
+	// The source is the canonical root the resolver reported, never the
+	// configured worktree spelling, with the path listed relative to it.
+	if got := f.calls[0][len(f.calls[0])-2]; got != "worker:/canonical/rexec/wt/" {
+		t.Errorf("source = %q, want canonical remote root", got)
+	}
+	if got := l.lists[0]; got != "reports/result.txt\x00" {
+		t.Errorf("files-from list = %q, want the canonical relative path", got)
 	}
 }
 
@@ -294,8 +332,8 @@ func TestPullRejectsRemoteResolverFailure(t *testing.T) {
 
 	f := &fakeRunner{}
 	s, _ := newPullSyncer(t, f)
-	s.ResolveRemotePath = func(context.Context, string, string) (string, error) {
-		return "", fmt.Errorf("candidate escaped: %w", safety.ErrEscapesRoot)
+	s.ResolveRemotePaths = func(_ context.Context, root string, _ []string) (PullResolution, error) {
+		return PullResolution{Root: root, Paths: []ResolvedPull{{Err: fmt.Errorf("candidate escaped: %w", safety.ErrEscapesRoot)}}}, nil
 	}
 
 	err := s.Pull(t.Context(), []string{"linked/secret"}, "")
@@ -377,15 +415,17 @@ func TestPullRejectsUnsafePaths(t *testing.T) {
 func TestPullReportsAllFailures(t *testing.T) {
 	t.Parallel()
 
-	f := &fakeRunner{passes: []pass{{code: 23}, {}, {code: 3}}}
+	// The shared transfer fails, so the attribution pass retries each of its
+	// paths once and only those retries decide each path's outcome.
+	f := &fakeRunner{passes: []pass{{code: 23}, {code: 23}, {}, {code: 3}}}
 	s, _ := newPullSyncer(t, f)
 
 	err := s.Pull(t.Context(), []string{"first", "second", "third"}, "")
 	if err == nil {
 		t.Fatal("Pull = nil error, want failures")
 	}
-	if len(f.calls) != 3 {
-		t.Errorf("rsync invocations = %d, want 3 (all paths attempted)", len(f.calls))
+	if len(f.calls) != 4 {
+		t.Errorf("rsync invocations = %d, want 4 (shared transfer, then every path attempted once)", len(f.calls))
 	}
 
 	msg := err.Error()
@@ -411,7 +451,7 @@ func TestPullTreatsPartialTransferAsFailure(t *testing.T) {
 	t.Parallel()
 
 	for _, code := range []int{exitPartialTransfer, exitVanishedSource} {
-		f := &fakeRunner{passes: []pass{{code: code}}}
+		f := &fakeRunner{passes: []pass{{code: code}, {code: code}}}
 		s, _ := newPullSyncer(t, f)
 		if err := s.Pull(t.Context(), []string{"dist"}, ""); err == nil {
 			t.Errorf("exit %d: Pull = nil error, want failure", code)
@@ -423,7 +463,7 @@ func TestPullStartFailure(t *testing.T) {
 	t.Parallel()
 
 	startErr := &exec.StartError{Argv: []string{"rsync"}, Err: errors.New("not found")}
-	f := &fakeRunner{passes: []pass{{code: exec.ExitStartFailure, err: startErr}}}
+	f := &fakeRunner{passes: []pass{{code: exec.ExitStartFailure, err: startErr}, {code: exec.ExitStartFailure, err: startErr}}}
 	s, _ := newPullSyncer(t, f)
 
 	if err := s.Pull(t.Context(), []string{"dist"}, ""); !exec.IsStartFailure(err) {

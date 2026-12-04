@@ -2192,8 +2192,7 @@ func (rc *runContext) newSyncer(worktree string) (*sync.Syncer, error) {
 	if err != nil {
 		return nil, err
 	}
-	syncer.ResolveRemotePath = rc.client.ResolveUnderRoot
-	syncer.RemoteArtifactIsDir = rc.client.ArtifactIsDirUnderRoot
+	syncer.ResolveRemotePaths = pullResolver(rc.client)
 	syncer.RemoveRemote = rc.client.RemoveManyUnderRoot
 	syncer.VerifyRemotePath = rc.client.VerifyContainedPath
 	syncer.Stderr = os.Stderr
@@ -2210,6 +2209,30 @@ func (rc *runContext) newSyncer(worktree string) (*sync.Syncer, error) {
 		}
 	}
 	return syncer, nil
+}
+
+// pullResolver adapts remote.Client.ResolveManyUnderRoot to the Syncer's
+// batched resolution hook, so every `--pull` path of one retrieval is
+// resolved and classified in a single worker session (spec FR-041). The
+// single-path ResolveUnderRoot and ArtifactIsDirUnderRoot are deliberately
+// not wired: they cost one or two sessions per path, and ResolveUnderRoot's
+// `$()` capture strips a trailing newline from a canonical name.
+//
+// The record shapes correspond one to one; internal/sync re-checks the
+// answer's framing (count, root, containment) itself rather than trusting
+// this adapter or the worker.
+func pullResolver(client *remote.Client) sync.ResolveRemotePathsFunc {
+	return func(ctx context.Context, root string, relatives []string) (sync.PullResolution, error) {
+		resolved, err := client.ResolveManyUnderRoot(ctx, root, relatives)
+		if err != nil {
+			return sync.PullResolution{}, err
+		}
+		out := sync.PullResolution{Root: resolved.Root, Paths: make([]sync.ResolvedPull, len(resolved.Paths))}
+		for i, record := range resolved.Paths {
+			out.Paths[i] = sync.ResolvedPull{Canonical: record.Canonical, IsDir: record.IsDir, Err: record.Err}
+		}
+		return out, nil
+	}
 }
 
 // logNestedWorktrees reports the linked worktrees rexec withholds from the

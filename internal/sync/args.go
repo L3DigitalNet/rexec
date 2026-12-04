@@ -127,3 +127,27 @@ func BuildPullArgs(rsyncPath, source, dest string, remoteShell []string) []strin
 	}
 	return append(argv, "--", source, dest)
 }
+
+// BuildSharedPullArgs returns the argv of FR-041's shared retrieval transfer:
+// every direct pull path in one rsync, named relative to the canonical root by
+// a NUL-separated list rsync reads from standard input (plan D-010,
+// contract pull-batch-argv-v1).
+//
+// source is the remote canonical root and dest the local destination root,
+// both trailing-slashed. --files-from implies --relative, so each listed path
+// lands at the same path under dest — exactly where the per-path parent
+// pairing of [BuildPullArgs] puts it, provided the listed relative path is
+// both the requested and the canonical one; Pull guarantees that by routing
+// every other path to the per-path form. --no-implied-dirs stops --relative
+// from also sending each listed path's ancestors, which would otherwise stamp
+// the remote ancestors' modes and times onto pre-existing local directories
+// the per-path transfer never touched. --from0 makes the list immune to any
+// byte a path may contain other than NUL, which validation already rejects.
+// As with every pull, --delete is absent: the local tree is authoritative.
+func BuildSharedPullArgs(rsyncPath, source, dest string, remoteShell []string) []string {
+	argv := []string{rsyncPath, modeFlags, secludedArgs}
+	if rsh := remoteShellArg(remoteShell); rsh != "" {
+		argv = append(argv, "--rsh="+rsh)
+	}
+	return append(argv, "--no-implied-dirs", "--from0", "--files-from=-", "--", source, dest)
+}
