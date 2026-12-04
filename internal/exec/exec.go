@@ -20,6 +20,7 @@ import (
 	"io"
 	"os"
 	osexec "os/exec"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -42,6 +43,12 @@ const ExitUnknown = -1
 // Linux owns group escalation and output draining separately; other platforms
 // retain os/exec's WaitDelay cancellation behavior.
 const terminateGrace = 2 * time.Second
+
+// TerminateGrace is the termination grace exported for callers that must stage
+// their own shutdown against the same bound this package's cancellation uses
+// (the multiplexing master's teardown waits this long after asking it to exit,
+// before cancelling and so escalating through the grace again).
+const TerminateGrace = terminateGrace
 
 // Cmd describes a single external command invocation.
 //
@@ -253,13 +260,66 @@ func Start(ctx context.Context, c Cmd) (Process, error) {
 	}
 
 	exit := make(chan Result, 1)
-	go func() {
-		waitErr := waitCommand(ctx, cmd, cancellationSent, streams)
-		code, err := interpretResult(c, waitErr, cancellationSent.Load(), ctx.Err())
-		exit <- Result{Code: code, Err: err}
-		close(exit)
-	}()
+	go c.deliver(ctx, cmd, cancellationSent, streams, exit)
 	return &process{exit: exit}, nil
+}
+
+// StartDetached is Start for a child that must not outlive this process: it
+// starts the child as the leader of a new session (no controlling terminal,
+// its own process group) and, on Linux, with SIGTERM as its parent-death
+// signal, so the kernel terminates it even when this process dies by SIGKILL
+// and no cleanup code runs (spec FR-038, D-021; plan D-004). Every other part
+// of Start's contract is unchanged: a start failure is StartDetached's error
+// and never a Result, ctx bounds the child's whole lifetime, and cancellation
+// signals the child's process group (here, its session's group) with SIGTERM
+// and escalates to SIGKILL after the termination grace.
+//
+// The child gets no terminal: a Stdin that is the caller's terminal is passed
+// as a plain descriptor, but the child cannot be in its foreground group.
+// Other platforms start the child in a new session without a parent-death
+// signal; Linux is the only supported runtime (NFR-005).
+func StartDetached(ctx context.Context, c Cmd) (Process, error) {
+	started := make(chan error, 1)
+	exit := make(chan Result, 1)
+	go func() {
+		// Linux sends the parent-death signal when the *thread* that forked
+		// the child exits, not when the process does (prctl(2),
+		// PR_SET_PDEATHSIG). The Go runtime retires idle threads and moves
+		// goroutines between them freely, so forking from an unlocked
+		// goroutine would let an ordinary runtime thread exit SIGTERM a
+		// perfectly healthy child mid-invocation. Locking pins the fork to a
+		// thread this goroutine owns, and the goroutine then blocks in
+		// deliver until the child is reaped, so the thread provably outlives
+		// the child. The lock is deliberately never released: when the
+		// goroutine returns the runtime destroys the thread, which is
+		// harmless once the child is reaped, and it can never be handed back
+		// to the scheduler while a child is bound to it.
+		runtime.LockOSThread()
+		cmd, cancellationSent, streams, err := c.command(ctx)
+		if err != nil {
+			started <- err
+			return
+		}
+		setNewSession(cmd)
+		if err := cmd.Start(); err != nil {
+			started <- &StartError{Argv: c.operationArgv(), Err: err}
+			return
+		}
+		started <- nil
+		c.deliver(ctx, cmd, cancellationSent, streams, exit)
+	}()
+	if err := <-started; err != nil {
+		return nil, err
+	}
+	return &process{exit: exit}, nil
+}
+
+// deliver waits for a started child and publishes its single Result on exit.
+func (c Cmd) deliver(ctx context.Context, cmd *osexec.Cmd, cancellationSent *atomic.Bool, streams []outputStream, exit chan<- Result) {
+	waitErr := waitCommand(ctx, cmd, cancellationSent, streams)
+	code, err := interpretResult(c, waitErr, cancellationSent.Load(), ctx.Err())
+	exit <- Result{Code: code, Err: err}
+	close(exit)
 }
 
 type process struct{ exit chan Result }

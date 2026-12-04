@@ -16,6 +16,10 @@ func foregroundTerminal(_ io.Reader) bool { return false }
 // cancellation there reaches only the direct child.
 func setProcessGroup(_ *osexec.Cmd, _ bool) {}
 
+// setNewSession is a no-op without POSIX sessions: StartDetached there starts
+// an ordinary child with neither a new session nor a parent-death signal.
+func setNewSession(_ *osexec.Cmd) {}
+
 // terminate kills the cancelled child. Without process groups there is no
 // portable way to reach its descendants.
 func terminate(cmd *osexec.Cmd) error {

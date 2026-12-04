@@ -189,8 +189,16 @@ func discardDrains(drained <-chan error, remaining int) {
 	}
 }
 
+// setParentDeathSignal arms SIGTERM as the child's parent-death signal. It
+// lives in this Linux-only file because SysProcAttr.Pdeathsig does not exist
+// on Darwin, where process_unix.go also compiles. The signal follows the
+// forking thread's exit, which StartDetached's locked thread accounts for.
+func setParentDeathSignal(attr *syscall.SysProcAttr) {
+	attr.Pdeathsig = syscall.SIGTERM
+}
+
 func killCommand(cmd *osexec.Cmd) error {
-	if cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid {
+	if leadsProcessGroup(cmd) {
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	return cmd.Process.Kill()

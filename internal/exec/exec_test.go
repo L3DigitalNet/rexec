@@ -3,8 +3,12 @@ package exec_test
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -613,5 +617,216 @@ func TestStartCancellationKillsTheChild(t *testing.T) {
 		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("cancelled child was never reaped")
+	}
+}
+
+// detachedHelperEnv selects TestDetachedHelperProcess's role when this test
+// binary is re-executed as the helper parent; unset, that test is a no-op.
+const detachedHelperEnv = "REXEC_DETACHED_HELPER"
+
+// detachedChildScript publishes its pid, records SIGTERM in its marker file
+// before exiting, and otherwise lives until killed. The short sleep bounds how
+// long a pending trap waits behind the foreground child.
+const detachedChildScript = `trap 'echo TERM > "$2"; exit 0' TERM; echo $$ > "$1"; while :; do sleep 0.05; done`
+
+// TestDetachedHelperProcess is not a test of its own: re-executed with
+// detachedHelperEnv set, it is the parent whose SIGKILL the parent-death cases
+// observe. It starts one child with or without the detached option, then
+// blocks until it is killed.
+func TestDetachedHelperProcess(t *testing.T) {
+	mode := os.Getenv(detachedHelperEnv)
+	if mode == "" {
+		return
+	}
+	pidFile, marker := os.Getenv("REXEC_DETACHED_PID"), os.Getenv("REXEC_DETACHED_MARKER")
+	c := exec.Cmd{Argv: []string{"sh", "-c", detachedChildScript, "child", pidFile, marker}, Stdout: io.Discard, Stderr: io.Discard}
+	start := exec.Start
+	if mode == "detached" {
+		start = exec.StartDetached
+	}
+	if _, err := start(context.Background(), c); err != nil {
+		t.Fatalf("start(%s) = %v", mode, err)
+	}
+	time.Sleep(time.Hour)
+}
+
+// procStat returns a live pid's session id from /proc, or ok=false once the
+// pid is gone or only a zombie remains.
+func procStat(t *testing.T, pid int) (sid int, ok bool) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+		return 0, false
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fields after the parenthesized command: state ppid pgrp session ...
+	fields := strings.Fields(string(data)[strings.LastIndexByte(string(data), ')')+1:])
+	if fields[0] == "Z" {
+		return 0, false
+	}
+	sid, err = strconv.Atoi(fields[3])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sid, true
+}
+
+func readPID(t *testing.T, path string) int {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		data, err := os.ReadFile(path) // #nosec G304 -- pid file in this test's private temporary directory.
+		if err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil {
+				return pid
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("no pid published at %s", path)
+	return 0
+}
+
+// runDetachedHelper re-executes this test binary as a helper parent that
+// starts one child in the given mode, waits for the child's pid, SIGKILLs the
+// parent, and returns the child's pid, its session id read while the parent
+// still lived, and the child's SIGTERM marker path.
+func runDetachedHelper(t *testing.T, mode string) (pid, sid int, marker string) {
+	t.Helper()
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "pid")
+	marker = filepath.Join(dir, "term")
+	helper := osexec.Command(os.Args[0], "-test.run=^TestDetachedHelperProcess$", "-test.count=1") // #nosec G204,G702 -- re-executes this test binary with fixed flags; no caller input reaches the argv.
+	helper.Env = append(os.Environ(), detachedHelperEnv+"="+mode, "REXEC_DETACHED_PID="+pidFile, "REXEC_DETACHED_MARKER="+marker)
+	if err := helper.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid = readPID(t, pidFile)
+	t.Cleanup(func() {
+		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			t.Error(err)
+		}
+	})
+	sid, ok := procStat(t, pid)
+	if !ok {
+		t.Fatalf("child %d exited before its parent was killed", pid)
+	}
+	if err := helper.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if err := helper.Wait(); err == nil {
+		t.Fatal("helper parent exited cleanly; want death by SIGKILL")
+	}
+	return pid, sid, marker
+}
+
+// FR-038/D-004: a detached child leads a new session and is sent SIGTERM when
+// its parent process dies, SIGKILL included, so a master cannot outlive rexec.
+func TestDetachedChildGetsSIGTERMWhenItsParentIsKilled(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the parent-death signal is Linux-only")
+	}
+	pid, sid, marker := runDetachedHelper(t, "detached")
+	if sid != pid {
+		t.Errorf("child %d session id = %d, want a new session it leads", pid, sid)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, alive := procStat(t, pid); !alive {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("detached child %d outlived its killed parent by 5s", pid)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if data, err := os.ReadFile(marker); err != nil || strings.TrimSpace(string(data)) != "TERM" { // #nosec G304 -- marker in this test's private directory.
+		t.Errorf("child marker = (%q, %v), want TERM delivered", data, err)
+	}
+}
+
+// Negative control: the same child started without the detached option stays
+// in its parent's session and survives the parent's SIGKILL, so the positive
+// case above is proven by the option and not by the harness.
+func TestDetachedNegativeControlPlainChildSurvivesParentDeath(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the parent-death signal is Linux-only")
+	}
+	pid, sid, marker := runDetachedHelper(t, "plain")
+	if sid == pid {
+		t.Errorf("plain child %d leads its own session; want the parent's", pid)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if _, alive := procStat(t, pid); !alive {
+		t.Fatalf("plain child %d died with its parent", pid)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("plain child received SIGTERM (marker stat = %v)", err)
+	}
+}
+
+// R-002: Linux sends the parent-death signal when the creating thread exits,
+// not the process. A caller whose own goroutine is locked to a thread that then
+// dies must not take the child with it, so StartDetached must fork from a
+// thread of its own that lives as long as the child.
+func TestDetachedChildOutlivesTheCallingThread(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the parent-death signal is Linux-only")
+	}
+	dir := t.TempDir()
+	pidFile, marker := filepath.Join(dir, "pid"), filepath.Join(dir, "term")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	type started struct {
+		proc exec.Process
+		err  error
+	}
+	got := make(chan started, 1)
+	go func() {
+		// Returning while locked terminates this OS thread, which is the
+		// thread-exit event the parent-death signal would follow.
+		runtime.LockOSThread()
+		proc, err := exec.StartDetached(ctx, exec.Cmd{Argv: []string{"sh", "-c", detachedChildScript, "child", pidFile, marker}, Stdout: io.Discard, Stderr: io.Discard})
+		got <- started{proc, err}
+	}()
+	s := <-got
+	if s.err != nil {
+		t.Fatalf("StartDetached() = %v", s.err)
+	}
+	pid := readPID(t, pidFile)
+	select {
+	case res := <-s.proc.Exit():
+		t.Fatalf("detached child %d exited after its caller's thread died: %+v", pid, res)
+	case <-time.After(500 * time.Millisecond):
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("detached child received SIGTERM from its caller's thread exit (marker stat = %v)", err)
+	}
+
+	cancel()
+	select {
+	case res := <-s.proc.Exit():
+		if !exec.IsCancel(res.Err) {
+			t.Errorf("Exit() after cancel = %+v, want a cancellation", res)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("cancelled detached child was never reaped")
+	}
+}
+
+// The start-failure contract holds for the detached path too: an unstartable
+// child is StartDetached's error, never a Result.
+func TestDetachedStartFailureIsNotAResult(t *testing.T) {
+	t.Parallel()
+
+	proc, err := exec.StartDetached(context.Background(), exec.Cmd{
+		Argv: []string{"sh", "-c", "true"},
+		Dir:  "/rexec-no-such-directory-9f3a",
+	})
+	if !exec.IsStartFailure(err) || proc != nil {
+		t.Fatalf("StartDetached() = (%v, %v), want a start failure and no process", proc, err)
 	}
 }
