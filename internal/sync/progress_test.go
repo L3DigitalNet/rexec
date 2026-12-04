@@ -91,6 +91,16 @@ func TestProgressStreamsLocalRsync(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// dest is created before the files are written into source, so the two roots'
+	// mtimes differ whenever those writes cross a second boundary, and rsync then
+	// itemizes "./" as a fourth change. Matching them keeps the count about files.
+	info, err := os.Stat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(dest, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	var events []ProgressEvent
