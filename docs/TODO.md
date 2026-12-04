@@ -32,6 +32,12 @@ Recommendations 1-5, 7, 8 (version-alias and history reader), 9-12, plus follow-
 - `TestContainmentBoundsARegularFileSwappedForAFifoAfterTheLstat` flaked twice (holder status -1, not 71) under `make go-check`; it passes alone.
   - Suspected cause: the probe `timeout` and the ALRM watchdog share one deadline, so a late ALRM can arrive after `trap - ALRM`.
 
+### From the 2026-12-04 session
+
+- GitHub #25: implement per-invocation SSH multiplexing (private 0700 control dir, torn down at exit; no shared master) and batched pull.
+  - Evidence is in issuecomment-7401826077; git-context session collapsing is out of scope.
+- Re-copy the laptop `v0.9.0-67-grev-110` install to the build host's `/usr/local/bin/rexec` per OPS-004; it still runs `v0.9.0-63-grev-339`.
+
 ### External follow-through
 
 - VS Code Project Manager entry repointed to `/home/dev/projects/rexec`.
@@ -41,4 +47,3 @@ Recommendations 1-5, 7, 8 (version-alias and history reader), 9-12, plus follow-
 
 - Deduplicate the pytest-form tables in `internal/parallel` and `cmd/rexec/policy.go` into one exported decision (design; parity is proven; #13).
 - Read `/etc/os-release` once per provisioning command rather than in `DetectOS`, `Provider.Detect`, and the `doctor` OS check (design; #12).
-- Adopt `errors.AsType` across the thirty `errors.As` sites once the pinned `golangci-lint` bundles an x/tools that can verify it.
