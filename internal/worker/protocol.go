@@ -591,6 +591,15 @@ if [ "$installer" = uv ]; then
   export PATH UV_PYTHON UV_PYTHON_DOWNLOADS
 fi
 export MISE_LOG_LEVEL MISE_YES MISE_DATA_DIR MISE_CACHE_DIR MISE_CONFIG_FILE
+if [ "$key" = rust ]; then
+  # mise's rust backend installs through rustup into CARGO_HOME and RUSTUP_HOME,
+  # which otherwise default to the worker user's ~/.cargo and ~/.rustup: the
+  # install would land outside $data and fail containment (issue #26).
+  # RUSTUP_TOOLCHAIN is cleared so an inherited override cannot redirect it.
+  CARGO_HOME="$data/cargo" RUSTUP_HOME="$data/rustup"
+  export CARGO_HOME RUSTUP_HOME
+  unset RUSTUP_TOOLCHAIN
+fi
 run_phase_io "$work/install.out" "$work/install.err" /dev/null mise install --yes; rc=$?
 
 emit_evidence
@@ -611,6 +620,27 @@ case "$resolved" in
   "$data"/*) resolved_rel=${resolved#"$data"/} ;;
   *) fail install_failed 4 ;;
 esac
+if [ "$key" = rust ]; then
+  # mise reports $CARGO_HOME/bin, which holds only rustup proxies. At run time
+  # those consult RUSTUP_HOME and rust-toolchain.toml, which activation does not
+  # carry, so they would fall back to the worker's own ~/.rustup. Publishing the
+  # one installed toolchain directory instead puts the real binaries on PATH;
+  # rustc derives its sysroot from its own location, so the tree stays valid
+  # after the move to the immutable identity.
+  toolchain=
+  for candidate in "$data/rustup/toolchains/$ver"-*; do
+    [ -d "$candidate/bin" ] || continue
+    [ -z "$toolchain" ] || fail install_failed 4
+    toolchain=$candidate
+  done
+  [ -n "$toolchain" ] || fail install_failed 4
+  capture_phase sh -c 'cd -P -- "$1" 2>/dev/null && pwd -P' rexec-resolve "$toolchain" || fail install_failed 4
+  resolved=$captured
+  case "$resolved" in
+    "$data"/*) resolved_rel=${resolved#"$data"/} ;;
+    *) fail install_failed 4 ;;
+  esac
+fi
 if [ "$installer" = uv ]; then
   run_phase_io "$work/launcher.out" /dev/null /dev/null env REXEC_GIT_WHERE="$where" REXEC_GIT_PACKAGE="$package" REXEC_GIT_PACKAGE_VERSION="$package_version" \
     REXEC_GIT_EXECUTABLE="$executable" REXEC_GIT_SOURCE="$source_url" REXEC_GIT_COMMIT="$ver" \

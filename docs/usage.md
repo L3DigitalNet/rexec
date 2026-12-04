@@ -169,6 +169,8 @@ Each backend may claim only the integrity it demonstrates:
 
 A backend that runs under a core runtime requires that runtime to be declared too: `npm` under `node`, `pipx` under `python`, `gem` under `ruby`, `cargo` under `rust`, and Go modules under `go`.
 
+The `rust` core tool installs its own rustup homes inside the tool store and activates the declared toolchain's `rustc` and `cargo` directly, not rustup proxies. A repository `rust-toolchain.toml` and `+toolchain` overrides therefore do not apply. Cargo's registry and build caches stay in the worker user's own `CARGO_HOME`.
+
 A pipx Git source is a separate form. Its key is a credential-free HTTPS `.git` URL prefixed with `git+`; its `version` is the full lowercase 40-hex commit; and `package`, `package_version`, and `executable` name what the installed distribution must prove. It requires exact `python` and uv declarations. Choose one uv backend: `github:astral-sh/uv` with a checksum, or `aqua:astral-sh/uv` with native verification. rexec installs this form with uv, records `git_commit_observed` after validating installed metadata, PEP 610 source/commit, entry point, venv interpreter, and launcher hash, and repeats that validation before warm reuse. This evidence observes the installed commit; it is not a dependency lock.
 
 The pipx example uses a fictional package. Replace its URL, commit, package metadata and executable with values for your own tool. Check the uv checksum against the artifact for your worker.

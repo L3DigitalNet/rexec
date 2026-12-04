@@ -796,6 +796,10 @@ QUALIFIED BACKENDS
   under node, pipx under python, gem under ruby, cargo under rust and go modules under go.
   Declaration order in the file is not significant.
 
+  The rust core tool activates the declared toolchain's own rustc and cargo, not
+  rustup proxies, so a repository rust-toolchain.toml and "+toolchain" overrides
+  do not apply; cargo's registry stays in the worker user's CARGO_HOME.
+
     [tools."aqua:cli/cli"]
     version = "2.62.0"
     verify = "cosign"

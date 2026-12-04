@@ -211,6 +211,42 @@ func testArchiveContributionSurvivesTransactionCleanup(t *testing.T, linkMode st
 	}
 }
 
+// Issue #26: the core rust tool must install inside the identity and activate
+// the real toolchain binaries, not rustup proxies that would consult the worker
+// user's own ~/.rustup at run time.
+func TestCoreRustPublishesContainedToolchain(t *testing.T) {
+	w := newFakeWorker(t)
+	c := w.converger()
+	req := newRequest(t, w, coreTool("rust", "1.96.0"))
+
+	result, err := c.Converge(t.Context(), req)
+	if err != nil {
+		t.Fatalf("Converge() error = %v, want nil", err)
+	}
+	entry := result.Entries[0]
+	if entry.Status != StatusInstalled || entry.BinPath == "" {
+		t.Fatalf("entry = %+v, want installed with a bin path", entry)
+	}
+	resolved, err := filepath.EvalSymlinks(entry.InstallPath)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q) error = %v, want nil", entry.InstallPath, err)
+	}
+	want := filepath.Join(w.toolPath(req.Identities[0]), "rustup", "toolchains", "1.96.0-x86_64-unknown-linux-gnu")
+	if resolved != want {
+		t.Fatalf("contribution resolves to %q, want toolchain %q", resolved, want)
+	}
+	out, err := osexec.Command(filepath.Join(entry.BinPath, "rustc")).Output() // #nosec G204 -- the fixture-written toolchain binary under the test worker root.
+	if err != nil {
+		t.Fatalf("run activated rustc: %v", err)
+	}
+	if got := strings.TrimSpace(string(out)); got != "rustc 1.96.0" {
+		t.Fatalf("activated rustc printed %q, want the toolchain binary, not a rustup proxy", got)
+	}
+	if _, err := os.Stat(filepath.Join(w.root, "home")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Stat(default rustup homes) error = %v, want not-exist: the install escaped the identity", err)
+	}
+}
+
 // Declaration bytes must survive the whole protocol as data: through TOML
 // generation, argv, the shell, and the base64 install-path response.
 func TestConvergeRoundTripsSpecialCharacters(t *testing.T) {

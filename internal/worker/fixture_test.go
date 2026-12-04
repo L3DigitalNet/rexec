@@ -141,6 +141,23 @@ case "${1:-}" in
     version=${spec##*@}
     if [ -n "$FAKE_WHERE_ESCAPE" ]; then printf '%s\n' "$FAKE_WHERE_ESCAPE"; exit 0; fi
     dir="$MISE_DATA_DIR/installs/$name/$version"
+    if [ "$name" = rust ]; then
+      # The observed mise 2026.8.3 rust layout: rustup homes default outside the
+      # data dir, the install entry is an absolute link to $CARGO_HOME/bin
+      # holding proxies, and the real binaries sit in a triple-suffixed
+      # toolchain directory.
+      home="$(dirname "$0")/../home"
+      cargo="${CARGO_HOME:-$home/.cargo}"
+      rustup="${RUSTUP_HOME:-$home/.rustup}"
+      toolchain="$rustup/toolchains/$version-x86_64-unknown-linux-gnu"
+      mkdir -p "$cargo/bin" "$toolchain/bin" "$(dirname "$dir")"
+      printf '#!/bin/sh\necho rustup-proxy\n' > "$cargo/bin/rustc"
+      printf '#!/bin/sh\necho rustc %s\n' "$version" > "$toolchain/bin/rustc"
+      chmod +x "$cargo/bin/rustc" "$toolchain/bin/rustc"
+      ln -s "$cargo/bin" "$dir"
+      printf '%s\n' "$dir"
+      exit 0
+    fi
     if [ "$FAKE_ARCHIVE_LINK" -ne 0 ]; then
       archive="$MISE_DATA_DIR/http-tarballs/$name-$version"
       mkdir -p "$archive/bin" "$(dirname "$dir")"
