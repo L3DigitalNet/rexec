@@ -36,7 +36,7 @@ Recommendations 1-5, 7, 8 (version-alias and history reader), 9-12, plus follow-
 
 - GitHub #25: implement per-invocation SSH multiplexing (private 0700 control dir, torn down at exit; no shared master) and batched pull.
   - Evidence is in issuecomment-7401826077; git-context session collapsing is out of scope.
-  - Execute `docs/plans/2026-12-04-rexec-issue-25-transport.md` from T1; owner answers OQ-006, OQ-007 and A-006 first.
+  - Execute `docs/plans/2026-12-04-rexec-issue-25-transport.md` from T1; OQ-006 and OQ-007 were answered at spec revision 0.16.
 - Re-copy the laptop `v0.9.0-67-grev-110` install to the build host's `/usr/local/bin/rexec` per OPS-004; it still runs `v0.9.0-63-grev-339`.
 
 ### External follow-through

@@ -7,7 +7,7 @@ revision: 1
 revises_revision: 0
 revision_reason: 'initial plan'
 pause_reason: ''
-source: 'spec:docs/specs/rexec-tool.md revision 0.15 (SPEC-IUFN), GitHub #25 transport correction'
+source: 'spec:docs/specs/rexec-tool.md revision 0.16 (SPEC-IUFN), GitHub #25 transport correction'
 spec_ref: 'docs/specs/rexec-tool.md'
 created: 2026-12-04
 updated: 2026-12-04
@@ -21,7 +21,7 @@ owners:
 
 ## 1. Objective
 
-Deliver the GitHub #25 transport correction specified by SPEC-IUFN revision 0.15: FR-038 through FR-041, NFR-007, ERR-014, and IR-004's multiplexing clause. Today every remote step of a run or `sync` opens a fresh, sequential SSH connection, and every `--pull` path costs a resolution session plus an rsync (four sessions when a symlink renames it). The 2026-12-04 profile attributes the control-plane cost of small workloads to that connection setup: 41.3 s for a zero-pull repeat run and about 3.6 s per pulled path at 134–210 ms RTT.
+Deliver the GitHub #25 transport correction specified by SPEC-IUFN revision 0.16: FR-038 through FR-041, NFR-007, ERR-014, and IR-004's multiplexing clause. Today every remote step of a run or `sync` opens a fresh, sequential SSH connection, and every `--pull` path costs a resolution session plus an rsync (four sessions when a symlink renames it). The 2026-12-04 profile attributes the control-plane cost of small workloads to that connection setup: 41.3 s for a zero-pull repeat run and about 3.6 s per pulled path at 134–210 ms RTT.
 
 After this plan, each run and `sync` invocation owns one OpenSSH multiplexing master in a private control directory, routes every worker session through it with no direct fallback, and tears it down on every exit path; and an explicit retrieval resolves all requested paths in one round trip and transfers every direct path in one rsync. No worker contract, configuration key, schema, exit status, reason token, or record format changes.
 
@@ -31,7 +31,7 @@ The principal invariant is that **multiplexing and batching change cost, never m
 
 | Source | Source Role | Authority / Use | Version / Date | Affected Plan Surface |
 | --- | --- | --- | --- | --- |
-| `spec:docs/specs/rexec-tool.md` | normative | FR-038, FR-039, FR-040, FR-041, NFR-007, IR-004, ERR-014, D-021 through D-024, EC-034 through EC-044, A-005 through A-008, NG-010, WH-005, WH-006, OQ-006, OQ-007, §8.5, §10.4, §12.2, §12.3, §13.5, §17.1 GitHub #25 items, §17.3, §18.3, §18.5 receipt method, §18.7 deliverables; and as preserved behavior FR-010 through FR-013, FR-031, FR-037, NFR-002, IR-005, ERR-002, ERR-006 through ERR-009, ERR-012, ERR-013, DEV-003 | revision 0.15, 2026-12-04 | §§1–13, every task |
+| `spec:docs/specs/rexec-tool.md` | normative | FR-038, FR-039, FR-040, FR-041, NFR-007, IR-004, ERR-014, D-021 through D-024, EC-034 through EC-044, A-005 through A-008, NG-010, WH-005, WH-006, OQ-006, OQ-007, §8.5, §10.4, §12.2, §12.3, §13.5, §17.1 GitHub #25 items, §17.3, §18.3, §18.5 receipt method, §18.7 deliverables; and as preserved behavior FR-010 through FR-013, FR-031, FR-037, NFR-002, IR-005, ERR-002, ERR-006 through ERR-009, ERR-012, ERR-013, DEV-003 | revision 0.16, 2026-12-04 | §§1–13, every task |
 | `request` | normative | Authorizes this plan for GitHub #25 only, records the owner's settled decisions (scope is multiplexing plus batched pull; master lifetime is per invocation with no sharing and no lingering master; no fallback to local execution and no weakening of any safety contract), and excludes Git-context session collapsing and any worker-contract change | 2026-12-04 | §1, §3, §11.3 |
 | `repo:internal/remote/remote.go::SSHArgs` | current-state evidence | The single owner of `ssh` argv; emits `BatchMode`, `ConnectTimeout`, `ServerAlive*`, then `--`, alias, command. Its package comment claims `~/.ssh/config` stays authoritative for multiplexing, which FR-040 changes for run and `sync` | `rev-110` | §4, §5, T4 |
 | `repo:cmd/rexec/app.go::remoteShell` | current-state evidence | Derives rsync's `--rsh` from `SSHArgs`, so every option added there reaches every rsync transfer | `rev-110` | §5, T4 |
@@ -55,7 +55,7 @@ The principal invariant is that **multiplexing and batching change cost, never m
 | `repo:docs/handoff/architecture.md` | current-state evidence | Component map naming the transport | `rev-110` | T11 |
 | `repo:docs/handoff/specs-plans.md` | current-state evidence | The specification and plan index this plan's records update | `rev-110` | T12 |
 
-Conflict precedence: SPEC-IUFN revision 0.15 controls every behavioral obligation; the request controls scope only. Repository sources describe the starting state, never the target. The issue's statement that a renamed pull path costs "a third session" is superseded by the source: `ArtifactIsDirUnderRoot` re-resolves before probing, so it costs two more; the spec records the corrected count.
+Conflict precedence: SPEC-IUFN revision 0.16 controls every behavioral obligation; the request controls scope only. Repository sources describe the starting state, never the target. The issue's statement that a renamed pull path costs "a third session" is superseded by the source: `ArtifactIsDirUnderRoot` re-resolves before probing, so it costs two more; the spec records the corrected count.
 
 ## 3. Scope, Boundaries, and Constraints
 
@@ -188,7 +188,7 @@ Trust boundaries: the control directory is private local state; nothing in it is
 ## 7. Verification and Evidence Strategy
 
 - **Authoritative commands:** `rexec -- make go-check`; `rexec -- go test ./internal/remote/ ./internal/sync/ ./internal/exec/ ./cmd/rexec/`; `rexec -- go test -tags loopback ./internal/sshtest/ ./internal/remote/ ./cmd/rexec/ -run Loopback`; `legacy spec checker validate --strict docs/specs/rexec-tool.md`; the repository's Prettier and markdownlint commands over Git-tracked Markdown.
-- **Oracles:** SPEC-IUFN revision 0.15 tables and acceptance criteria; the released per-path retrieval as the placement and byte oracle (run side by side on the same fixture); the server's own connection log as the connection-count oracle; `pgrep`/process-table and filesystem inspection from outside the client for teardown; the worker-side `flock` state probed by an independent process for span release; the IR-005 status table.
+- **Oracles:** SPEC-IUFN revision 0.16 tables and acceptance criteria; the released per-path retrieval as the placement and byte oracle (run side by side on the same fixture); the server's own connection log as the connection-count oracle; `pgrep`/process-table and filesystem inspection from outside the client for teardown; the worker-side `flock` state probed by an independent process for span release; the IR-005 status table.
 - **Negative controls:** an unguarded mux client that does connect (proving the guard test is not vacuous); a user `ControlPersist` that would background a master if rexec's option were missing; a planted symlink, foreign-owned, and wrong-mode control directory; a live concurrent invocation's directory; a renamed symlink that a naive `--files-from` batch would misplace; a vanished file inside a shared batch; a malformed resolution record; a direct-transport kill per phase as the parity baseline.
 - **Test layers:** unit (control directory, argv, framing), adapter with the fake `ssh` (classification, lifecycle, session counts), real-OpenSSH loopback integration (multiplexing semantics), live operational acceptance (receipts and live repetition), documentation inspection.
 - **External environments:** a Linux host with OpenSSH client and server binaries for the loopback suite (the workstation, or the worker when run through rexec); the reference worker for T10.
@@ -656,13 +656,13 @@ A failure in T8, T9, or T10 blocks that task. The executor appends a correction 
 | ID | Assumption | Impact if False |
 | --- | --- | --- |
 | A-001 | The worker's `sshd` keeps OpenSSH's default `MaxSessions` (spec A-005). | T10 fails with refused sessions; the owner decides whether SPEC-8T82 gains a floor. |
-| A-002 | Adopting repositories authenticate non-interactively (spec A-006). | A repository relying on a terminal prompt fails ERR-014 at `20`; a spec revision would be needed. |
+| A-002 | Adopting repositories authenticate non-interactively (spec A-006); the schema-1 loader enforces this by rejecting `batch_mode = false`. | Only a later schema admitting `batch_mode = false` could reach a terminal prompt, which would fail ERR-014 at `20` and require revising FR-038. |
 | A-003 | The installed released client at execution time is a suitable baseline for the receipts. | T10 records the baseline version actually used; if it differs from `v0.9.0`, the comparison remains valid because both builds run in one session. |
 
 ### 11.3 Open Questions
 
-- OQ-006 (non-blocking, owner): confirm that management operations other than `sync` stay on direct connections. Recommendation: confirm; revisit under WH-006 with measured latency.
-- OQ-007 (non-blocking, owner): confirm that no opt-out configuration key is added. Recommendation: confirm; an opt-out is a configured direct fallback.
+- OQ-006 (answered 2026-12-04): management operations other than `sync` stay on direct connections; revisit under WH-006 with measured latency.
+- OQ-007 (answered 2026-12-04): no opt-out configuration key is added; an opt-out would be a configured direct fallback.
 
 ## 12. Final Verification
 
