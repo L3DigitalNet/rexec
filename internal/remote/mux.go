@@ -173,14 +173,14 @@ func closeDevNull(f *os.File) error {
 
 // masterArgs renders the D-002 argv.
 //
-// The schema-1 options come from SSHArgs, the single owner of option
-// rendering, by dropping its trailing "--", alias, and remote command: this
-// stays correct as long as SSHArgs ends with exactly those three elements
-// (remote.go), and TestMuxMasterArgvIsExactlyD002 pins the result.
+// The schema-1 options come from schemaArgs (remote.go), the renderer SSHArgs
+// also uses, and not from SSHArgs itself: on a bound Client — the one a
+// replacement master is started from — SSHArgs carries the FR-040 session
+// options, whose ControlMaster=no and ProxyCommand=false would stop the master
+// from ever connecting (D-001). TestMuxMasterArgvIsExactlyD002 and
+// TestMuxReplacesAnExitedMasterWhileUnsealed pin the result.
 func (c *Client) masterArgs(socketPath string) []string {
-	base := c.SSHArgs("")
-	args := append([]string(nil), base[:len(base)-3]...)
-	return append(args,
+	return append(c.schemaArgs(),
 		"-o", "ControlMaster=yes",
 		"-o", "ControlPath="+socketPath,
 		"-o", "ControlPersist=no",

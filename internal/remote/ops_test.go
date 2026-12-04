@@ -4,6 +4,8 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -393,5 +395,82 @@ func TestVerifyContainedPathRefusesASwapButAcceptsAnAbsentDestination(t *testing
 	// writes through whatever the worker planted there.
 	if err := c.VerifyContainedPath(ctx, plain, plain+"/.git"); KindOf(err) != RemoteExit {
 		t.Fatalf("non-directory terminal destination err = %v (kind %v), want a remote refusal", err, KindOf(err))
+	}
+}
+
+// standaloneTerminateArgv is the D-007 standalone argv: the schema options,
+// ControlMaster=no and ControlPath=none — never a user master, never the
+// guard, which would make this one permitted direct connection impossible.
+var standaloneTerminateArgv = argvWith(goldenSchemaArgv,
+	"-o", "ControlMaster=no",
+	"-o", "ControlPath=none",
+	"--", "worker", goldenTerminateCmd)
+
+// PV-T4-001 (D-007): with the master live, group termination is one more
+// channel on it, carrying the ordinary bound session argv.
+func TestMuxTerminateGroupUsesTheLiveMaster(t *testing.T) {
+	f := newBoundFixture(t)
+	f.client.Mux.Seal()
+
+	if err := f.client.TerminateGroup(t.Context(), 4242); err != nil {
+		t.Fatalf("TerminateGroup() = %v", err)
+	}
+	got := f.runner.recorded()
+	if want := boundSessionArgv(f.dir.SocketPath, goldenTerminateCmd); len(got) != 1 || !slices.Equal(got[0], want) {
+		t.Errorf("argv = %q, want exactly one multiplexed invocation %q", got, want)
+	}
+}
+
+// PV-T4-001 (D-007, FR-040): with the master exited, group termination opens
+// the one standalone connection FR-040 permits, and does not replace the
+// master even while the binding is unsealed.
+func TestMuxTerminateGroupGoesStandaloneWhenTheMasterIsGone(t *testing.T) {
+	for _, sealed := range []bool{true, false} {
+		t.Run("sealed="+strconv.FormatBool(sealed), func(t *testing.T) {
+			f := newBoundFixture(t)
+			if sealed {
+				f.client.Mux.Seal()
+			}
+			f.kill(t)
+
+			if err := f.client.TerminateGroup(t.Context(), 4242); err != nil {
+				t.Fatalf("TerminateGroup() = %v", err)
+			}
+			got := f.runner.recorded()
+			if len(got) != 1 || !slices.Equal(got[0], standaloneTerminateArgv) {
+				t.Errorf("argv = %q, want exactly one standalone invocation %q", got, standaloneTerminateArgv)
+			}
+			if n := len(f.invocations(t, "master.log")); n != 1 {
+				t.Errorf("master invocations = %d, want 1: termination never replaces", n)
+			}
+			if diags := strings.Join(f.client.Mux.TakeDiagnostics(), "\n"); !strings.Contains(diags, "standalone") {
+				t.Errorf("diagnostics = %q, want the standalone connection recorded (ERR-014)", diags)
+			}
+		})
+	}
+}
+
+// D-007: a master that dies under the multiplexed termination attempt — the
+// attempt's guard turns it into exit 255 — still gets its one standalone
+// connection, since termination exists precisely to reach the worker after
+// transport loss.
+func TestMuxTerminateGroupFallsBackWhenTheMasterDiesUnderIt(t *testing.T) {
+	f := newBoundFixture(t)
+	f.client.Mux.Seal()
+	f.runner.onSession = func(argv []string) int {
+		if slices.Contains(argv, "ProxyCommand=false") {
+			f.kill(t)
+			return sshTransportExit
+		}
+		return 0
+	}
+
+	if err := f.client.TerminateGroup(t.Context(), 4242); err != nil {
+		t.Fatalf("TerminateGroup() = %v", err)
+	}
+	got := f.runner.recorded()
+	want := [][]string{boundSessionArgv(f.dir.SocketPath, goldenTerminateCmd), standaloneTerminateArgv}
+	if !slices.EqualFunc(got, want, slices.Equal[[]string]) {
+		t.Errorf("argv = %q, want the multiplexed attempt then the standalone one %q", got, want)
 	}
 }

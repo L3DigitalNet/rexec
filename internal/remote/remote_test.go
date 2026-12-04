@@ -6,11 +6,18 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
+	"time"
+	"unicode"
 
 	"github.com/L3DigitalNet/rexec/internal/config"
 	"github.com/L3DigitalNet/rexec/internal/exec"
@@ -1065,5 +1072,378 @@ func TestErrorUnwrap(t *testing.T) {
 	}
 	if KindOf(errors.New("plain")) != FailureNone {
 		t.Error("KindOf(plain error) should be FailureNone")
+	}
+}
+
+// sessionOp is one operation that starts an ssh process, driven against a
+// recording Runner so the argv it builds can be pinned.
+type sessionOp struct {
+	name string
+	// remoteCmd is the remote command string the operation builds; it is the
+	// argv's final element.
+	remoteCmd string
+	run       func(ctx context.Context, c *Client)
+}
+
+// sessionOps covers every session entry point: Run, Preflight (the Runner's
+// Output path), RunControl, RunProtocol, and StartSession. EnsureDirs, the
+// removals and the resolvers reach ssh through the same runControlCommand as
+// RunControl, so the control case pins them too.
+var sessionOps = []sessionOp{
+	{
+		name:      "run",
+		remoteCmd: "cd /remote/ws && K=v make test",
+		run: func(ctx context.Context, c *Client) {
+			_, _ = c.Run(ctx, Command{Dir: "/remote/ws", Env: map[string]string{"K": "v"}, Argv: []string{"make", "test"}})
+		},
+	},
+	{
+		name:      "output",
+		remoteCmd: "true",
+		run:       func(ctx context.Context, c *Client) { _ = c.Preflight(ctx) },
+	},
+	{
+		name:      "control",
+		remoteCmd: "cd /remote/ws && uname '-s'",
+		run: func(ctx context.Context, c *Client) {
+			_, _ = c.RunControl(ctx, "probe", Command{Dir: "/remote/ws", Argv: []string{"uname", "-s"}})
+		},
+	},
+	{
+		name:      "protocol",
+		remoteCmd: "rexec-worker converge",
+		run: func(ctx context.Context, c *Client) {
+			_, _ = c.RunProtocol(ctx, "converge", []string{"rexec-worker", "converge"}, nil, nil, nil)
+		},
+	},
+	{
+		name:      "session",
+		remoteCmd: "cd /remote/ws && holder",
+		run: func(ctx context.Context, c *Client) {
+			s, err := c.StartSession(ctx, Command{Dir: "/remote/ws", Argv: []string{"holder"}})
+			if err == nil {
+				s.Wait()
+			}
+		},
+	},
+}
+
+// goldenSchemaArgv is "ssh" plus testClient's schema-1 options exactly as the
+// released (rev-110) SSHArgs renders them.
+var goldenSchemaArgv = []string{
+	"ssh",
+	"-o", "BatchMode=yes",
+	"-o", "ConnectTimeout=5",
+	"-o", "ServerAliveInterval=15",
+	"-o", "ServerAliveCountMax=3",
+}
+
+// goldenTerminateCmd is the released remote command of TerminateGroup(4242).
+const goldenTerminateCmd = "sh '-c' 'pg=\"$1\"; grace=\"$2\"\nkill -TERM -\"$pg\" 2>/dev/null\nwaited=0\n" +
+	"while [ \"$waited\" -lt \"$grace\" ] && kill -0 -\"$pg\" 2>/dev/null; do\n  sleep 1\n  waited=$(( waited + 1 ))\n" +
+	"done\nkill -KILL -\"$pg\" 2>/dev/null\nexit 0' rexec-terminate 4242 5"
+
+func argvWith(prefix []string, tail ...string) []string {
+	return append(slices.Clone(prefix), tail...)
+}
+
+// PV-T4-001 (plan D-005): a Client with no multiplexing binding builds, for
+// every operation, the argv captured from the released code before the binding
+// existed — byte for byte, which is what keeps every management operation
+// unchanged.
+func TestSSHArgsUnboundGoldenPerOperation(t *testing.T) {
+	ops := append(slices.Clone(sessionOps), sessionOp{
+		name:      "terminate",
+		remoteCmd: goldenTerminateCmd,
+		run:       func(ctx context.Context, c *Client) { _ = c.TerminateGroup(ctx, 4242) },
+	})
+	for _, op := range ops {
+		t.Run(op.name, func(t *testing.T) {
+			f := &fakeRunner{}
+			op.run(context.Background(), testClient(f))
+			if len(f.calls) != 1 {
+				t.Fatalf("ssh invocations = %d, want 1", len(f.calls))
+			}
+			want := argvWith(goldenSchemaArgv, "--", "worker", op.remoteCmd)
+			if got := f.calls[0].Argv; !slices.Equal(got, want) {
+				t.Errorf("argv = %q, want golden %q", got, want)
+			}
+		})
+	}
+	// rsync's remote shell is SSHArgs("") minus its "--", alias and command
+	// (cmd/rexec/app.go remoteShell).
+	argv := testClient(nil).SSHArgs("")
+	if got := argv[:len(argv)-3]; !slices.Equal(got, goldenSchemaArgv) {
+		t.Errorf("derived --rsh = %q, want golden %q", got, goldenSchemaArgv)
+	}
+}
+
+// muxRoutingRunner sends the master and its -O control commands to the real
+// process layer, where mux_test.go's PATH fake ssh answers them as a master
+// would, and records every other invocation — the sessions under test —
+// without running it. A Runner fake alone could not drive a Master: its exit,
+// reap and replacement are observed on a real detached child.
+type muxRoutingRunner struct {
+	mu       sync.Mutex
+	sessions [][]string
+	// onSession, when set, answers a session with the exit code it returns;
+	// otherwise a session exits 0.
+	onSession func(argv []string) int
+}
+
+func (r *muxRoutingRunner) session(c exec.Cmd) int {
+	r.mu.Lock()
+	r.sessions = append(r.sessions, slices.Clone(c.Argv))
+	hook := r.onSession
+	r.mu.Unlock()
+	if hook == nil {
+		return 0
+	}
+	return hook(c.Argv)
+}
+
+func (r *muxRoutingRunner) recorded() [][]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.sessions)
+}
+
+func (r *muxRoutingRunner) Run(ctx context.Context, c exec.Cmd) (int, error) {
+	if slices.Contains(c.Argv, "-O") {
+		return exec.Run(ctx, c)
+	}
+	return r.session(c), nil
+}
+
+func (r *muxRoutingRunner) Output(_ context.Context, c exec.Cmd) (string, int, error) {
+	return "", r.session(c), nil
+}
+
+func (r *muxRoutingRunner) Start(_ context.Context, c exec.Cmd) (exec.Process, error) {
+	exit := make(chan exec.Result, 1)
+	exit <- exec.Result{Code: r.session(c)}
+	close(exit)
+	return finishedProcess{exit: exit}, nil
+}
+
+func (r *muxRoutingRunner) StartDetached(ctx context.Context, c exec.Cmd) (exec.Process, error) {
+	return exec.StartDetached(ctx, c)
+}
+
+// boundFixture is a Client bound to a ready fake master on a real control
+// directory under /tmp.
+type boundFixture struct {
+	*muxFixture
+	runner *muxRoutingRunner
+	client *Client
+	master *Master
+}
+
+func newBoundFixture(t *testing.T) *boundFixture {
+	t.Helper()
+	f := newMuxFixture(t, "obey")
+	f.touch(t, "ready")
+	runner := &muxRoutingRunner{}
+	c := testClient(runner)
+	m, err := c.StartMaster(f.dir)
+	if err != nil {
+		t.Fatalf("StartMaster() = %v", err)
+	}
+	if err := m.WaitReady(t.Context()); err != nil {
+		t.Fatalf("WaitReady() = %v", err)
+	}
+	c.Mux = NewMuxBinding(f.dir, m)
+	// Teardown reaps whichever master is current, including a replacement; a
+	// replaced master was already reaped by the replacement itself.
+	t.Cleanup(func() { c.Mux.Teardown() })
+	return &boundFixture{muxFixture: f, runner: runner, client: c, master: m}
+}
+
+// kill SIGKILLs the current fake master, which leaves its control socket
+// behind exactly as a killed OpenSSH master does, and waits for the reap.
+func (f *boundFixture) kill(t *testing.T) {
+	t.Helper()
+	m := f.client.Mux.Master()
+	if err := syscall.Kill(f.masterPID(t), syscall.SIGKILL); err != nil {
+		t.Fatalf("kill master: %v", err)
+	}
+	select {
+	case <-m.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("killed master was not reaped")
+	}
+	if err := os.Remove(filepath.Join(f.bin, "master.pid")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// deadSocket leaves a real, unlistened Unix socket at the ControlPath: the
+// residue a killed master leaves and OpenSSH refuses to bind over.
+func (f *boundFixture) deadSocket(t *testing.T) {
+	t.Helper()
+	l, err := net.Listen("unix", f.dir.SocketPath)
+	if err != nil {
+		t.Fatalf("listen %s: %v", f.dir.SocketPath, err)
+	}
+	ul, ok := l.(*net.UnixListener)
+	if !ok {
+		t.Fatalf("listener is %T, want *net.UnixListener", l)
+	}
+	ul.SetUnlinkOnClose(false)
+	if err := ul.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// boundSessionArgv is the FR-040 session argv: the schema options, then
+// ControlMaster=no, the invocation's ControlPath, ControlPersist=no and the
+// D-001 guard, all before the terminator and the alias.
+func boundSessionArgv(socket, remoteCmd string) []string {
+	return argvWith(goldenSchemaArgv,
+		"-o", "ControlMaster=no",
+		"-o", "ControlPath="+socket,
+		"-o", "ControlPersist=no",
+		"-o", "ProxyCommand=false",
+		"--", "worker", remoteCmd)
+}
+
+// PV-T4-001 (FR-040, IR-004): every session kind of a bound client carries the
+// sharing options and the guard before "--" and the alias, and so does the
+// rsync remote shell derived from SSHArgs.
+func TestMuxBoundSessionArgvPerKind(t *testing.T) {
+	f := newBoundFixture(t)
+	for _, op := range sessionOps {
+		t.Run(op.name, func(t *testing.T) {
+			before := len(f.runner.recorded())
+			op.run(t.Context(), f.client)
+			got := f.runner.recorded()[before:]
+			want := boundSessionArgv(f.dir.SocketPath, op.remoteCmd)
+			if len(got) != 1 || !slices.Equal(got[0], want) {
+				t.Errorf("argv = %q, want exactly one invocation with %q", got, want)
+			}
+		})
+	}
+
+	// cmd/rexec/app.go remoteShell: SSHArgs("") minus "--", alias, command.
+	argv := f.client.SSHArgs("")
+	rsh := argv[:len(argv)-3]
+	if want := boundSessionArgv(f.dir.SocketPath, "")[:len(argv)-3]; !slices.Equal(rsh, want) {
+		t.Errorf("derived --rsh = %q, want %q", rsh, want)
+	}
+	// internal/sync remoteShellArg drops any token containing whitespace; a
+	// dropped sharing option would silently turn rsync into a direct
+	// connection.
+	for _, tok := range rsh {
+		if tok == "" || strings.ContainsFunc(tok, unicode.IsSpace) {
+			t.Errorf("--rsh token %q would be dropped by remoteShellArg", tok)
+		}
+	}
+	if n := len(f.invocations(t, "master.log")); n != 1 {
+		t.Errorf("master invocations = %d, want 1 (no replacement of a live master)", n)
+	}
+}
+
+// PV-T4-001 (D-006, FR-040): before the seal, a session that finds the master
+// exited first unlinks the dead socket and starts a ready replacement on the
+// same ControlPath — whose argv is the D-002 master argv, never the guard —
+// and then runs guarded through it.
+func TestMuxReplacesAnExitedMasterWhileUnsealed(t *testing.T) {
+	f := newBoundFixture(t)
+	old := f.master
+	f.kill(t)
+	f.deadSocket(t)
+
+	if _, err := f.client.Run(t.Context(), Command{Argv: []string{"true"}}); err != nil {
+		t.Fatalf("Run() = %v", err)
+	}
+
+	masters := f.invocations(t, "master.log")
+	if len(masters) != 2 {
+		t.Fatalf("master invocations = %d, want 2 (original and replacement)", len(masters))
+	}
+	if !slices.Equal(masters[1], masters[0]) || slices.Contains(masters[1], "ProxyCommand=false") {
+		t.Errorf("replacement argv = %q, want the original D-002 argv %q", masters[1], masters[0])
+	}
+	if cur := f.client.Mux.Master(); cur == old {
+		t.Error("binding still holds the exited master")
+	} else if _, exited := cur.Exit(); exited {
+		t.Error("replacement master is not running")
+	}
+	// The fake master never binds a socket, so the path being gone proves the
+	// dead socket was unlinked rather than left to block a real master's bind.
+	if _, err := os.Lstat(f.dir.SocketPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("dead control socket still present: Lstat = %v", err)
+	}
+	got := f.runner.recorded()
+	if want := boundSessionArgv(f.dir.SocketPath, "true"); len(got) != 1 || !slices.Equal(got[0], want) {
+		t.Errorf("session argv = %q, want exactly one guarded invocation %q", got, want)
+	}
+	if diags := strings.Join(f.client.Mux.TakeDiagnostics(), "\n"); !strings.Contains(diags, "replacement") {
+		t.Errorf("diagnostics = %q, want the replacement recorded", diags)
+	}
+}
+
+// PV-T4-001 negative control (D-006, EC-038): once sealed, a dead master is
+// never replaced and its socket is left alone; the session still runs only
+// guarded, so against real OpenSSH it would exit 255 as transport loss.
+func TestMuxNeverReplacesAfterSeal(t *testing.T) {
+	f := newBoundFixture(t)
+	old := f.master
+	f.client.Mux.Seal()
+	f.kill(t)
+	f.deadSocket(t)
+
+	for _, op := range sessionOps {
+		op.run(t.Context(), f.client)
+	}
+
+	if n := len(f.invocations(t, "master.log")); n != 1 {
+		t.Errorf("master invocations = %d, want 1: a sealed binding must never replace", n)
+	}
+	if cur := f.client.Mux.Master(); cur != old {
+		t.Error("sealed binding changed its master")
+	}
+	if _, err := os.Lstat(f.dir.SocketPath); err != nil {
+		t.Errorf("sealed binding touched the control socket: Lstat = %v", err)
+	}
+	got := f.runner.recorded()
+	if len(got) != len(sessionOps) {
+		t.Fatalf("session invocations = %d, want %d", len(got), len(sessionOps))
+	}
+	for i, op := range sessionOps {
+		if want := boundSessionArgv(f.dir.SocketPath, op.remoteCmd); !slices.Equal(got[i], want) {
+			t.Errorf("%s argv = %q, want guarded %q", op.name, got[i], want)
+		}
+	}
+}
+
+// FR-040, ERR-014: a replacement that fails is not a reason to connect
+// directly. The session still runs only guarded — so its own ssh exit 255 is
+// what the phase classifies — and the failure is a diagnostic.
+func TestMuxFailedReplacementStillRunsGuarded(t *testing.T) {
+	f := newBoundFixture(t)
+	f.kill(t)
+	if err := os.WriteFile(filepath.Join(f.bin, "mode"), []byte("fail"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Without a passing -O check the replacement's readiness can only end in
+	// its own exit; with one, the check could win the race against it.
+	if err := os.Remove(filepath.Join(f.bin, "ready")); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := f.client.RunControl(t.Context(), "probe", Command{Argv: []string{"true"}}); err != nil {
+		t.Fatalf("RunControl() = %v", err)
+	}
+
+	if n := len(f.invocations(t, "master.log")); n != 2 {
+		t.Errorf("master invocations = %d, want 2 (original and one failed replacement)", n)
+	}
+	got := f.runner.recorded()
+	if want := boundSessionArgv(f.dir.SocketPath, "true"); len(got) != 1 || !slices.Equal(got[0], want) {
+		t.Errorf("session argv = %q, want exactly one guarded invocation %q", got, want)
+	}
+	if diags := strings.Join(f.client.Mux.TakeDiagnostics(), "\n"); !strings.Contains(diags, "Connection refused") {
+		t.Errorf("diagnostics = %q, want the failed replacement's stderr", diags)
 	}
 }

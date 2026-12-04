@@ -102,7 +102,9 @@ type Session struct {
 // The ssh argv is the one Run uses, unchanged: no pty is requested, because a
 // pty would give the worker a controlling terminal whose line discipline could
 // rewrite the protocol bytes and whose session semantics would change what the
-// worker's death releases.
+// worker's death releases. On a bound Client that includes Run's FR-040
+// session options and its pre-session master replacement (MuxBinding); a
+// replacement waits under ctx.
 //
 // ctx bounds the whole session rather than this call. Cancelling it kills the
 // worker; the caller must therefore keep it alive for the span and cancel it
@@ -142,7 +144,7 @@ func (c *Client) StartSession(ctx context.Context, r Command) (*Session, error) 
 	// copies are what the two close steps below release.
 	sessionCtx, cancel := context.WithCancel(ctx)
 	proc, err := c.runner().Start(sessionCtx, exec.Cmd{
-		Argv:   c.SSHArgs(remoteCmd),
+		Argv:   c.sessionArgv(sessionCtx, remoteCmd),
 		Stdin:  stdinRead,
 		Stdout: stdoutWrite,
 		Stderr: r.Stderr,

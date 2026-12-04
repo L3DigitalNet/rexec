@@ -45,7 +45,7 @@ func (c *Client) Preflight(ctx context.Context) error {
 
 	var stderr strings.Builder
 	_, code, err := c.runner().Output(ctx, exec.Cmd{
-		Argv:   c.SSHArgs("true"),
+		Argv:   c.sessionArgv(ctx, "true"),
 		Stderr: &stderr,
 	})
 	if err != nil {
@@ -620,7 +620,9 @@ const (
 )
 
 // TerminateGroup signals the remote process group pgid, escalating from TERM to
-// KILL, over a connection of its own.
+// KILL, over a connection of its own — or, for a Client bound to a
+// multiplexing master, over that master while it is live and otherwise over
+// one standalone connection that never attaches to any master (plan D-007).
 //
 // It exists because a command started over ssh without a PTY is not signalled
 // when the channel closes: sshd notifies only the session shell, and a command
@@ -658,7 +660,25 @@ func (c *Client) TerminateGroup(ctx context.Context, pgid int) error {
 		"sh", "-c", terminateGroupScript, "rexec-terminate",
 		strconv.Itoa(pgid), strconv.Itoa(terminateGroupGrace),
 	})
-	return c.runControl(ctx, "terminate", cmd)
+	if c.Mux == nil {
+		return c.runControlArgv(ctx, "terminate", c.SSHArgs(cmd), cmd)
+	}
+
+	// Bound (D-007, FR-040). Termination bypasses the replacement hook: it
+	// follows transport loss or cancellation, which in run comes after the
+	// span is sealed, and FR-040 grants it a standalone connection rather than
+	// a new master even before the seal.
+	if c.Mux.masterLive() {
+		err := c.runControlArgv(ctx, "terminate", c.SSHArgs(cmd), cmd)
+		// A master that died under this attempt made the guard fail it with
+		// 255; the master's exit is what decides, not the error, because only
+		// a gone master entitles termination to its own connection.
+		if err == nil || c.Mux.masterLive() {
+			return err
+		}
+	}
+	c.Mux.note("ssh multiplexing master is gone; terminating remote process group %d over a standalone connection", pgid)
+	return c.runControlArgv(ctx, "terminate", c.standaloneArgs(cmd), cmd)
 }
 
 // terminateGroupScript runs on the remote host. It polls for the group's death
@@ -693,7 +713,7 @@ func (c *Client) Run(ctx context.Context, r Command) (int, error) {
 		return ExitClientFailure, &Error{Kind: ClientFailure, Op: "run", Host: c.Host, Err: err}
 	}
 
-	argv := c.SSHArgs(remoteCmd)
+	argv := c.sessionArgv(ctx, remoteCmd)
 	// Diagnostics record what was run, never with what secrets: spec §19.5
 	// forbids environment *values* in any rexec log or history record, and
 	// cmd/rexec installs a debug-level file handler on every run, so anything
@@ -776,7 +796,7 @@ func (c *Client) RunControl(ctx context.Context, op string, r Command) (int, err
 		"dir", r.Dir,
 		"argv", r.Argv,
 		"env_names", sortedNames(r.Env))
-	return c.runControlCommand(ctx, op, remoteCmd, r)
+	return c.runControlCommand(ctx, op, c.sessionArgv(ctx, remoteCmd), remoteCmd, r)
 }
 
 // probe runs a small remote command and captures its stdout. Transport and
@@ -784,7 +804,7 @@ func (c *Client) RunControl(ctx context.Context, op string, r Command) (int, err
 // probe runs before the user's requested command.
 func (c *Client) probe(ctx context.Context, remoteCmd string) (string, int, error) {
 	var stdout, stderr strings.Builder
-	code, err := c.runControlCommand(ctx, "probe", remoteCmd, Command{
+	code, err := c.runControlCommand(ctx, "probe", c.sessionArgv(ctx, remoteCmd), remoteCmd, Command{
 		Stdout: &stdout,
 		Stderr: &stderr,
 	})
@@ -801,8 +821,14 @@ func (c *Client) probe(ctx context.Context, remoteCmd string) (string, int, erro
 // user command's completion is unknown even though that command was never
 // attempted.
 func (c *Client) runControl(ctx context.Context, op, remoteCmd string) error {
+	return c.runControlArgv(ctx, op, c.sessionArgv(ctx, remoteCmd), remoteCmd)
+}
+
+// runControlArgv is runControl over a caller-built argv, for TerminateGroup,
+// whose argv must not pass through the replacement hook.
+func (c *Client) runControlArgv(ctx context.Context, op string, argv []string, remoteCmd string) error {
 	var stderr strings.Builder
-	code, err := c.runControlCommand(ctx, op, remoteCmd, Command{
+	code, err := c.runControlCommand(ctx, op, argv, remoteCmd, Command{
 		Stderr: &stderr,
 	})
 	if err != nil {
@@ -819,9 +845,12 @@ func (c *Client) runControl(ctx context.Context, op, remoteCmd string) error {
 	return nil
 }
 
-func (c *Client) runControlCommand(ctx context.Context, op, remoteCmd string, r Command) (int, error) {
+// runControlCommand runs argv, built from remoteCmd by the caller, and
+// classifies it by the control-command rules. remoteCmd is needed only to
+// redact it from errors.
+func (c *Client) runControlCommand(ctx context.Context, op string, argv []string, remoteCmd string, r Command) (int, error) {
 	code, err := c.runner().Run(ctx, exec.Cmd{
-		Argv:   c.SSHArgs(remoteCmd),
+		Argv:   argv,
 		Stdin:  r.Stdin,
 		Stdout: r.Stdout,
 		Stderr: r.Stderr,
