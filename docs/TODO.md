@@ -34,9 +34,10 @@ Recommendations 1-5, 7, 8 (version-alias and history reader), 9-12, plus follow-
 
 ### From the 2026-12-04 session
 
-- GitHub #25: implement per-invocation SSH multiplexing (private 0700 control dir, torn down at exit; no shared master) and batched pull.
-  - Evidence is in issuecomment-7401826077; git-context session collapsing is out of scope.
-  - Execute `docs/plans/2026-12-04-rexec-issue-25-transport.md` from T1; OQ-006 and OQ-007 were answered at spec revision 0.16.
+- Owner: decide when to install or release the GitHub #25 build from `main` (`rev-179` or later); laptop still runs `v0.9.0-67-grev-110`.
+  - Install with `make build VERSION=$(git describe --tags --always)` (worker builds need explicit `VERSION=`); rollback is the previous binary.
+- GitHub #27: an abandoned cold install holds the worker lock until its deadline, because sshd sends no SIGHUP on channel loss.
+  - Needs a SPEC-8T82 FR-007 revision before code; evidence in `docs/evidence/issue-25-transport/live-acceptance.md`.
 - Re-copy the laptop `v0.9.0-67-grev-110` install to the build host's `/usr/local/bin/rexec` per OPS-004; it still runs `v0.9.0-63-grev-339`.
 
 ### External follow-through
