@@ -236,12 +236,17 @@ printf 'rexec-lock acquired\n'
 ) &
 watchdog=$!
 
-if [ "$force" = "0" ] && [ -f "$recpath" ]; then printf 'rexec-status warm\n'; emit_receipt; exit 0; fi
+# From here every exit is reached with HUP, INT, and TERM already ignored. A
+# signal taken before that point runs on_signal in the main flow, and its exit
+# runs the whole exit cleanup. One still deliverable as the exit trap starts
+# would run on_signal inside that trap instead, and the nested exit would end
+# the shell with the scratch files left behind.
+if [ "$force" = "0" ] && [ -f "$recpath" ]; then printf 'rexec-status warm\n'; emit_receipt; trap '' HUP INT TERM; exit 0; fi
 if [ "$force" = "1" ]; then
-  [ -f "$recpath" ] || { printf 'rexec-status stale\n'; exit 10; }
+  [ -f "$recpath" ] || { printf 'rexec-status stale\n'; trap '' HUP INT TERM; exit 10; }
   capture_phase sh -c 'base64 <"$1" | tr -d "\n"' rexec-snapshot "$recpath" || fail protocol_error 7
   current=$captured
-  [ "$current" = "$snapshot" ] || { printf 'rexec-status stale\n'; exit 10; }
+  [ "$current" = "$snapshot" ] || { printf 'rexec-status stale\n'; trap '' HUP INT TERM; exit 10; }
 fi
 
 run_phase_io "$timeoutbase.df" /dev/null /dev/null df -Pk -- "$tools" || fail capacity 5
@@ -371,5 +376,5 @@ run_phase rm -rf -- "$work" || fail install_failed 4
 printf 'rexec-status installed\n'
 emit_receipt
 stop_watchdog
-trap - HUP INT TERM
+trap '' HUP INT TERM
 exit 0
