@@ -538,12 +538,36 @@ None.
 
 ## 13. Close-out
 
-- **Completed:** pending.
-- **Decisions / deviations harvested:** pending.
-- **Risks closed / accepted:** pending; the spec accepts the silent-partition residual (EC-007).
-- **Deferred/discovered work filed:** pending.
-- **Source/ADR/handoff reconciliation:** pending.
-- **Scratch teardown:** only after no irreplaceable evidence remains.
+- **Completed:** 2026-12-13. T1 through T9 are done with `Plan-*` checkpoints on `main`. T7, T8, and T9 were appended during execution. Final verification ran at `rev-047`: `rexec -- make go-check`, the targeted bash run, the loopback matrix (33 of 33 cases), and the spec, plan, handoff, and Markdown checks all exited `0`. GitHub #27 carries the evidence comment and is open. Nothing was released or deployed.
+- **Decisions / deviations harvested:**
+  - The watcher starts after the guarded lock open. Under dash, an `exec` redirection of an open descriptor first saves it above 10, which fails under the descriptor limit `TestConvergeLockOpenFailureIsClassified` sets; the script comment records why.
+  - There is no loss-marker file. The watcher signals the holder directly, and the trap tells abandonment from a deadline by the absence of the deadline marker.
+  - T2 changed `internal/worker/fault_test.go` and `internal/worker/review_reliability_test.go` outside its file claims. One existing test closed its request stream while queued, which is now abandonment, and one comment was stale.
+  - T2 added three tests beyond the four the plan named, one for each end-of-input position of REQ-004. SPEC-8T82 §17.3 names them under IR-003.
+  - The independent read under T4 ran three times. T7 and T8 corrected its findings, and EV-004 records each read.
+  - T8 carries no failing-first test. The interleaving it removes lies inside the shell's `exit` builtin and cannot be staged.
+  - The live monitor follows one transaction by its tool identity digest, because the worker is shared (EV-002).
+  - T5 reclaimed the interrupted-install residue with `rexec setup`, the path FR-015 names, where the T5 invariant said to record it and leave it.
+  - EV-004 gained the T9 gate results in the T6 commit, outside T6's file claims.
+  - `rev-255` moved the toolchain to Go 1.27.5 outside the plan, because the audit gate failed on GO-2026-7038 on the unchanged tree.
+  - SPEC-8T82 revision 0.10 records the traceability and makes FR-006 say that a Git-source transaction's two removals are each bounded by the grace.
+- **Plan defects found:**
+  - T2's test list had no abandonment case for a Git-source transaction, the one shape FR-006 treats separately. T9 added it.
+- **Risks closed / accepted:**
+  - R-001 closed: every worker test passes under dash and under bash.
+  - R-002 did not occur: each counted kill landed while the worker showed the followed transaction installing.
+  - R-003 occurred once in another form. Another client's install satisfied the first `setup` trigger; that attempt was discarded and rerun with the narrower monitor (EV-002).
+  - A-002 held: the chosen tool builds from source for about 17 s on the worker.
+  - Accepted residuals:
+    - A partition the worker's SSH server never notices produces no end-of-input, so the deadline still bounds it (EC-007).
+    - A Git-source removal that hangs until its grace bound is not exercised; the test covers the removal completing.
+    - A deadline that fires after `installed` was printed prints a second status line. The client classifies by exit status, and the receipt is withdrawn, so the outcome is a coherent timeout.
+- **Deferred/discovered work filed:** Appendix D is unchanged. `docs/TODO.md` carries the release, deployment, and closing of GitHub #27, which need the owner's authorization. No other work was deferred.
+- **Source/ADR/handoff reconciliation:**
+  - SPEC-8T82 0.10 marks the GitHub #27 clauses of FR-006, FR-007, and IR-003 `Recorded` in §17.3.
+  - `docs/handoff/specs-plans.md` records the plan as executed, and bug record 026 keeps the cause and lessons.
+  - The session's maintainer handoff close-out records state.
+- **Scratch teardown:** the generated execution state, the candidate build, and the probe and live-acceptance scratch were removed after EV-001 through EV-004 were committed. The worker keeps no residue or scratch workspace from this plan.
 
 ## Appendix A. Interface and State Contracts
 
