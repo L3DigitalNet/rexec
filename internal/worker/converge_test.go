@@ -1087,6 +1087,88 @@ func TestClientLossWithClosedOutputStillCleansUp(t *testing.T) {
 	assertNoTransactionScratch(t, w)
 }
 
+// A Git-source transaction installs straight into its final tree, so an
+// abandoned one has more to undo than a core tool's: it must remove that tree
+// and its work directory before it lets go of the lock, and must leave the
+// runtime identities it only borrowed alone. FR-006 carves this removal out of
+// the plain termination grace, so it needs its own proof.
+func TestClientLossDuringGitSourceInstallRemovesItsOwnTree(t *testing.T) {
+	w := newFakeWorker(t)
+	w.configureMise(map[string]string{"FAKE_SLEEP": "30"})
+	id := IdentityFor(config.Tool{Backend: config.BackendPipx, Name: "git+https://example.invalid/tools/example-cli.git", Version: strings.Repeat("a", 40), Mechanism: config.MechanismGitCommit, Package: "example-cli", PackageVersion: "5.29.0", Executable: "example-cli"}, "linux-x86_64")
+	id.PythonDigest = strings.Repeat("b", 64)
+	id.UVDigest = strings.Repeat("c", 64)
+
+	// The transaction refuses to start without both runtimes published, so each
+	// gets the executable and the receipt its preflight looks for.
+	runtimes := map[string]string{id.PythonDigest: "python3", id.UVDigest: "uv"}
+	if err := os.MkdirAll(w.layout.Receipts, 0o700); err != nil {
+		t.Fatalf("create the receipt directory: %v", err)
+	}
+	for digest, name := range runtimes {
+		bin := filepath.Join(w.layout.Tools, digest, ".rexec-contribution", "bin")
+		if err := os.MkdirAll(bin, 0o700); err != nil {
+			t.Fatalf("stage runtime %s: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { //nolint:gosec // a fixture runtime must be executable
+			t.Fatalf("stage runtime %s: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(w.layout.Receipts, digest+".json"), []byte("{}"), 0o600); err != nil {
+			t.Fatalf("stage the %s receipt: %v", name, err)
+		}
+	}
+
+	// The fake installer records its child beside its data directory, which for
+	// a Git-source install is the store itself, not the temporary root the
+	// core-tool helpers scan.
+	pidFile := filepath.Join(w.layout.Tools, "grandchild.pid")
+	installerChild := func() int {
+		raw, err := os.ReadFile(pidFile) //nolint:gosec // fixture path beneath the private fake-worker root
+		if err != nil {
+			return 0
+		}
+		pid, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+		return pid
+	}
+	t.Cleanup(func() {
+		if pid := installerChild(); pid > 1 {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+
+	var output syncBuffer
+	tx := startRawTransaction(t, w, id, ConvergeParams{DeadlineSeconds: 120, GraceSeconds: 1, MinFreeKiB: 1}, &output)
+	waitFor(t, 5*time.Second, func() bool { return installerChild() > 1 })
+	// Present before the loss, so its absence afterwards is the cleanup's doing.
+	if _, err := os.Stat(w.toolPath(id)); err != nil {
+		t.Fatalf("the Git-source tree was not in place during the install: %v", err)
+	}
+	pid := installerChild()
+	tx.loseClient(t)
+
+	got := tx.wait(t, 10*time.Second)
+	if got.err != nil || got.code != statusSignalled {
+		t.Fatalf("after client loss: code=%d err=%v output=%q, want code %d", got.code, got.err, output.String(), statusSignalled)
+	}
+	waitFor(t, 5*time.Second, func() bool { return syscall.Kill(pid, 0) != nil })
+	if _, err := os.Stat(w.toolPath(id)); !os.IsNotExist(err) {
+		t.Errorf("the abandoned Git-source tree remained in the store: %v", err)
+	}
+	if work, _ := filepath.Glob(filepath.Join(w.layout.Temp, id.Digest()+".*")); len(work) != 0 {
+		t.Errorf("the abandoned work directory remained: %v", work)
+	}
+	if _, err := os.Stat(w.receiptPath(id)); !os.IsNotExist(err) {
+		t.Errorf("a receipt was published after client loss: %v", err)
+	}
+	for digest, name := range runtimes {
+		if _, err := os.Stat(filepath.Join(w.layout.Tools, digest, ".rexec-contribution", "bin", name)); err != nil {
+			t.Errorf("the borrowed %s runtime was disturbed: %v", name, err)
+		}
+	}
+	assertColdLockReleased(t, w, 5*time.Second)
+	assertNoTransactionScratch(t, w)
+}
+
 // sigpipeIgnored reports whether a /proc status SigIgn line has SIGPIPE set.
 func sigpipeIgnored(t *testing.T, statusLine string) bool {
 	t.Helper()
