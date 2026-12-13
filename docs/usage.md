@@ -19,7 +19,7 @@ rexec help [topic]
 
 Every command runs on the worker. There is no local execution path and no fallback: any failure before the command start fails the invocation with a classified status, and the requested command provably never ran anywhere. Once the command may have started, it is never retried, because the worker may already have had side effects. To run something locally, run it directly — `rexec` is not in that path.
 
-This page describes v0.10.0 and the v2 worker contract introduced in v0.7.0. The normative contract is split between `docs/specs/rexec-tool.md` (client) and `docs/specs/rexec-worker-lxc.md` (worker). A client release that changes the worker contract requires a coupled upgrade or rollback; v0.10.0 changes only the client.
+This page describes v0.10.1 and the v2 worker contract introduced in v0.7.0. The normative contract is split between `docs/specs/rexec-tool.md` (client) and `docs/specs/rexec-worker-lxc.md` (worker). A client release that changes the worker contract requires a coupled upgrade or rollback; v0.10.0 and v0.10.1 change only the client.
 
 ## PREREQUISITES
 
@@ -45,7 +45,7 @@ ln -sf "$PWD/bin/rexec" ~/.local/bin/rexec
 Make sure `~/.local/bin` is on `PATH`. Update with `git pull && make build`; `rexec --version` reports the release version. Machines without a clone or a Go toolchain can instead download a versioned binary (linux-amd64, darwin-arm64) with a checksum from GitHub Releases and install it under the plain `rexec` name:
 
 ```bash
-install -m 0755 rexec-v0.10.0-linux-amd64 ~/.local/bin/rexec
+install -m 0755 rexec-v0.10.1-linux-amd64 ~/.local/bin/rexec
 ```
 
 `go install ./cmd/rexec` also remains available as a from-source path.
@@ -205,6 +205,8 @@ checksum = "sha256:0000000000000000000000000000000000000000000000000000000000000
 ```
 
 Each exact identity is installed once into the worker's shared immutable store under a worker-wide mutation lock, validated, and published with a receipt; the receipt's existence is what makes it usable. Later invocations, in any repository, reuse those bytes without taking that lock. Changing any field of a declaration produces a different identity and therefore different bytes: nothing is ever installed over anything.
+
+If the client goes away during an install (killed, crashed, or its connection closed), the worker stops that install, publishes nothing, and releases the lock within about 30 seconds, usually one or two. A client waiting its turn for the lock leaves the queue the same way. The next invocation installs the tool afresh. A network drop that the worker's SSH server never notices is the exception: that install runs until it finishes or reaches its 30-minute limit.
 
 ### Required executables — `[project] executables`
 
