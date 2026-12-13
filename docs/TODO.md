@@ -32,11 +32,6 @@ Recommendations 1-5, 7, 8 (version-alias and history reader), 9-12, plus follow-
 - `TestContainmentBoundsARegularFileSwappedForAFifoAfterTheLstat` flaked twice (holder status -1, not 71) under `make go-check`; it passes alone.
   - Suspected cause: the probe `timeout` and the ALRM watchdog share one deadline, so a late ALRM can arrive after `trap - ALRM`.
 
-### From the 2026-12-04 session
-
-- GitHub #27 is fixed on `main` and proven live from a source build (bug 026); it is unreleased and the issue stays open.
-  - Next: tag a release, install it on laptop and the build host, then close #27. Needs owner authorization.
-
 ### External follow-through
 
 - VS Code Project Manager entry repointed to `/home/dev/projects/rexec`.

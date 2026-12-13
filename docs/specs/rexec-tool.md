@@ -5,7 +5,7 @@ status: review
 owner: Chris Purcell
 implementer: Coding agent
 created: 2026-08-09
-last_reviewed: 2026-12-04
+last_reviewed: 2026-12-13
 supersedes: null
 superseded_by: null
 related:
@@ -21,6 +21,7 @@ related:
 
 | Version | Date | Author | Change |
 | --- | --- | --- | --- |
+| 0.20 | 2026-12-13 | Claude Code | Record the v0.10.1 release only. §3.1 names v0.10.1 as the released baseline: a client-only release that carries the worker specification's GitHub #27 abandonment correction (SPEC-8T82 FR-006, FR-007, IR-003) and the Go 1.27.5 refresh. No requirement, decision, or edge-case text in this specification changes. |
 | 0.19 | 2026-12-04 | Claude Code | Record the v0.10.0 release only. §3.1 names v0.10.0 as the released baseline, §17.3 classifies FR-038 through FR-041, NFR-007, ERR-014, and IR-004's multiplexing clause as released, and §18.3 cites the release acceptance record. No requirement, decision, or edge-case text changes. |
 | 0.18 | 2026-12-04 | Claude Code | Record the GitHub #25 correction tasks only. §17.1's second and fourth GitHub #25 items are ticked: real-OpenSSH cancellation parity in Git-context materialization, before the go-ahead, and in retrieval, and all five §18.7 remaining costs in the documentation. FR-038's never-ready master and ERR-014's teardown-failure clause are recorded against real-OpenSSH loopback cases 28 to 30. No requirement, decision, or edge-case text changes. |
 | 0.17 | 2026-12-04 | Claude Code | Record GitHub #25 traceability only. §17.3 names the tests and evidence for FR-038 through FR-041, NFR-007, ERR-014, and IR-004's multiplexing clause and marks them `Recorded`; FR-038's never-ready master and ERR-014's teardown-failure clause stay Not Started within their rows. §17.1 ticks the first, third, and fifth GitHub #25 items and names an owner for the open second and fourth. The evidence is under `docs/evidence/issue-25-transport/`. No requirement, decision, or edge-case text changes. |
@@ -107,7 +108,7 @@ This specification states one contract for the whole release lineage, which make
 
 ### 3.1 Current State
 
-`rexec` v0.10.0 is recorded as released and installed on 2026-12-04; v0.9.0 was released on 2026-09-26. It retains the earlier hard cut, declarative tooling, Git context, diagnostics, mirror deletion, reclamation, and worker exclusion contracts; v0.7.0 delivered durable contributions, exact preservation, and compact command scratch, v0.8.0 delivered FR-034 through FR-036, v0.9.0 delivered the progress behavior now traced by FR-037, and v0.10.0 delivered the GitHub #25 transport (FR-038 through FR-041, NFR-007, ERR-014, and IR-004's multiplexing clause). Sources: [v0.7.0 acceptance](../evidence/rexec-v0.7.0/release-acceptance.md), [deployed state](../handoff/deployed.md), [v0.9.0 acceptance](../evidence/rexec-v0.9.0/release-acceptance.md), and [v0.10.0 acceptance](../evidence/rexec-v0.10.0/release-acceptance.md). These are recorded release facts, not a new live verification.
+`rexec` v0.10.1 is recorded as released and installed on 2026-12-13 ([acceptance](../evidence/rexec-v0.10.1/release-acceptance.md)). It changes no requirement of this specification: it carries the worker specification's GitHub #27 abandonment correction, which lives in the client-supplied transaction script, and the Go 1.27.5 refresh. v0.10.0 was released and installed on 2026-12-04, and v0.9.0 on 2026-09-26. It retains the earlier hard cut, declarative tooling, Git context, diagnostics, mirror deletion, reclamation, and worker exclusion contracts; v0.7.0 delivered durable contributions, exact preservation, and compact command scratch, v0.8.0 delivered FR-034 through FR-036, v0.9.0 delivered the progress behavior now traced by FR-037, and v0.10.0 delivered the GitHub #25 transport (FR-038 through FR-041, NFR-007, ERR-014, and IR-004's multiplexing clause). Sources: [v0.7.0 acceptance](../evidence/rexec-v0.7.0/release-acceptance.md), [deployed state](../handoff/deployed.md), [v0.9.0 acceptance](../evidence/rexec-v0.9.0/release-acceptance.md), and [v0.10.0 acceptance](../evidence/rexec-v0.10.0/release-acceptance.md). These are recorded release facts, not a new live verification.
 
 The recorded workstation deployment uses the published linux-amd64 asset through `~/.local/bin/rexec` → this repository's `bin/rexec`. Adopting repositories load committed schema-1 `.rexec.toml`; worker uses the v2 baseline/layout/protocol/store contract with pinned mise 2026.8.3. Darwin/arm64 remains a build-only distribution tier.
 

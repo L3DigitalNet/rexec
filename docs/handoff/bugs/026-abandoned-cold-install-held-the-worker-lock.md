@@ -1,6 +1,6 @@
 # 026 — Abandoned cold install held the worker lock
 
-GitHub #27, fixed in `rev-265`, `rev-227`, and `rev-093`. Unreleased: the issue stays open until a release carries the fix.
+GitHub #27, fixed in `rev-265`, `rev-227`, and `rev-093`. Released in v0.10.1 on 2026-12-13.
 
 ## Symptom
 

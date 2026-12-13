@@ -2,15 +2,15 @@
 
 ## Current environments
 
-- `laptop`: published `rexec` v0.10.0, installed 2026-12-04 from the Linux release asset (GitHub #25, #26).
-  - `bin/rexec` SHA-256 is `44cc3625389d68cb3c49701bc737ab76203c5e3f444e9d48445dcd5caf54ad9b`; signed tag `v0.10.0` targets `rev-177`; Release workflow `47322365109` passed.
-  - The PATH symlink remains `/home/dev/.local/bin/rexec` -> `/home/dev/projects/rexec/bin/rexec`.
-  - Rollback unit `bin/rexec-v0.10.0-rollback/` holds `v0.9.0-67-grev-110` (`740c5376…`) with a README restore procedure.
-  - `rexec doctor` is ready and a batched two-path `--pull` smoke exited 0; evidence in `docs/evidence/rexec-v0.10.0/release-acceptance.md`.
-- reference host: `/usr/local/bin/rexec` runs v0.10.0 (same SHA-256), installed 2026-12-04 per OPS-004.
-  - Its rollback is `/root/rexec-rollback/rexec-v0.9.0-63-grev-339` (`38b810a9…`); the reclaim dry run from the stub exited 0.
-- Superseded 2026-12-04: laptop ran source build `v0.9.0-67-grev-110` (`740c5376…`) and the build host `v0.9.0-63-grev-339`.
-- Superseded 2026-12-04: laptop ran `v0.9.0-63-grev-339` (`38b810a9…`), installed 2026-10-21 (bug 024 fix).
+- `laptop`: published `rexec` v0.10.1, installed 2026-12-13 from the Linux release asset (GitHub #27 fix, Go 1.27.5 refresh).
+  - `bin/rexec` SHA-256 is `3b20d6a43c8a86c35cf46f002c7c90bc65e2ea4726934d296c6e2c1d5859ad52`; tag `v0.10.1` at `rev-310`; Release run `49126757144`.
+  - The PATH symlink remains `/home/dev/.local/bin/rexec` -> `/home/dev/projects/rexec/bin/rexec`; `rexec --version` reports `rexec v0.10.1` and `rexec doctor` is ready.
+  - Rollback unit `bin/rexec-v0.10.1-rollback/` holds v0.10.0 (`44cc3625…`) with a README restore procedure; not executed.
+- reference host: `/usr/local/bin/rexec` runs v0.10.1 (same SHA-256), installed 2026-12-13 per OPS-004.
+  - Its rollback is `/root/rexec-rollback/rexec-v0.10.0` (`44cc3625…`); `rexec reclaim --older-than 7d --dry-run` from the stub exited 0 with nothing to remove.
+- v0.10.1 is client-only and worker is unchanged; a SIGKILLed cold install freed the lock in 1.18 s (`docs/evidence/rexec-v0.10.1/release-acceptance.md`).
+- Superseded 2026-12-13: laptop and the build host ran v0.10.0 (`44cc3625…`), installed 2026-12-04 (GitHub #25, #26; tag `v0.10.0` at `rev-177`, run `47322365109`).
+- Superseded 2026-12-04: laptop ran `v0.9.0-67-grev-110` (`740c5376…`), and before it `v0.9.0-63-grev-339` (`38b810a9…`), which the build host also ran.
 - The worker on the reference host retains the v2 worker contract deployed with v0.7.0: `worker-baseline-v2`, `store-v2`, and compact scratch at `/srv/rexec/s`.
   - Worker memory caps were recorded deployed with v0.8.0; the external task was closed.
 
