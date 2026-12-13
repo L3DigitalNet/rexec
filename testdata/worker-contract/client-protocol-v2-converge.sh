@@ -123,16 +123,21 @@ stop_lock_wait() {
   return 0
 }
 on_signal() {
+  # One signal is enough. The watcher and the watchdog can both fire, and a
+  # second TERM taken inside this handler would restart the grace wait below.
+  trap '' HUP INT TERM
   stop_lock_wait
   terminate_install
   stop_watchdog
   if [ -f "$timeoutbase.timeout" ]; then fail timeout 3; else fail signalled 75; fi
 }
 cleanup_deadline() {
+  # Signals are ignored before the helpers are stopped: either may still send
+  # TERM, and a trap taken here would exit before the scratch files are removed.
+  trap '' HUP INT TERM
   stop_watchdog
   stop_watcher
   cleanup_mode=1
-  trap '' HUP INT TERM
   exec 9>&-
   run_phase rm -f -- "$timeoutbase.timeout" "$timeoutbase.df" "$timeoutbase.capture" "$timeoutbase.reply" || :
   # The phase record must remain readable until the bounded cleanup helper and
@@ -149,10 +154,10 @@ emit_receipt() {
   printf 'rexec-receipt %s %s\n' "$dg" "$captured"
 }
 fail() {
+  trap '' HUP INT TERM
   stop_watchdog
   stop_watcher
   cleanup_mode=1
-  trap '' HUP INT TERM
   # Once publication starts, any failure must withdraw its receipt, including
   # a timeout racing the final rename. Older warm receipts are never owned here.
   if [ "$publishing" = 1 ]; then

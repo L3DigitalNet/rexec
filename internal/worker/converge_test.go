@@ -701,6 +701,13 @@ func startRawTransaction(t *testing.T, w *fakeWorker, id Identity, p ConvergePar
 	if err != nil {
 		t.Fatalf("ConvergeArgv: %v", err)
 	}
+	return startRawTransactionArgv(t, w, id, argv, stdout)
+}
+
+// startRawTransactionArgv is startRawTransaction for a caller that built the
+// transaction's argv itself, such as a forced replacement.
+func startRawTransactionArgv(t *testing.T, w *fakeWorker, id Identity, argv []string, stdout io.Writer) *rawTransaction {
+	t.Helper()
 	cfg, err := MiseConfig(id)
 	if err != nil {
 		t.Fatalf("MiseConfig: %v", err)
@@ -777,8 +784,8 @@ func waitForInstaller(t *testing.T, w *fakeWorker) {
 
 // assertNoTransactionScratch proves the transaction's exit cleanup ran. Its
 // private bookkeeping files (deadline marker, phase group record, the client's
-// handed-over reply, the loss marker) are removed only by that cleanup, so one
-// left behind means the holder died before reaching it.
+// handed-over reply) are removed only by that cleanup, so one left behind means
+// the holder died before reaching it.
 func assertNoTransactionScratch(t *testing.T, w *fakeWorker) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -902,6 +909,89 @@ func TestRequestStreamClosedBeforeConfigurationIsProtocolError(t *testing.T) {
 	}
 	if got := w.installCount(t); got != 0 {
 		t.Errorf("a malformed request ran %d installs, want 0", got)
+	}
+}
+
+// transactionProcesses lists every live process still running this worker's
+// transaction script. The holder's subshells are forks of it, so they share its
+// command line, which names the fixture's private roots.
+func transactionProcesses(t *testing.T, w *fakeWorker) []string {
+	t.Helper()
+	matches, err := filepath.Glob("/proc/[0-9]*/cmdline")
+	if err != nil {
+		t.Fatalf("scan processes: %v", err)
+	}
+	var found []string
+	for _, path := range matches {
+		raw, err := os.ReadFile(path) //nolint:gosec // /proc path from a scanned pid
+		if err != nil {
+			continue
+		}
+		cmdline := string(raw)
+		if strings.Contains(cmdline, "rexec-converge") && strings.Contains(cmdline, w.layout.LockPath) {
+			found = append(found, "pid "+filepath.Base(filepath.Dir(path)))
+		}
+	}
+	return found
+}
+
+// The watcher blocks on a request stream that the client keeps open, so
+// nothing but the holder's own cleanup ever ends it. One left behind would sit
+// on the stream until the client went away and then send TERM to the holder's
+// pid, which by then may belong to an unrelated process. Each case exits the
+// transaction by a different route while the stream is still open.
+func TestWatcherDoesNotOutliveTheTransaction(t *testing.T) {
+	long := ConvergeParams{DeadlineSeconds: 120, GraceSeconds: 1, MinFreeKiB: 1}
+	cases := []struct {
+		name     string
+		knobs    map[string]string
+		params   ConvergeParams
+		replace  bool
+		wantCode int
+	}{
+		{name: "failed install", knobs: map[string]string{"FAKE_RC": "1"}, params: long, wantCode: statusInstallFail},
+		{name: "deadline", knobs: map[string]string{"FAKE_SLEEP": "30"}, params: ConvergeParams{DeadlineSeconds: 1, GraceSeconds: 1, MinFreeKiB: 1}, wantCode: statusTimeout},
+		// A forced replacement with no receipt on disk exits after the lock
+		// without calling fail, so only the exit trap is left to stop the watcher.
+		{name: "stale replacement", params: long, replace: true, wantCode: statusStale},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newFakeWorker(t)
+			w.configureMise(tc.knobs)
+			t.Cleanup(func() { killRecordedGrandchild(w) })
+			id := newRequest(t, w, coreTool("node", "22.11.0")).Identities[0]
+			var argv []string
+			var err error
+			if tc.replace {
+				argv, err = ConvergeArgv(w.layout, id, tc.params, true, "a2VlcA==")
+			} else {
+				argv, err = ConvergeArgv(w.layout, id, tc.params, false)
+			}
+			if err != nil {
+				t.Fatalf("ConvergeArgv: %v", err)
+			}
+			var output syncBuffer
+			tx := startRawTransactionArgv(t, w, id, argv, &output)
+
+			got := tx.wait(t, 15*time.Second)
+			if got.err != nil || got.code != tc.wantCode {
+				t.Fatalf("code=%d err=%v output=%q, want code %d", got.code, got.err, output.String(), tc.wantCode)
+			}
+			var left []string
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				if left = transactionProcesses(t, w); len(left) == 0 || time.Now().After(deadline) {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if len(left) != 0 {
+				t.Errorf("transaction processes outlived the holder with the request stream still open: %v", left)
+			}
+			assertColdLockReleased(t, w, 5*time.Second)
+			assertNoTransactionScratch(t, w)
+		})
 	}
 }
 
