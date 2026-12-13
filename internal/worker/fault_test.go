@@ -201,9 +201,23 @@ func TestGitForcedRepairDoesNotDeleteConcurrentPublication(t *testing.T) {
 		code int
 		err  error
 	}
+	// The request stream stays open while the caller waits for the lock, as the
+	// real client's does: end-of-input in the queue is an abandoned transaction,
+	// which leaves the queue instead of reaching the comparison under test.
+	input, request, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = input.Close()
+		_ = request.Close()
+	})
+	if _, err := request.WriteString(base64.StdEncoding.EncodeToString(cfg) + "\n"); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan outcome, 1)
 	go func() {
-		code, runErr := transport.Run(t.Context(), Op{Name: "converge", Argv: argv, Stdin: strings.NewReader(base64.StdEncoding.EncodeToString(cfg) + "\n"), Stdout: &stdout, Stderr: io.Discard})
+		code, runErr := transport.Run(t.Context(), Op{Name: "converge", Argv: argv, Stdin: input, Stdout: &stdout, Stderr: io.Discard})
 		done <- outcome{code, runErr}
 	}()
 	deadline := time.After(5 * time.Second)

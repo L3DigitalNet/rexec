@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"io"
 	"os"
@@ -459,8 +460,9 @@ func assertGrandchildTerminated(t *testing.T, w *fakeWorker) {
 
 // A SIGHUP to the transaction's group must stop the whole remote process group.
 // The test delivers it directly: a pty session or another sshd configuration may
-// send it on channel loss, but the reference worker's sshd does not (see the
-// HUP comment above convergeScript in protocol.go).
+// send it on channel loss, but the reference worker's sshd does not, which is
+// why TestClientLossDuringInstallReleasesColdInstallLock proves the request
+// stream path separately.
 func TestChannelLossTerminatesRemoteProcessGroup(t *testing.T) {
 	w := newFakeWorker(t)
 	w.configureMise(map[string]string{"FAKE_SLEEP": "30"})
@@ -621,8 +623,8 @@ func TestCompletedConvergeReleasesColdInstallLock(t *testing.T) {
 // A SIGHUP to the transaction must release the lock within the termination
 // grace, not hold it for the remainder of the deadline: the client is gone, and
 // the next request arrives on a new connection that would otherwise block. This
-// proves the trap's behavior once the signal arrives; on the reference worker a
-// lost channel delivers no signal, so the deadline watchdog bounds that case.
+// proves the trap's behavior once a signal arrives; on the reference worker a
+// lost channel delivers none, and the channel watcher raises it instead.
 func TestChannelLossReleasesColdInstallLock(t *testing.T) {
 	w := newFakeWorker(t)
 	w.configureMise(map[string]string{"FAKE_SLEEP": "30"})
@@ -656,6 +658,391 @@ func TestChannelLossReleasesColdInstallLock(t *testing.T) {
 		t.Fatal("convergence did not return after channel loss")
 	}
 	assertColdLockReleased(t, w, 5*time.Second)
+}
+
+// syncBuffer is a transaction's stdout that a test may read while the
+// transaction is still writing to it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// rawTransaction is one production converge script run with a request stream
+// the test owns. Converger.cold keeps that stream open for the transaction's
+// whole life, so only a test that holds the write end itself can take the
+// client away at a chosen moment, which is what the client-loss proofs need.
+type rawTransaction struct {
+	request *os.File
+	done    chan rawOutcome
+}
+
+type rawOutcome struct {
+	code int
+	err  error
+}
+
+// startRawTransaction starts the script for id with its configuration line
+// already written and the request stream left open. A nil stdout is discarded.
+func startRawTransaction(t *testing.T, w *fakeWorker, id Identity, p ConvergeParams, stdout io.Writer) *rawTransaction {
+	t.Helper()
+	argv, err := ConvergeArgv(w.layout, id, p, false)
+	if err != nil {
+		t.Fatalf("ConvergeArgv: %v", err)
+	}
+	cfg, err := MiseConfig(id)
+	if err != nil {
+		t.Fatalf("MiseConfig: %v", err)
+	}
+	input, request, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("request pipe: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = input.Close()
+		_ = request.Close()
+	})
+	if _, err := request.WriteString(base64.StdEncoding.EncodeToString(cfg) + "\n"); err != nil {
+		t.Fatalf("write the configuration line: %v", err)
+	}
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	tx := &rawTransaction{request: request, done: make(chan rawOutcome, 1)}
+	// The transaction is stopped with the test, so a failed proof never leaves
+	// a holder behind to block the next one's lock.
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() {
+		code, runErr := w.transport().Run(ctx, Op{Name: "converge", Argv: argv, Stdin: input, Stdout: stdout, Stderr: io.Discard})
+		tx.done <- rawOutcome{code, runErr}
+	}()
+	return tx
+}
+
+// loseClient ends the request stream exactly as a vanished client does: the
+// write end closes and nothing signals the transaction.
+func (tx *rawTransaction) loseClient(t *testing.T) {
+	t.Helper()
+	if err := tx.request.Close(); err != nil {
+		t.Fatalf("close the request stream: %v", err)
+	}
+}
+
+func (tx *rawTransaction) wait(t *testing.T, limit time.Duration) rawOutcome {
+	t.Helper()
+	select {
+	case got := <-tx.done:
+		return got
+	case <-time.After(limit):
+		t.Fatalf("the transaction was still running %s after its client was lost", limit)
+		return rawOutcome{}
+	}
+}
+
+// killRecordedGrandchild stops the fake installer's sleeper if a failed proof
+// left it running: it sits in its own session, so cancelling the transaction's
+// process group does not reach it.
+func killRecordedGrandchild(w *fakeWorker) {
+	matches, _ := filepath.Glob(filepath.Join(w.layout.Temp, "*", "grandchild.pid"))
+	for _, path := range matches {
+		raw, err := os.ReadFile(path) //nolint:gosec // fixture path beneath the private fake-worker root
+		if err != nil {
+			continue
+		}
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 1 {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	}
+}
+
+func waitForInstaller(t *testing.T, w *fakeWorker) {
+	t.Helper()
+	waitFor(t, 5*time.Second, func() bool {
+		matches, _ := filepath.Glob(filepath.Join(w.layout.Temp, "*", "grandchild.pid"))
+		return len(matches) > 0
+	})
+}
+
+// assertNoTransactionScratch proves the transaction's exit cleanup ran. Its
+// private bookkeeping files (deadline marker, phase group record, the client's
+// handed-over reply, the loss marker) are removed only by that cleanup, so one
+// left behind means the holder died before reaching it.
+func assertNoTransactionScratch(t *testing.T, w *fakeWorker) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		matches, err := filepath.Glob(filepath.Join(w.layout.Temp, ".*.deadline.*"))
+		if err != nil {
+			t.Fatalf("scan transaction scratch: %v", err)
+		}
+		if len(matches) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("transaction scratch survived the exit cleanup: %v", matches)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A client that vanishes mid-install is observed as end-of-input on the request
+// stream and nothing else: the reference worker's sshd signals nothing on
+// channel or connection loss (GitHub #27). That alone must stop the whole
+// install tree and free the lock within the termination grace, long before the
+// transaction deadline, and must publish nothing.
+func TestClientLossDuringInstallReleasesColdInstallLock(t *testing.T) {
+	w := newFakeWorker(t)
+	w.configureMise(map[string]string{"FAKE_SLEEP": "30"})
+	t.Cleanup(func() { killRecordedGrandchild(w) })
+	req := newRequest(t, w, coreTool("node", "22.11.0"))
+	id := req.Identities[0]
+	var output syncBuffer
+	tx := startRawTransaction(t, w, id, ConvergeParams{DeadlineSeconds: 120, GraceSeconds: 1, MinFreeKiB: 1}, &output)
+
+	waitForInstaller(t, w)
+	tx.loseClient(t)
+
+	got := tx.wait(t, 10*time.Second)
+	if got.err != nil || got.code != statusSignalled {
+		t.Fatalf("after client loss: code=%d err=%v output=%q, want code %d", got.code, got.err, output.String(), statusSignalled)
+	}
+	if !strings.Contains(output.String(), markerStatus+"signalled") {
+		t.Errorf("after client loss: output=%q, want a signalled status", output.String())
+	}
+	assertGrandchildTerminated(t, w)
+	if _, err := os.Stat(w.receiptPath(id)); !os.IsNotExist(err) {
+		t.Errorf("a receipt was published after client loss: %v", err)
+	}
+	assertColdLockReleased(t, w, 5*time.Second)
+	assertNoTransactionScratch(t, w)
+}
+
+// A client lost after the install, while the transaction waits for its receipt
+// reply, is the same abandonment and reports the same class. Before the watcher
+// owned the request stream this was a protocol error, which blamed the payload
+// for a transport event.
+func TestClientLossAtReceiptStepIsSignalled(t *testing.T) {
+	w := newFakeWorker(t)
+	req := newRequest(t, w, coreTool("node", "22.11.0"))
+	id := req.Identities[0]
+	var output syncBuffer
+	tx := startRawTransaction(t, w, id, ConvergeParams{DeadlineSeconds: 120, GraceSeconds: 1, MinFreeKiB: 1}, &output)
+
+	waitFor(t, 10*time.Second, func() bool { return strings.Contains(output.String(), markerReady) })
+	tx.loseClient(t)
+
+	got := tx.wait(t, 10*time.Second)
+	if got.err != nil || got.code != statusSignalled {
+		t.Fatalf("after client loss at the receipt step: code=%d err=%v output=%q, want code %d", got.code, got.err, output.String(), statusSignalled)
+	}
+	if _, err := os.Stat(w.receiptPath(id)); !os.IsNotExist(err) {
+		t.Errorf("a receipt was published after client loss: %v", err)
+	}
+	assertColdLockReleased(t, w, 5*time.Second)
+	assertNoTransactionScratch(t, w)
+}
+
+// End-of-input after a complete reply line is a finished exchange, not a lost
+// client: the watcher has already handed the reply over, and the short
+// publication that follows must complete. The reply here is not a receipt this
+// client would author; the script publishes whatever bytes it is handed, which
+// is all this case needs.
+func TestRequestStreamClosedAfterReplyStillPublishes(t *testing.T) {
+	w := newFakeWorker(t)
+	req := newRequest(t, w, coreTool("node", "22.11.0"))
+	id := req.Identities[0]
+	var output syncBuffer
+	tx := startRawTransaction(t, w, id, ConvergeParams{DeadlineSeconds: 120, GraceSeconds: 1, MinFreeKiB: 1}, &output)
+
+	waitFor(t, 10*time.Second, func() bool { return strings.Contains(output.String(), markerReady) })
+	const reply = `{"published":"by the test"}`
+	if _, err := tx.request.WriteString(base64.StdEncoding.EncodeToString([]byte(reply)) + "\n"); err != nil {
+		t.Fatalf("write the reply line: %v", err)
+	}
+	tx.loseClient(t)
+
+	got := tx.wait(t, 10*time.Second)
+	if got.err != nil || got.code != statusOK {
+		t.Fatalf("stream closed after the reply: code=%d err=%v output=%q, want code %d", got.code, got.err, output.String(), statusOK)
+	}
+	published, err := os.ReadFile(w.receiptPath(id))
+	if err != nil || string(published) != reply {
+		t.Fatalf("published receipt = %q, %v; want %q", published, err, reply)
+	}
+	assertColdLockReleased(t, w, 5*time.Second)
+	assertNoTransactionScratch(t, w)
+}
+
+// End-of-input before the configuration line is a malformed request, as it was
+// before the watcher existed: nothing has been asked for yet, so there is no
+// transaction to abandon and the class must stay a protocol error.
+func TestRequestStreamClosedBeforeConfigurationIsProtocolError(t *testing.T) {
+	w := newFakeWorker(t)
+	req := newRequest(t, w, coreTool("node", "22.11.0"))
+	argv, err := ConvergeArgv(w.layout, req.Identities[0], ConvergeParams{DeadlineSeconds: 120, GraceSeconds: 1, MinFreeKiB: 1}, false)
+	if err != nil {
+		t.Fatalf("ConvergeArgv: %v", err)
+	}
+	var output strings.Builder
+	code, err := w.transport().Run(t.Context(), Op{Name: "converge", Argv: argv, Stdin: strings.NewReader(""), Stdout: &output, Stderr: io.Discard})
+	if err != nil || code != statusProtocol {
+		t.Fatalf("empty request stream: code=%d err=%v output=%q, want code %d", code, err, output.String(), statusProtocol)
+	}
+	if got := w.installCount(t); got != 0 {
+		t.Errorf("a malformed request ran %d installs, want 0", got)
+	}
+}
+
+// A client lost while its transaction is still queued for the lock must leave
+// the queue. Otherwise the abandoned waiter later takes the lock and runs a full
+// install that nobody is waiting for.
+func TestClientLossWhileQueuedAbandonsLockWait(t *testing.T) {
+	w := newFakeWorker(t)
+	req := newRequest(t, w, coreTool("node", "22.11.0"))
+
+	lock, err := os.OpenFile(w.layout.LockPath, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatalf("open the worker lock: %v", err)
+	}
+	t.Cleanup(func() { _ = lock.Close() })
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatalf("hold the worker lock: %v", err)
+	}
+
+	var output syncBuffer
+	tx := startRawTransaction(t, w, req.Identities[0], ConvergeParams{DeadlineSeconds: 120, GraceSeconds: 1, MinFreeKiB: 1}, &output)
+	waitFor(t, 5*time.Second, func() bool { return strings.Contains(output.String(), markerLock+"waiting") })
+	tx.loseClient(t)
+
+	got := tx.wait(t, 10*time.Second)
+	if got.err != nil || got.code != statusSignalled {
+		t.Fatalf("after client loss in the queue: code=%d err=%v output=%q, want code %d", got.code, got.err, output.String(), statusSignalled)
+	}
+	if strings.Contains(output.String(), markerLock+"acquired") {
+		t.Errorf("the abandoned waiter acquired the lock: output=%q", output.String())
+	}
+
+	// A waiter left in the queue would take the lock as soon as this test lets
+	// go, so it has to be looked for while the lock is still held here.
+	self := "pid " + strconv.Itoa(os.Getpid()) + " "
+	var waiters []string
+	waitFor(t, 5*time.Second, func() bool {
+		waiters = waiters[:0]
+		for _, holder := range lockHolders(t, w.layout.LockPath) {
+			if !strings.HasPrefix(holder, self) {
+				waiters = append(waiters, holder)
+			}
+		}
+		return len(waiters) == 0
+	})
+	if err := lock.Close(); err != nil {
+		t.Fatalf("release the worker lock: %v", err)
+	}
+	assertColdLockReleased(t, w, 5*time.Second)
+	if got := w.installCount(t); got != 0 {
+		t.Errorf("the abandoned waiter ran %d installs, want 0", got)
+	}
+	assertNoTransactionScratch(t, w)
+}
+
+// A lost client usually takes the response stream with it. The transaction's
+// own status line then raises SIGPIPE, and a holder that died of it would skip
+// its exit cleanup and leave its bookkeeping behind in the shared temp root.
+func TestClientLossWithClosedOutputStillCleansUp(t *testing.T) {
+	w := newFakeWorker(t)
+	w.configureMise(map[string]string{"FAKE_SLEEP": "30"})
+	t.Cleanup(func() { killRecordedGrandchild(w) })
+	req := newRequest(t, w, coreTool("node", "22.11.0"))
+	id := req.Identities[0]
+
+	// An OS pipe, not a buffer: os/exec hands the write end straight to the
+	// shell, so closing the read end here gives the script a real broken pipe.
+	response, responseW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("response pipe: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = response.Close()
+		_ = responseW.Close()
+	})
+	tx := startRawTransaction(t, w, id, ConvergeParams{DeadlineSeconds: 120, GraceSeconds: 1, MinFreeKiB: 1}, responseW)
+
+	waitForInstaller(t, w)
+	if err := response.Close(); err != nil {
+		t.Fatalf("close the response stream: %v", err)
+	}
+	tx.loseClient(t)
+
+	got := tx.wait(t, 10*time.Second)
+	if got.err != nil || got.code != statusSignalled {
+		t.Fatalf("after losing both streams: code=%d err=%v, want a clean exit with code %d", got.code, got.err, statusSignalled)
+	}
+	assertGrandchildTerminated(t, w)
+	if _, err := os.Stat(w.receiptPath(id)); !os.IsNotExist(err) {
+		t.Errorf("a receipt was published after client loss: %v", err)
+	}
+	assertColdLockReleased(t, w, 5*time.Second)
+	assertNoTransactionScratch(t, w)
+}
+
+// sigpipeIgnored reports whether a /proc status SigIgn line has SIGPIPE set.
+func sigpipeIgnored(t *testing.T, statusLine string) bool {
+	t.Helper()
+	fields := strings.Fields(statusLine)
+	if len(fields) != 2 || fields[0] != "SigIgn:" {
+		t.Fatalf("unexpected SigIgn line %q", statusLine)
+	}
+	mask, err := strconv.ParseUint(fields[1], 16, 64)
+	if err != nil {
+		t.Fatalf("parse SigIgn mask %q: %v", fields[1], err)
+	}
+	return mask&(1<<(uint(syscall.SIGPIPE)-1)) != 0
+}
+
+// The holder outlives a broken response stream by catching SIGPIPE. Ignoring it
+// instead would be inherited by every installer, where a pipeline's writer is
+// expected to die quietly when its reader exits, so the installer must see the
+// same disposition a command started outside the transaction sees.
+func TestInstallPhaseKeepsDefaultSIGPIPE(t *testing.T) {
+	w := newFakeWorker(t)
+	record := filepath.Join(w.root, "install-sigign")
+	modified := strings.Replace(fakeMiseScript, "  install)\n",
+		"  install)\n    grep '^SigIgn:' \"/proc/$$/status\" >\"$(dirname \"$0\")/../install-sigign\"\n", 1)
+	if modified == fakeMiseScript {
+		t.Fatal("the fake installer has no install branch to instrument")
+	}
+	if err := os.WriteFile(filepath.Join(w.binDir, "mise"), []byte(modified), 0o755); err != nil { //nolint:gosec // fixture helper must be executable
+		t.Fatalf("write the instrumented fake mise: %v", err)
+	}
+	baseline, err := osexec.CommandContext(t.Context(), "sh", "-c", `grep '^SigIgn:' "/proc/$$/status"`).Output() //nolint:gosec // fixed command with no external input
+	if err != nil {
+		t.Fatalf("read the baseline signal dispositions: %v", err)
+	}
+
+	result, err := w.converger().Converge(t.Context(), newRequest(t, w, coreTool("node", "22.11.0")))
+	if err != nil || !result.Succeeded() {
+		t.Fatalf("converge: err=%v entries=%+v", err, result.Entries)
+	}
+	observed, err := os.ReadFile(record) //nolint:gosec // fixture path beneath the private fake-worker root
+	if err != nil {
+		t.Fatalf("read the installer's signal dispositions: %v", err)
+	}
+	want := sigpipeIgnored(t, strings.TrimSpace(string(baseline)))
+	if got := sigpipeIgnored(t, strings.TrimSpace(string(observed))); got != want {
+		t.Errorf("installer SIGPIPE ignored = %v, want %v as outside the transaction", got, want)
+	}
 }
 
 func waitFor(t *testing.T, limit time.Duration, cond func() bool) {

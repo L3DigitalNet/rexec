@@ -14,7 +14,9 @@ work=
 owned=0
 publishing=0
 job=
+lockjob=
 watchdog=
+watcher=
 cleanup_mode=0
 holder=$$
 timeoutbase="$tmp/.$dg.$$.deadline"
@@ -106,12 +108,33 @@ stop_watchdog() {
   watchdog=
   return 0
 }
+stop_watcher() {
+  [ -n "$watcher" ] || return 0
+  kill -TERM "$watcher" 2>/dev/null
+  wait "$watcher" 2>/dev/null
+  watcher=
+  return 0
+}
+stop_lock_wait() {
+  [ -n "$lockjob" ] || return 0
+  kill -TERM "$lockjob" 2>/dev/null
+  wait "$lockjob" 2>/dev/null
+  lockjob=
+  return 0
+}
+on_signal() {
+  stop_lock_wait
+  terminate_install
+  stop_watchdog
+  if [ -f "$timeoutbase.timeout" ]; then fail timeout 3; else fail signalled 75; fi
+}
 cleanup_deadline() {
   stop_watchdog
+  stop_watcher
   cleanup_mode=1
   trap '' HUP INT TERM
   exec 9>&-
-  run_phase rm -f -- "$timeoutbase.timeout" "$timeoutbase.df" "$timeoutbase.capture" || :
+  run_phase rm -f -- "$timeoutbase.timeout" "$timeoutbase.df" "$timeoutbase.capture" "$timeoutbase.reply" || :
   # The phase record must remain readable until the bounded cleanup helper and
   # its timer have both finished. Unlink it only after the lock has been closed.
   rm -f -- "$timeoutbase.pgid"
@@ -127,6 +150,7 @@ emit_receipt() {
 }
 fail() {
   stop_watchdog
+  stop_watcher
   cleanup_mode=1
   trap '' HUP INT TERM
   # Once publication starts, any failure must withdraw its receipt, including
@@ -161,15 +185,40 @@ mkdir -p -- "$tools" "$receipts" "$tmp" "$cache" || fail install_failed 4
 # while the brace group -- not a subshell -- keeps fd 9 bound in this shell; the
 # suppression sits on the group so the lock path never leaks to stderr.
 if ! { command exec 9>"$lock"; } 2>/dev/null; then fail lock_error 6; fi
+
+# The watcher starts after the guarded open above and before the lock wait. No
+# other descriptor may be rearranged ahead of that open: dash saves an open
+# descriptor above 10 before redirecting it, which fails outright under the
+# same descriptor limit that makes fd 9 unopenable, and the unguarded exec below
+# would then kill the shell with a diagnostic instead of reporting lock_error.
+# The traps precede the watcher because it may signal as soon as it starts.
+trap cleanup_deadline 0
+trap : PIPE
+trap on_signal HUP INT TERM
+exec 3<&0
+(
+  exec 3<&- 9>&-
+  trap - HUP INT TERM PIPE
+  reply=
+  if IFS= read -r reply; then
+    printf '%s\n' "$reply" >"$timeoutbase.reply"
+    exit 0
+  fi
+  kill -TERM "$holder"
+) <&3 >/dev/null 2>&1 &
+watcher=$!
+exec 3<&- </dev/null
+
 printf 'rexec-lock waiting\n'
-flock 9 || fail lock_error 6
+flock 9 >/dev/null 2>&1 &
+lockjob=$!
+wait "$lockjob" || { stop_lock_wait; fail lock_error 6; }
+lockjob=
 printf 'rexec-lock acquired\n'
 
 # The watchdog covers validation, the client's receipt response, and publication
-# as well as installation. wait and read are shell builtins, so TERM interrupts
-# them immediately; foreground external commands instead run through run_phase.
-trap cleanup_deadline 0
-trap 'terminate_install; stop_watchdog; if [ -f "$timeoutbase.timeout" ]; then fail timeout 3; else fail signalled 75; fi' HUP INT TERM
+# as well as installation. wait is a shell builtin, so TERM interrupts it
+# immediately; foreground external commands instead run through run_phase.
 (
   exec 9>&-
   napping=
@@ -291,7 +340,10 @@ capture_phase sh -c 'printf "%s" "$1" | base64 | tr -d "\n"' rexec-install-path 
 printf 'rexec-install %s %s\n' "$captured" "$hasbin"
 
 printf 'rexec-ready %s\n' "$dg"
-IFS= read -r rec64 || fail protocol_error 7
+wait "$watcher"
+watcher=
+rec64=
+{ IFS= read -r rec64 <"$timeoutbase.reply"; } 2>/dev/null || fail protocol_error 7
 [ "$rec64" = "ABORT" ] && fail aborted 8
 [ -n "$rec64" ] || fail protocol_error 7
 

@@ -61,7 +61,7 @@ func TestReviewTransactionTimeoutIncludesClientReceiptResponse(t *testing.T) {
 		}
 	})
 	// Keep the client channel open after configuration without supplying a receipt.
-	// EOF would exercise a protocol error rather than the bounded handshake wait.
+	// EOF would be read as a lost client rather than exercise the bounded handshake wait.
 	if _, err := writer.WriteString(base64.StdEncoding.EncodeToString(cfg) + "\n"); err != nil {
 		t.Fatal(err)
 	}

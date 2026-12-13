@@ -453,6 +453,11 @@ func (c *Converger) cold(ctx context.Context, req Request, id Identity, replace 
 	// transaction exits, deadlocking every failure path. The kernel pipe also
 	// gives the request line a buffer, so writing it never depends on the remote
 	// end having reached its read yet.
+	//
+	// The write end stays open until the transport returns, and that is a
+	// contract with convergeScript in protocol.go, not tidiness: the transaction
+	// treats end-of-input before the receipt reply as a lost client and
+	// terminates itself, so closing this early would abort a healthy install.
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
 		return Receipt{}, false, failf(ReasonProtocolMalformed, "converge", tool, "the request channel could not be created")
