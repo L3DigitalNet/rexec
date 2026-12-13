@@ -88,11 +88,12 @@ import (
 	"github.com/L3DigitalNet/rexec/internal/workspace"
 )
 
-// lbExpectedCases is the size of the REQ-008 matrix in
-// TestLoopbackMuxProofMatrix: PV-T8-001's 21 cases and PV-T13-001's 9. Both
-// proofs assert that exactly this many cases ran to completion, so a skipped
-// or silently dropped case fails them.
-const lbExpectedCases = 30
+// lbExpectedCases is the size of the matrix in TestLoopbackMuxProofMatrix:
+// PV-T8-001's 21 cases and PV-T13-001's 9 for GitHub #25, and the 3 client-loss
+// shapes of GitHub #27 (PV-T3-001 of docs/plans/2026-12-13-rexec-issue-27-channel-loss.md).
+// Each proof asserts that exactly this many cases ran to completion, so a
+// skipped or silently dropped case fails them.
+const lbExpectedCases = 33
 
 // Transport modes of one invocation; see the file comment for the direct
 // oracle's construction.
@@ -889,9 +890,14 @@ func TestLoopbackMuxProofMatrix(t *testing.T) {
 		{"master never ready", lbNeverReadyMaster},
 		{"teardown failure/-O exit refused", lbTeardownFailure(lbRefusedExit)},
 		{"teardown failure/control directory not removable", lbTeardownFailure(lbStrayEntry)},
+		// GitHub #27 from here: a transaction whose client is killed frees the
+		// mutation lock on end-of-input alone.
+		{"convergence client loss/" + lbLossDirectClient, func(t *testing.T) { lbClientLoss(t, lbLossDirectClient) }},
+		{"convergence client loss/" + lbLossMuxSession, func(t *testing.T) { lbClientLoss(t, lbLossMuxSession) }},
+		{"convergence client loss/" + lbLossMaster, func(t *testing.T) { lbClientLoss(t, lbLossMaster) }},
 	}
 	if len(cases) != lbExpectedCases {
-		t.Fatalf("the matrix declares %d cases, PV-T8-001 and PV-T13-001 expect %d", len(cases), lbExpectedCases)
+		t.Fatalf("the matrix declares %d cases, its proofs expect %d", len(cases), lbExpectedCases)
 	}
 	passed := 0
 	for _, tc := range cases {
@@ -905,9 +911,9 @@ func TestLoopbackMuxProofMatrix(t *testing.T) {
 		})
 	}
 	if passed != lbExpectedCases {
-		t.Fatalf("PV-T8-001/PV-T13-001: %d of %d loopback cases passed; a skipped or failed case cannot satisfy the proof", passed, lbExpectedCases)
+		t.Fatalf("loopback proof matrix: %d of %d cases passed; a skipped or failed case cannot satisfy PV-T8-001, PV-T13-001, or GitHub #27's PV-T3-001", passed, lbExpectedCases)
 	}
-	t.Logf("PV-T8-001/PV-T13-001: %d of %d loopback cases passed", passed, lbExpectedCases)
+	t.Logf("loopback proof matrix: %d of %d cases passed (PV-T8-001, PV-T13-001, GitHub #27 PV-T3-001)", passed, lbExpectedCases)
 }
 
 // ── Teardown (FR-038, EC-034, EC-039) ──
@@ -1846,15 +1852,19 @@ func lbConvergenceBackstop(t *testing.T) {
 	}
 }
 
-// lbBackstop runs one deadline-bounded transaction and returns how long after
-// the deadline the mutation lock became free.
-func lbBackstop(t *testing.T, e *lbEnv, c *remote.Client, label string) time.Duration {
+// lbStagedInstall is one cold transaction staged to block in its installer
+// while holding the mutation lock; see lbConvergenceBackstop for why a uv
+// identity is what makes that possible without a real mise.
+type lbStagedInstall struct {
+	root    string
+	layout  worker.Layout
+	argv    []string
+	marker  string // holds the sleeping installer's pid once it runs
+	receipt string
+}
+
+func lbStageColdInstall(t *testing.T, workerDeadline int) lbStagedInstall {
 	t.Helper()
-	// The worker's own watchdog, in seconds. It must exceed the 4-second
-	// client deadline below so that the client's expiry acts first; it also
-	// bounds the release when no signal reaches the transaction at all, which
-	// keeps either mode's worst case finite.
-	const workerDeadline = 8
 	root := t.TempDir()
 	layout := lbLayout(root, "")
 	if err := os.MkdirAll(filepath.Dir(layout.LockPath), 0o700); err != nil {
@@ -1895,6 +1905,24 @@ func lbBackstop(t *testing.T, e *lbEnv, c *remote.Client, label string) time.Dur
 	if err != nil {
 		t.Fatalf("ConvergeArgv: %v", err)
 	}
+	return lbStagedInstall{
+		root: root, layout: layout, argv: argv, marker: marker,
+		receipt: filepath.Join(layout.Receipts, id.Digest()+".json"),
+	}
+}
+
+// lbBackstop runs one deadline-bounded transaction and returns how long after
+// the deadline the mutation lock became free.
+func lbBackstop(t *testing.T, e *lbEnv, c *remote.Client, label string) time.Duration {
+	t.Helper()
+	// The worker's own watchdog, in seconds. It must exceed the 4-second
+	// client deadline below so that the client's expiry acts first: killing
+	// the local ssh ends the request stream, and that end-of-input is what
+	// stops the transaction. The watchdog only keeps either mode's worst case
+	// finite if that ever fails to arrive.
+	const workerDeadline = 8
+	staged := lbStageColdInstall(t, workerDeadline)
+	layout, marker, argv := staged.layout, staged.marker, staged.argv
 
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
@@ -1939,6 +1967,143 @@ func lbBackstop(t *testing.T, e *lbEnv, c *remote.Client, label string) time.Dur
 		t.Fatalf("%s: RunProtocol did not return after its deadline", label)
 	}
 	return latency
+}
+
+// ── Client loss during convergence (SPEC-8T82 FR-006, FR-007; GitHub #27) ──
+
+// The three ways a transaction's client can vanish from the transport's point
+// of view. They differ in what the server sees: a closed connection, a closed
+// channel on a connection that stays up, and a closed connection that carried
+// the channel.
+const (
+	lbLossDirectClient = "direct session client"
+	lbLossMuxSession   = "multiplexed session client"
+	lbLossMaster       = "master"
+)
+
+// lbClientLoss proves against a real OpenSSH client and server that a cold
+// transaction whose client is SIGKILLed frees the mutation lock at once, with
+// nothing but the transport telling it so.
+//
+// It is the half of the proof internal/worker cannot give. That package's
+// client-loss tests close the request stream themselves; whether a real sshd
+// closes it when a client dies, and sends no signal instead, is a property of
+// the transport, and it is the one GitHub #27 turned on. The worker deadline
+// is set far beyond the release bound asserted below, so the deadline watchdog
+// that used to end an abandoned transaction cannot be what frees the lock.
+func lbClientLoss(t *testing.T, shape string) {
+	// The bound is the staged transaction's 2-second termination grace plus
+	// slack; the worker deadline is sixty times that grace.
+	const (
+		workerDeadline = 120
+		releaseBound   = 7 * time.Second
+	)
+	e := lbSetup(t)
+	state := t.TempDir()
+	t.Setenv("PATH", e.shim+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("LB_MODE", lbMux)
+	t.Setenv("LB_CONFIG", e.cfg)
+	t.Setenv("LB_REAL_SSH", e.realSSH)
+	t.Setenv("LB_TRIGGER", "")
+	t.Setenv("LB_STATE", state)
+
+	c := &remote.Client{Host: e.srv.Alias, SSH: config.SSHConfig{BatchMode: true, ConnectTimeoutSeconds: 10}}
+	if shape != lbLossDirectClient {
+		dir, err := remote.CreateControlDir(remote.ControlDirOptions{
+			FallbackBase: sshtest.ShortDir(t),
+			UID:          os.Getuid(),
+			PID:          os.Getpid(),
+			PIDAlive:     func(pid int) bool { return syscall.Kill(pid, 0) == nil },
+		})
+		if err != nil {
+			t.Fatalf("CreateControlDir: %v", err)
+		}
+		master, err := c.StartMaster(dir)
+		if err != nil {
+			t.Fatalf("StartMaster: %v", err)
+		}
+		c.Mux = remote.NewMuxBinding(dir, master)
+		// Teardown's diagnostics are not asserted: the master case kills the
+		// master on purpose, and teardown then has a dead one to report.
+		t.Cleanup(func() { _ = c.Mux.Teardown() })
+		if err := master.WaitReady(t.Context()); err != nil {
+			t.Fatalf("WaitReady: %v", err)
+		}
+	}
+
+	staged := lbStageColdInstall(t, workerDeadline)
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	defer func() { _ = stdinR.Close(); _ = stdinW.Close() }()
+	if _, err := stdinW.WriteString("eA==\n"); err != nil {
+		t.Fatalf("write the request line: %v", err)
+	}
+	var stdout bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.RunProtocol(t.Context(), "converge", staged.argv, stdinR, &stdout, &bytes.Buffer{})
+		done <- err
+	}()
+	if !lbWaitFor(20*time.Second, func() bool { return lbExists(staged.marker) }) {
+		t.Fatalf("the transaction never reached the installer")
+	}
+	installer := readPID(t, staged.marker)
+	if installer <= 0 || !lbLive(installer) {
+		t.Fatalf("the staged installer %d is not running", installer)
+	}
+	if probeExclusive(t, e.flock, staged.layout.LockPath) {
+		t.Fatalf("the mutation lock is free while the transaction installs")
+	}
+
+	var victim int
+	if shape == lbLossMaster {
+		raw := strings.Fields(lbRead(filepath.Join(state, "masters")))
+		if len(raw) == 0 {
+			t.Fatalf("the shim recorded no master")
+		}
+		victim, err = strconv.Atoi(raw[len(raw)-1])
+		if err != nil || !strings.Contains(lbCmdline(victim), "ControlMaster=yes") {
+			t.Fatalf("pid %q is not the master: %q (%v)", raw[len(raw)-1], lbCmdline(victim), err)
+		}
+	} else {
+		// The staged root appears only in the transaction's own argv, so it
+		// selects the one ssh process carrying the session and never the master.
+		clients := lbSSHClients(t, staged.root)
+		if len(clients) != 1 {
+			t.Fatalf("found %d ssh processes carrying the transaction, want 1: %s", len(clients), lbDescribe(clients))
+		}
+		victim = clients[0]
+	}
+	if err := syscall.Kill(victim, syscall.SIGKILL); err != nil {
+		t.Fatalf("SIGKILL the %s %d: %v", shape, victim, err)
+	}
+	killedAt := time.Now()
+
+	if !lbWaitFor(releaseBound, func() bool { return probeExclusive(t, e.flock, staged.layout.LockPath) }) {
+		t.Fatalf("the mutation lock was still held %v after the %s was killed; the worker deadline is %ds", releaseBound, shape, workerDeadline)
+	}
+	t.Logf("mutation lock released %v after SIGKILL of the %s", time.Since(killedAt).Round(time.Millisecond), shape)
+	if !lbWaitFor(releaseBound, func() bool { return !lbLive(installer) }) {
+		t.Errorf("the installer %d outlived the abandoned transaction", installer)
+	}
+	if lbExists(staged.receipt) {
+		t.Errorf("a receipt was published for the abandoned transaction")
+	}
+	if shape == lbLossMuxSession {
+		if _, exited := c.Mux.Master().Exit(); exited {
+			t.Errorf("the master exited with the killed session")
+		}
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Errorf("RunProtocol reported success for a transaction whose %s was killed", shape)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("RunProtocol did not return after the %s was killed", shape)
+	}
 }
 
 // ── Exit-status parity (IR-005, R-004) ──
