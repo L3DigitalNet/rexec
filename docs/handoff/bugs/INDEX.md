@@ -27,3 +27,4 @@
 | 023 | release-completeness-was-not-validated | An existing release without every required asset could be treated as complete |
 | 024 | read-only-trees-wedged-worker-removals | Owner `rm -rf` failed on 0555 dirs; scratch lost `.owner` and was refused forever |
 | 025 | rust-tool-converged-outside-the-transaction | Core `rust` installed into the user ~/.cargo and ~/.rustup, so it never converged |
+| 026 | abandoned-cold-install-held-the-worker-lock | sshd signals nothing on client loss, so an abandoned install held the lock to its deadline |

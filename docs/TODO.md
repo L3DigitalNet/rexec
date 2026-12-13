@@ -34,8 +34,8 @@ Recommendations 1-5, 7, 8 (version-alias and history reader), 9-12, plus follow-
 
 ### From the 2026-12-04 session
 
-- GitHub #27: an abandoned cold install holds the worker lock until its deadline, because sshd sends no SIGHUP on channel loss.
-  - Needs a SPEC-8T82 FR-007 revision before code; evidence in `docs/evidence/issue-25-transport/live-acceptance.md`.
+- GitHub #27 is fixed on `main` and proven live from a source build (bug 026); it is unreleased and the issue stays open.
+  - Next: tag a release, install it on laptop and the build host, then close #27. Needs owner authorization.
 
 ### External follow-through
 

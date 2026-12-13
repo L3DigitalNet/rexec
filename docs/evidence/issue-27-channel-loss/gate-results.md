@@ -45,6 +45,17 @@ The whole-package bash row is not a §7 command. It is recorded because the corr
 
 The three client-loss cases of the loopback matrix reported the mutation lock free 1.012 s, 1.014 s, and 1.011 s after `SIGKILL` of the direct session client, the multiplexed session client, and the master. The matrix asserts its own case count, so a skipped case fails the test.
 
+## After this record: T9
+
+Writing the FR-006 traceability row showed that no abandonment test drove a Git-source transaction. T9 (`rev-222`) adds `TestClientLossDuringGitSourceInstallRemovesItsOwnTree` and changes no other file.
+
+| Gate | Command | Exit | Result |
+| --- | --- | --: | --- |
+| Repository gate, dash | `rexec -- make go-check` | 0 | 13 packages `ok`; lint `0 issues`; `No vulnerabilities found.` |
+| Whole worker package, bash | `go test ./internal/worker/ -count=1` | 0 | `ok` |
+
+The loopback matrix was not rerun, because T9 changes only a test in another package. Against a script whose failure path removes nothing, the new test fails on the surviving tree and work directory.
+
 ## Independent read
 
 A verifier that had written none of the change read FR-006, FR-007, IR-003, EC-013, and EC-014 of SPEC-8T82 revision 0.9 first and the diff second. It ran the tests under bash only, so its statements about dash come from reading the script.
