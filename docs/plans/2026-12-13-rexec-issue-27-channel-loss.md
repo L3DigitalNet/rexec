@@ -154,7 +154,7 @@ Trust boundary: the request stream is client-supplied input that is already pars
 | REQ-002 | A client lost during install or any later pre-publication phase leaves the install group terminated, nothing published, and the lock free within the termination grace | `spec:docs/specs/rexec-worker-lxc.md` FR-006, FR-007, EC-013 | Must | T2 | T2 | PV-T2-001, PV-T2-002 |
 | REQ-003 | A client lost while queued leaves the queue without acquiring the lock or installing, and the holder still completes | `spec:docs/specs/rexec-worker-lxc.md` FR-006, EC-014 | Must | T2 | T2 | PV-T2-001, PV-T2-002 |
 | REQ-004 | End-of-input at the receipt reply reports `signalled` (75); after a complete reply, publication proceeds; before the configuration line, the protocol error (7) is unchanged | `spec:docs/specs/rexec-worker-lxc.md` IR-003 | Must | T2 | T2 | PV-T2-002 |
-| REQ-005 | With the response stream closed, an abandoned transaction still terminates its install, stops the watcher, removes its scratch files, and frees the lock; install processes keep the default `SIGPIPE` disposition | `spec:docs/specs/rexec-worker-lxc.md` FR-006, FR-007; `request` | Must | T2 | T2, T7 | PV-T2-001, PV-T2-002, PV-T7-001 |
+| REQ-005 | With the response stream closed, an abandoned transaction still terminates its install, stops the watcher, removes its scratch files, and frees the lock; install processes keep the default `SIGPIPE` disposition | `spec:docs/specs/rexec-worker-lxc.md` FR-006, FR-007; `request` | Must | T2 | T2, T7, T8 | PV-T2-001, PV-T2-002, PV-T7-001, PV-T8-001 |
 | REQ-006 | `client-protocol-v2` and `store-v2` are retained; the reviewed fixture diff changes no argv, line format, status word, or exit code beyond REQ-004 | `spec:docs/specs/rexec-worker-lxc.md` FR-016, IR-003 | Must | T2 | T2 | PV-T2-003 |
 | REQ-007 | Over a real OpenSSH client and loopback server, killing a direct session client, a multiplexed session client, and the master during install each free the lock within the grace, far inside the worker deadline | `spec:docs/specs/rexec-worker-lxc.md` FR-007 | Must | T3 | T3 | PV-T3-001 |
 | REQ-008 | The integrated tree passes the repository gate under dash and the targeted tests under bash, the loopback matrix, the spec, plan, and Markdown checks, and an independent verifier read against FR-006 and FR-007 | `spec:docs/specs/rexec-worker-lxc.md` FR-006, FR-007, §17.3 | Must | T4 | T4 | PV-T4-001 |
@@ -180,6 +180,7 @@ Trust boundary: the request stream is client-supplied input that is already pars
 | T3 | Real-OpenSSH client-loss case | active | verification | P2 | T2 | REQ-007 | PV-T3-001 | no / none |
 | T4 | Gates and independent verification | active | verification | P2 | T3 | REQ-008 | PV-T4-001 | no / none |
 | T7 | Correction: single-shot signal trap and watcher lifetime | active | behavior | P2 | T2 | REQ-005 | PV-T7-001 | no / none |
+| T8 | Correction: ignore signals ahead of every remaining exit | active | refactor | P2 | T2, T7 | REQ-005 | PV-T8-001 | no / none |
 | T5 | Live acceptance on the reference worker | active | verification | P3 | T4 | REQ-009 | PV-T5-001 | no / none |
 | T6 | Specification, bug, handoff, and issue records | active | documentation | P3 | T5 | REQ-010 | PV-T6-001 | no / none |
 
@@ -348,6 +349,42 @@ Trust boundary: the request stream is client-supplied input that is already pars
   - **T7.4 Verify GREEN** — run `go test ./internal/worker/ -count=1` locally under bash.
   - **T7.5 Verify Task** — regenerate and review the fixture; commit with the required `Plan-*` trailers.
 
+#### T8: Correction: ignore signals ahead of every remaining exit
+
+- **disposition:** active
+- **outcome:** Every exit the holder takes once its traps are installed is reached with `HUP`, `INT`, and `TERM` already ignored, so no signal can first be handled inside the exit cleanup and cut it short.
+- **work_type:** refactor
+- **checkpoint:** one green commit with task, requirement, proof IDs, and the required `Plan-*` checkpoint trailers
+- **boundary:** cross-task
+- **depends_on:** [T2, T7]
+- **dependency_reason:** corrects the T2 script, whose liveness contract it consumes, after T7's signal-ignore ordering, which it completes on the exits T7 left bare; the gates and the loopback matrix rerun under T4
+- **discovered_from:** [T4]
+- **corrects:** [T7]
+- **requirements:** [REQ-005]
+- **proof:** [PV-T8-001]
+- **source_refs:** [spec:docs/specs/rexec-worker-lxc.md#71-functional-requirements, repo:internal/worker/protocol.go::convergeScript, repo:internal/worker/converge_test.go::TestWatcherDoesNotOutliveTheTransaction]
+- **consumes:** [request-stream-liveness-v1 (`internal/worker/protocol.go`), `TestWatcherDoesNotOutliveTheTransaction`]
+- **produces:** [none]
+- **preserves:** [every T2, T3, and T7 assertion; every protocol line, status word, and exit status; the order of the transaction's phases; D-001 to D-006]
+- **invariants:** [the warm-after-lock exit, both stale exits, and the success exit each ignore `HUP`, `INT`, and `TERM` in the command immediately before `exit`; the receipt emission before the warm exit stays interruptible by the deadline; the success exit ignores the signals where it used to restore their default action, so a late signal can neither withdraw a published receipt nor kill the shell ahead of its cleanup]
+- **executor_discretion:** [where the script states the rule]
+- **files:** [`internal/worker/protocol.go` (modify; owner T2), `testdata/worker-contract/client-protocol-v2-converge.sh` (modify; owner T2)]
+- **parallel_safe:** no
+- **conflicts_with:** []
+- **supersedes:** []
+- **superseded_by:** []
+- **evidence:** [ephemeral]
+- **recovery:** revert the T8 commit; T7 remains green without it
+- **acceptance:** PV-T8-001 shows every `internal/worker` test passing unchanged under bash and under dash, the regenerated fixture differing from T7's only at the four exits and their comment, and the independent read closing its residual finding
+- **sub-tasks:**
+  - **T8.1 CHARACTERIZE** — name the tests that pin each affected exit: the warm, stale, and success paths of `internal/worker`, and `TestWatcherDoesNotOutliveTheTransaction`.
+  - **T8.2 Verify Baseline** — run `go test ./internal/worker/ -count=1` at the T7 commit.
+  - **T8.3 REFACTOR** — ignore the signals immediately before each remaining exit and state the rule where the exits begin.
+  - **T8.4 Verify Behavior** — rerun the package under bash; regenerate and review the fixture.
+  - **T8.5 Verify Task** — commit with the required `Plan-*` trailers; the dash run and the independent read follow under T4.
+
+This task has no RED step because none can be staged. The independent read of T7 left one interleaving open: a signal that becomes deliverable while the `exit` builtin itself is running is first handled inside the exit cleanup, where the handler's own exit ends the shell before the scratch files are removed. The lock is still released. No test can place a signal inside that window, so the proof is that every observable behavior is unchanged and that the ordering now leaves no exit reachable with a signal deliverable.
+
 ### Phase P3: Live acceptance and records
 
 #### T5: Live acceptance on the reference worker
@@ -490,6 +527,7 @@ None.
 | PV-T3-001 | REQ-007 | T3 | real-OpenSSH integration | Independent `flock` probe; process table | `rexec -- go test -tags loopback ./cmd/rexec/ -run TestLoopbackMuxProofMatrix -count=1 -v` | Each shape frees the lock within the grace plus 5 s; the matrix count passes | The pre-change script must fail the new case with the lock held | worker with OpenSSH client and server | EV-003 |
 | PV-T4-001 | REQ-008 | T4 | regression | Repository gates; revised FR-006 and FR-007 | The §7 authoritative commands and the independent read | Every command exits `0`; no open verifier finding | A skipped loopback case must fail the count assertion | local and worker | EV-004 |
 | PV-T7-001 | REQ-005 | T7 | unit | Process table scan for the transaction script; transaction scratch files | `go test ./internal/worker/ -run WatcherDoesNotOutlive -count=1`, then `go test ./internal/worker/ -count=1` | No transaction process and no scratch file remains after a failed install, a deadline, and a stale replacement, each with the request stream still open | A variant that never stops the watcher must fail all three cases | local (bash) and worker (dash) | ephemeral |
+| PV-T8-001 | REQ-005 | T8 | regression | Every existing `internal/worker` assertion; the fixture diff | `go test ./internal/worker/ -count=1`, then the T4 commands | All tests pass unchanged; the fixture changes only at the four exits and their comment; the independent read reports no residual finding | None can be staged: the interleaving lies inside the `exit` builtin | local (bash) and worker (dash) | ephemeral |
 | PV-T5-001 | REQ-009 | T5 | live operational | Independent lock probe and process listing over plain `ssh`; store and receipt listing | The T5 procedure | REQ-009 holds for all three kills and the rerun | Lock state probed before each kill must show it held, so a free lock afterward is attributable to the kill | worker | EV-002 |
 | PV-T6-001 | REQ-010 | T6 | inspection | Test and evidence existence; the issue state | `rexec -- go test -list . ./internal/worker/` and the same with `-tags loopback` for `./cmd/rexec/`, the spec, handoff, and Markdown checks, and `gh issue view 27` | Every cited name and path exists; checks pass; the comment exists and #27 is open | A row citing a nonexistent test must fail the existence check | local | ephemeral |
 
