@@ -151,7 +151,7 @@ Trust boundary: the request stream is client-supplied input that is already pars
 | ID | Requirement | Source | Priority | Owner Task | Task(s) | Proof(s) |
 | --- | --- | --- | --- | --- | --- | --- |
 | REQ-001 | On the reference worker, killing a direct client, a multiplexed session client with its master alive, or the master a session rides delivers end-of-input to a non-pty command's stdin promptly and no signal | `spec:docs/specs/rexec-worker-lxc.md` A-005 | Must | T1 | T1 | PV-T1-001 |
-| REQ-002 | A client lost during install or any later pre-publication phase leaves the install group terminated, nothing published, and the lock free within the termination grace | `spec:docs/specs/rexec-worker-lxc.md` FR-006, FR-007, EC-013 | Must | T2 | T2 | PV-T2-001, PV-T2-002 |
+| REQ-002 | A client lost during install or any later pre-publication phase leaves the install group terminated, nothing published, and the lock free within the termination grace | `spec:docs/specs/rexec-worker-lxc.md` FR-006, FR-007, EC-013 | Must | T2 | T2, T9 | PV-T2-001, PV-T2-002, PV-T9-001 |
 | REQ-003 | A client lost while queued leaves the queue without acquiring the lock or installing, and the holder still completes | `spec:docs/specs/rexec-worker-lxc.md` FR-006, EC-014 | Must | T2 | T2 | PV-T2-001, PV-T2-002 |
 | REQ-004 | End-of-input at the receipt reply reports `signalled` (75); after a complete reply, publication proceeds; before the configuration line, the protocol error (7) is unchanged | `spec:docs/specs/rexec-worker-lxc.md` IR-003 | Must | T2 | T2 | PV-T2-002 |
 | REQ-005 | With the response stream closed, an abandoned transaction still terminates its install, stops the watcher, removes its scratch files, and frees the lock; install processes keep the default `SIGPIPE` disposition | `spec:docs/specs/rexec-worker-lxc.md` FR-006, FR-007; `request` | Must | T2 | T2, T7, T8 | PV-T2-001, PV-T2-002, PV-T7-001, PV-T8-001 |
@@ -181,6 +181,7 @@ Trust boundary: the request stream is client-supplied input that is already pars
 | T4 | Gates and independent verification | active | verification | P2 | T3 | REQ-008 | PV-T4-001 | no / none |
 | T7 | Correction: single-shot signal trap and watcher lifetime | active | behavior | P2 | T2 | REQ-005 | PV-T7-001 | no / none |
 | T8 | Correction: ignore signals ahead of every remaining exit | active | refactor | P2 | T2, T7 | REQ-005 | PV-T8-001 | no / none |
+| T9 | Correction: prove abandonment of a Git-source install | active | behavior | P2 | T2 | REQ-002 | PV-T9-001 | no / none |
 | T5 | Live acceptance on the reference worker | active | verification | P3 | T4 | REQ-009 | PV-T5-001 | no / none |
 | T6 | Specification, bug, handoff, and issue records | active | documentation | P3 | T5 | REQ-010 | PV-T6-001 | no / none |
 
@@ -385,6 +386,40 @@ Trust boundary: the request stream is client-supplied input that is already pars
 
 This task has no RED step because none can be staged. The independent read of T7 left one interleaving open: a signal that becomes deliverable while the `exit` builtin itself is running is first handled inside the exit cleanup, where the handler's own exit ends the shell before the scratch files are removed. The lock is still released. No test can place a signal inside that window, so the proof is that every observable behavior is unchanged and that the ordering now leaves no exit reachable with a signal deliverable.
 
+#### T9: Correction: prove abandonment of a Git-source install
+
+- **disposition:** active
+- **outcome:** A test shows that an abandoned Git-source transaction removes its own incomplete tree and work directory under the lock, leaves its borrowed runtimes alone, publishes nothing, and frees the lock.
+- **work_type:** behavior
+- **checkpoint:** one green commit with task, requirement, proof IDs, and the required `Plan-*` checkpoint trailers
+- **boundary:** cross-task
+- **depends_on:** [T2]
+- **dependency_reason:** exercises the T2 script, whose liveness contract it consumes, on the one transaction shape T2's tests left out
+- **discovered_from:** [T6]
+- **corrects:** [T2]
+- **requirements:** [REQ-002]
+- **proof:** [PV-T9-001]
+- **source_refs:** [spec:docs/specs/rexec-worker-lxc.md#71-functional-requirements, repo:internal/worker/protocol.go::convergeScript]
+- **consumes:** [request-stream-liveness-v1 (`internal/worker/protocol.go`)]
+- **produces:** [`TestClientLossDuringGitSourceInstallRemovesItsOwnTree`]
+- **preserves:** [the transaction script, unchanged; every existing assertion]
+- **invariants:** [the tree is observed in the store before the request stream closes, so its absence afterwards is the cleanup's doing; the staged runtime identities survive]
+- **executor_discretion:** [how the runtimes are staged; how the installer's child is found]
+- **files:** [`internal/worker/converge_test.go` (test; owner T2)]
+- **parallel_safe:** no
+- **conflicts_with:** []
+- **supersedes:** []
+- **superseded_by:** []
+- **evidence:** [ephemeral]
+- **recovery:** revert the T9 commit; no behavior depends on it
+- **acceptance:** PV-T9-001 shows the test passing under bash and under dash, and failing on the surviving tree and work directory when the failure path no longer removes them
+- **sub-tasks:**
+  - **T9.1 RED** — add `TestClientLossDuringGitSourceInstallRemovesItsOwnTree`. No abandonment test drove a Git-source transaction, which T6 found while writing the FR-006 traceability row.
+  - **T9.2 Verify RED** — run it against a variant whose failure path removes nothing, and confirm it fails on the surviving tree and work directory, not on a fixture or harness error.
+  - **T9.3 GREEN** — restore the production script, which already removes both; no script change is expected.
+  - **T9.4 Verify GREEN** — run the test and the package under bash, then `rexec -- make go-check` for dash and lint.
+  - **T9.5 Verify Task** — commit with the required `Plan-*` trailers; T6 names the test in §17.3.
+
 ### Phase P3: Live acceptance and records
 
 #### T5: Live acceptance on the reference worker
@@ -528,6 +563,7 @@ None.
 | PV-T4-001 | REQ-008 | T4 | regression | Repository gates; revised FR-006 and FR-007 | The §7 authoritative commands and the independent read | Every command exits `0`; no open verifier finding | A skipped loopback case must fail the count assertion | local and worker | EV-004 |
 | PV-T7-001 | REQ-005 | T7 | unit | Process table scan for the transaction script; transaction scratch files | `go test ./internal/worker/ -run WatcherDoesNotOutlive -count=1`, then `go test ./internal/worker/ -count=1` | No transaction process and no scratch file remains after a failed install, a deadline, and a stale replacement, each with the request stream still open | A variant that never stops the watcher must fail all three cases | local (bash) and worker (dash) | ephemeral |
 | PV-T8-001 | REQ-005 | T8 | regression | Every existing `internal/worker` assertion; the fixture diff | `go test ./internal/worker/ -count=1`, then the T4 commands | All tests pass unchanged; the fixture changes only at the four exits and their comment; the independent read reports no residual finding | None can be staged: the interleaving lies inside the `exit` builtin | local (bash) and worker (dash) | ephemeral |
+| PV-T9-001 | REQ-002 | T9 | unit | Store, temporary root, and receipt listing; independent `flock` probe; process table | `go test ./internal/worker/ -run GitSourceInstall -count=1`, then `rexec -- make go-check` | The tree and work directory are gone, the runtimes remain, no receipt exists, and the lock is free | A variant whose failure path removes nothing must fail on the surviving tree and work directory | local (bash) and worker (dash) | ephemeral |
 | PV-T5-001 | REQ-009 | T5 | live operational | Independent lock probe and process listing over plain `ssh`; store and receipt listing | The T5 procedure | REQ-009 holds for all three kills and the rerun | Lock state probed before each kill must show it held, so a free lock afterward is attributable to the kill | worker | EV-002 |
 | PV-T6-001 | REQ-010 | T6 | inspection | Test and evidence existence; the issue state | `rexec -- go test -list . ./internal/worker/` and the same with `-tags loopback` for `./cmd/rexec/`, the spec, handoff, and Markdown checks, and `gh issue view 27` | Every cited name and path exists; checks pass; the comment exists and #27 is open | A row citing a nonexistent test must fail the existence check | local | ephemeral |
 
