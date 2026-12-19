@@ -8,6 +8,8 @@ The result is a heavier dev loop, such as a full test suite or a parallel build,
 
 ## Quick start
 
+Use a worker and project code you trust. Files ignored by Git can still reach the worker. Review the [security policy](SECURITY.md) and [synchronization exclusions](docs/usage.md#synchronization-and-workspace-layout) before your first run.
+
 Install the CLI by cloning and building, then symlinking the binary onto your `PATH`:
 
 ```bash
@@ -67,7 +69,7 @@ See [the CLI reference](docs/usage.md) for current usage, the migration from v0.
 
 ## Development
 
-Go work uses the module and toolchain declared in `go.mod`.
+Go work uses the module and toolchain declared in `go.mod`. See the [contribution guide](CONTRIBUTING.md) for prerequisites and how to run checks without a worker.
 
 ```bash
 # Go gate. Install pinned repository-local tools once per checkout.
