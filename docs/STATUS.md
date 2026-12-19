@@ -18,6 +18,7 @@
 - Darwin arm64 build-only passed at `rev-100` and `rev-268`; runtime behavior remains unverified.
 - Reviewed source: `rexec doctor` repairs only rejected existing declared exact identities; a missing declared tool or package remains drift.
 - Worker contract remains v2; client spec is revision 0.20 and worker spec is revision 0.11. See `docs/handoff/specs-plans.md`.
+- The [public adoption assessment](reviews/2026-12-19-rexec-public-adoption.md) identifies worker bootstrap and publication gaps.
 - The current review record is `docs/reviews/2026-09-26-rexec-comprehensive-code-review.md`; it retains its historical at-review boundary.
 - The worker retains the deployed v2 worker baseline, store-v2, and compact `/srv/rexec/s` scratch; this review made no worker or configuration change.
 - GitHub CI for merge `rev-213` passed: Go `36261486168`, Specifications `36261486638`, Format `36261486723`, and Markdown `36261486758`.
