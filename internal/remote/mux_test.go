@@ -23,7 +23,7 @@ import (
 // Behavior is read from files beside the script rather than the environment,
 // so a test changes it mid-run (creating "ready") without restarting anything:
 //
-//	-O check  exits 0 only once "ready" exists, else 255 like a missing socket.
+//	-O check  requires "ready" and a published master PID, else exits 255.
 //	-O exit   records "exit-requested" and exits 0.
 //	master    records its pid and argv, then follows "mode": "fail" exits 255
 //	          with OpenSSH-style stderr; "ignore" ignores SIGTERM and -O exit
@@ -42,7 +42,9 @@ esac
 { for a in "$@"; do printf '%s\n' "$a"; done; printf '%s\n' '--end--'; } >> "$log"
 case " $* " in
 *" -O check "*)
-	[ -e "$d/ready" ] && exit 0
+	# The test may enable readiness before starting the master. Its PID
+	# is published only after the complete master argv has been logged.
+	[ -e "$d/ready" ] && [ -s "$d/master.pid" ] && exit 0
 	echo "Control socket connect: No such file or directory" >&2
 	exit 255 ;;
 *" -O exit "*)
