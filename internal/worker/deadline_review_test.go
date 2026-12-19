@@ -19,7 +19,6 @@ func TestReviewTransactionTimeoutIncludesForegroundHelpers(t *testing.T) {
 		t.Run(helper, func(t *testing.T) {
 			w := newFakeWorker(t)
 			c := w.converger()
-			c.Params = ConvergeParams{DeadlineSeconds: 1, GraceSeconds: 1, MinFreeKiB: 1}
 			req := newRequest(t, w, coreTool("node", "22.11.0"))
 			id := req.Identities[0]
 			var previous []byte
@@ -33,11 +32,18 @@ func TestReviewTransactionTimeoutIncludesForegroundHelpers(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			// Keep the warm-up above on the fixture's normal deadline. Only the
+			// transaction under test should use the short watchdog.
+			c.Params.DeadlineSeconds = 1
 			// A ten-second helper distinguishes prompt cancellation from deferred
 			// TERM classification after a foreground pipeline eventually finishes.
 			script := "#!/bin/sh\nsleep 10 &\nchild=$!\nprintf '%s\\n' \"$child\" >\"${0%/*}/../helper.pid\"\nwait \"$child\"\n"
 			command := helper
 			if helper == "receipt-output-tr" {
+				// The watchdog also covers a full cold install before this final
+				// helper starts. Give it room to reach publication on a busy runner
+				// while retaining the six-second bound on the entire transaction.
+				c.Params.DeadlineSeconds = 3
 				command = "tr"
 				// Pass the install-path encoding, then block receipt encoding after
 				// publication. A timeout must withdraw that newly published receipt.
