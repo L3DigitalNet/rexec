@@ -1,0 +1,33 @@
+name: Public installation
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/adoption.yml"
+      - "testdata/adoption-*.sh"
+
+permissions:
+  contents: read
+
+jobs:
+  debian:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check the acceptance scripts
+        run: shellcheck testdata/adoption-*.sh
+      - name: Prepare a disposable client account
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils genisoimage rsync jq
+          sudo useradd -m -s /bin/bash adopter
+          if [[ -c /dev/kvm ]] && getent group kvm >/dev/null; then sudo usermod -aG kvm adopter; fi
+          sudo install -m 755 testdata/adoption-*.sh /home/adopter/
+      - name: Verify published assets and the Debian 13 guest over SSH
+        run: |
+          sudo -u adopter -H env -i HOME=/home/adopter PATH=/usr/bin:/bin bash /home/adopter/adoption-vm.sh
