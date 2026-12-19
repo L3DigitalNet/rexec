@@ -2,6 +2,7 @@
 
 ## Current snapshot
 
+- The local publication candidate uses the MIT license and proposes GitHub-hosted CI. Publication awaits review.
 - Released and deployed: `v0.10.1` (signed tag at `rev-310`), published 2026-12-13 with the GitHub #27 fix (closed) and the Go 1.27.5 refresh (GO-2026-7038).
   - A lost client no longer holds the worker's cold-install lock: it frees about 1.2 s after a SIGKILLed install and nothing publishes (bug 026).
   - Client-only change: no worker baseline, store generation, configuration schema, or exit-code change; worker is unchanged.

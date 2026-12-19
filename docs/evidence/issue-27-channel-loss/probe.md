@@ -10,11 +10,11 @@ This is the observation the GitHub #27 design depends on: the worker can learn t
 
 ## Environment
 
-| Item                  | Value                                            |
-| --------------------- | ------------------------------------------------ |
-| Worker                | Hostname `rexec`, LXC container, Debian 13.8     |
-| OpenSSH on the worker | `OpenSSH_10.0p2 Debian-7+deb13u4`                |
-| Worker shell          | `dash` as `/bin/sh`                              |
+| Item                  | Value                                             |
+| --------------------- | ------------------------------------------------- |
+| Worker                | Hostname `rexec`, LXC container, Debian 13.8      |
+| OpenSSH on the worker | `OpenSSH_10.0p2 Debian-7+deb13u4`                 |
+| Worker shell          | `dash` as `/bin/sh`                               |
 | Client                | `/usr/bin/ssh` on laptop, `BatchMode=yes`, no pty |
 
 ## Method

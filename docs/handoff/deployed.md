@@ -1,5 +1,7 @@
 # Deployed State
 
+This review copy anonymizes historical identifiers, paths, and project names. The commit IDs cited in historical evidence refer to the original private history. Signature references describe the original releases.
+
 ## Current environments
 
 - `laptop`: published `rexec` v0.10.1, installed 2026-12-13 from the Linux release asset (GitHub #27 fix, Go 1.27.5 refresh).
@@ -70,7 +72,7 @@
 - Rollback: `bin/rexec-v0.5.0.rollback` (sha `599115d31a32421e4e5fa8e5dee6d164a6c7eca142aa1598d0926f78378948af`) proven live post-release.
   - Installed over `bin/rexec`, doctor ready, v0.6.0 restored.
   - The full §12.3 two-step (binary restore + `rexec clean --all` per git_context repository, inode identity) is proven in `released-client-interop.md` T10.10.
-- Prior state (superseded): `laptop` ran v0.5.0 via the published linux-amd64 asset, installed 2026-08-27, sha256 `599115d31a32421e4e5fa8e5dee6d164a6c7eca142aa1598d0926f78378948af`.
+- The laptop ran v0.5.0 from the linux-amd64 asset installed 2026-08-27, SHA-256 `599115d31a32421e4e5fa8e5dee6d164a6c7eca142aa1598d0926f78378948af`.
 - Tag v0.5.0 = `rev-050`, PGP-signed; release run 33130941824 (self-hosted, success).
 - Release also published `rexec-v0.5.0-darwin-arm64` (sha `4dcb9f59c915f0e3250d51aacb1d91bdb2fbc89cf96ced68d2c01e6341cba2d6`), build-only per NFR-005.
 - Ships GitHub #12–#15: `doctor` volume-fill warning and tailnet reachability attribution, relocated invocation scratch, `rexec reclaim`, and confirmed `clean --all` removal.
@@ -112,9 +114,7 @@
   - Ensures files created by remoted commands carry workstation-identical modes.
   - Debian's UPG relaxation to 0002 had broken mode-asserting suites (664 vs 644).
 - Worker addition 2026-08-27: `/tmp` is capped at 16 GiB; `tmpfiles` cleans abandoned `/tmp/rexec-*` contents after 1 day.
-- Release channel: self-hosted release workflow (`.github/workflows/release.yml`), through tag `v0.3.0` (run 31726939222).
-- Release channel (cont.): through tags `v0.4.0` (run 33002673900) and `v0.4.1` (run 33109931960).
-- Release channel (cont.): through tag `v0.5.0` (run 33130941824) and tag `v0.6.0` (run 33466917559).
+- Self-hosted release runs included v0.3.0 (31726939222), v0.4.0 (33002673900), v0.4.1 (33109931960), v0.5.0 (33130941824) and v0.6.0 (33466917559).
 - Rollback: prior v0.1.3 binary bytes and release sums captured; prior fleet configs Git-recoverable.
 - Worker rollback is the manifest-removal switch, proven live (EV-001).
 - Historical Fedora verification remains recorded against `worker`; it is no longer the built-in or scaffolded host.

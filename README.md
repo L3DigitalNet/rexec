@@ -76,3 +76,7 @@ Go work uses the module and toolchain declared in `go.mod`. See the [contributio
 make go-tools
 make go-check
 ```
+
+## License
+
+rexec is available under the [MIT License](LICENSE).
