@@ -11,6 +11,12 @@ RELEASE_PLATFORMS := linux/amd64 darwin/arm64
 
 .PHONY: go-tools go-format go-format-check go-vet go-lint go-test go-build go-audit go-mod-check go-check go-release-build build
 
+.DEFAULT_GOAL := go-tools
+
+.PHONY: docs-check
+docs-check:
+	bash testdata/docs-check.sh
+
 go-tools:
 	mkdir -p .tools/bin
 	curl --fail --location --silent --show-error \
@@ -60,7 +66,8 @@ go-release-build:
 			go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" \
 			-o "dist/rexec-$(VERSION)-$$goos-$$goarch" ./cmd/rexec || exit 1; \
 	done
-	cd dist && sha256sum rexec-$(VERSION)-* > SHA256SUMS
+	bash scripts/release-notices.sh $(RELEASE_PLATFORMS) > dist/NOTICES.txt
+	cd dist && sha256sum rexec-$(VERSION)-* NOTICES.txt > SHA256SUMS
 
 # build produces a stable-path binary (bin/rexec) for local installs, e.g.
 # symlinking into ~/.local/bin; use go-release-build for versioned,

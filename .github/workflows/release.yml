@@ -35,7 +35,7 @@ jobs:
           if assets=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name'); then
             # Published assets are immutable: an incomplete release requires
             # operator investigation rather than uploading replacements.
-            for artifact in dist/rexec-* dist/SHA256SUMS; do
+            for artifact in dist/rexec-* dist/NOTICES.txt dist/SHA256SUMS; do
               if ! grep -Fxq -- "${artifact##*/}" <<< "$assets"; then
                 echo "Release $GITHUB_REF_NAME is missing required asset: ${artifact##*/}" >&2
                 exit 1
@@ -46,6 +46,6 @@ jobs:
               exit 1
             fi
           else
-            gh release create "$GITHUB_REF_NAME" dist/rexec-* dist/SHA256SUMS \
+            gh release create "$GITHUB_REF_NAME" dist/rexec-* dist/NOTICES.txt dist/SHA256SUMS \
               --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
           fi

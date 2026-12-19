@@ -15,8 +15,12 @@ make go-check
 
 `make go-tools` installs the pinned lint tool under `.tools/bin`. For a shorter test run, use `make go-test`. To format Go files, run `make go-format`. To build the CLI, run `make build` and then use `./bin/rexec --version` to check the result.
 
-The editor and agent integrations are optional. The Go build and test commands work without the `example-cli` CLI or agent session hooks.
+## Documentation and handoff
+
+Run `make docs-check` from a Linux checkout with Git, Make, Node.js 24 and npm. The first run downloads pinned versions of Prettier and markdownlint-cli2. It checks tracked Markdown and structured files and verifies the specification identifiers. The Go tests also check that the [CLI reference](docs/usage.md) covers the commands, flags and configuration.
+
+Read the [maintainer handoff](docs/handoff/state.md) before resuming work. Update the linked notes when decisions, priorities or deployment evidence change. No editor extension, agent integration or automatic startup command is required.
 
 ## Open a pull request
 
-Keep the change focused. Describe what users will observe, include regression coverage for behavior changes, and list the checks you ran. Update the CLI help and [usage reference](docs/usage.md) when a change affects commands, options, or configuration. Use the [repository's Markdown checks](AGENTS.md#markdown-and-structured-text-tooling) for documentation changes.
+Keep the change focused. Describe what users will observe, include regression coverage for behavior changes, and list the checks you ran. Update the CLI help and [usage reference](docs/usage.md) when a change affects commands, options, or configuration. Use the documentation checks above for documentation changes.

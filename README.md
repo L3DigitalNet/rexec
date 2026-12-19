@@ -20,10 +20,10 @@ mkdir -p ~/.local/bin
 ln -sf "$PWD/bin/rexec" ~/.local/bin/rexec
 ```
 
-Make sure `~/.local/bin` is on `PATH`. To update, run `git pull && make build`; the symlink keeps pointing at the freshly built binary. On a machine without a clone or a Go toolchain, download a versioned binary (linux-amd64, darwin-arm64) and its `SHA256SUMS` file from [GitHub Releases](https://github.com/L3DigitalNet/rexec/releases). On Linux x86-64, run these commands from the directory containing both files.
+Make sure `~/.local/bin` is on `PATH`. To update, run `git pull && make build`; the symlink keeps pointing at the freshly built binary. Once the release is available, download the binary for your platform (linux-amd64 or darwin-arm64), `NOTICES.txt` and `SHA256SUMS` from [GitHub Releases](https://github.com/L3DigitalNet/rexec/releases). On Linux x86-64, run these commands from the directory containing all three files.
 
 ```bash
-sha256sum --check --ignore-missing SHA256SUMS &&
+grep "  rexec-v0[.]10[.]2-linux-amd64$" SHA256SUMS | sha256sum --check - &&
   install -D -m 0755 rexec-v0.10.2-linux-amd64 ~/.local/bin/rexec
 ```
 
@@ -84,4 +84,4 @@ The public release series starts at `v0.10.2`. Earlier issue numbers, CI runs, s
 
 ## License
 
-rexec is available under the [MIT License](LICENSE).
+rexec is available under the [MIT License](LICENSE). Release downloads include `NOTICES.txt` with the license texts for rexec, the Go runtime and linked modules.

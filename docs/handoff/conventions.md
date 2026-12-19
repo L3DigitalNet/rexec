@@ -1,5 +1,7 @@
 # Project Conventions
 
+These notes describe how rexec has been maintained. The review tools and deployment steps apply only to the original installation.
+
 ## Quick reference
 
 | ID | Convention |
@@ -8,7 +10,7 @@
 | OPS-001 | Rebuild the installed `rexec` binary before running rexec gates after a `.rexec.toml` schema addition. |
 | OPS-002 | Freeze the main working tree while a cross-agent review round is running. |
 | OPS-003 | Frame a worker-side listing of names the client does not control as NUL-terminated records, never as lines. |
-| OPS-004 | Every new client install on laptop is also copied to the build host's `/usr/local/bin/rexec`. |
+| OPS-004 | Keep client versions aligned on hosts that run scheduled reclaim jobs. |
 
 ## GO-001 — Root Makefile owns the Go gate
 
@@ -36,10 +38,8 @@ NUL cannot occur in a filename, so it keeps each name inside its own field. Emit
 
 The rationale is recorded beside `workspaceListScript` in [reclaim.go](../../cmd/rexec/reclaim.go) (H1) and `workspaceEntriesScript` in [manage.go](../../cmd/rexec/manage.go) (M5). `TestParseWorkspaceListingRefusesForgedRows` in [reclaim_test.go](../../cmd/rexec/reclaim_test.go) preserves the forged-row regression case.
 
-## OPS-004 — Copy every new client install to the build host
+## OPS-004 — Keep scheduled reclaim compatible with the worker
 
-Since 2026-10-05 the build host runs its own client at `/usr/local/bin/rexec` for operations's scheduled worker reclaim (`rexec-reclaim.timer`, 05:45/17:45 ET).
+The reference installation runs scheduled cleanup from a second client. When the worker contract or configuration schema changes, an outdated client can stop reclaiming storage.
 
-After installing a release or source build on laptop, `scp bin/rexec` to the host, `install -m 0755` it over `/usr/local/bin/rexec`, and check that `sha256sum` matches `bin/rexec`. Then run `rexec reclaim --older-than 7d --dry-run` from `/var/lib/rexec-reclaim/stub` and update `deployed.md`.
-
-A stale host client keeps working until a release changes the worker contract or config schema. After that the reclaim fails, worker refills, and the fleet digest's `host.rexec_reclaim.fresh` probe fails.
+For installations with scheduled cleanup, update each client and verify its version. Run `rexec reclaim --older-than 7d --dry-run` from the scheduled job’s checkout before resuming automatic cleanup.

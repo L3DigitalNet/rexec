@@ -46,7 +46,7 @@ case "$1 $2" in
     [[ "$RELEASE_CASE" == absent ]] || exit 90
     [[ " $* " == *' --verify-tag '* ]] || exit 93
     shift 3
-    for expected in dist/rexec-v1.2.3-linux-amd64 dist/rexec-v1.2.3-darwin-arm64 dist/rexec-v1.2.3-extra dist/SHA256SUMS; do
+    for expected in dist/rexec-v1.2.3-linux-amd64 dist/rexec-v1.2.3-darwin-arm64 dist/rexec-v1.2.3-extra dist/NOTICES.txt dist/SHA256SUMS; do
       found=false
       for arg in "$@"; do [[ "$arg" != "$expected" ]] || found=true; done
       "$found" || exit 91
@@ -57,9 +57,9 @@ esac
 FAKE_GH
 chmod +x "$test_dir/bin/gh"
 touch "$test_dir/dist/rexec-v1.2.3-linux-amd64" "$test_dir/dist/rexec-v1.2.3-darwin-arm64" \
-  "$test_dir/dist/rexec-v1.2.3-extra" "$test_dir/dist/SHA256SUMS"
+  "$test_dir/dist/rexec-v1.2.3-extra" "$test_dir/dist/NOTICES.txt" "$test_dir/dist/SHA256SUMS"
 export PATH="$test_dir/bin:$PATH" GH_CALLS="$test_dir/calls"
-all_assets=$'rexec-v1.2.3-linux-amd64\nrexec-v1.2.3-darwin-arm64\nrexec-v1.2.3-extra\nSHA256SUMS'
+all_assets=$'rexec-v1.2.3-linux-amd64\nrexec-v1.2.3-darwin-arm64\nrexec-v1.2.3-extra\nNOTICES.txt\nSHA256SUMS'
 
 run_case() {
   local scenario=$1 assets=$2 expected_exit=$3 actual_exit=0
@@ -90,9 +90,10 @@ run_case() {
 }
 
 run_case empty '' failure
-run_case missing-binary $'rexec-v1.2.3-linux-amd64\nrexec-v1.2.3-extra\nSHA256SUMS' failure
-run_case missing-checksums $'rexec-v1.2.3-linux-amd64\nrexec-v1.2.3-darwin-arm64\nrexec-v1.2.3-extra' failure
-run_case missing-extra $'rexec-v1.2.3-linux-amd64\nrexec-v1.2.3-darwin-arm64\nSHA256SUMS' failure
+run_case missing-binary $'rexec-v1.2.3-linux-amd64\nrexec-v1.2.3-extra\nNOTICES.txt\nSHA256SUMS' failure
+run_case missing-checksums $'rexec-v1.2.3-linux-amd64\nrexec-v1.2.3-darwin-arm64\nrexec-v1.2.3-extra\nNOTICES.txt' failure
+run_case missing-extra $'rexec-v1.2.3-linux-amd64\nrexec-v1.2.3-darwin-arm64\nNOTICES.txt\nSHA256SUMS' failure
+run_case missing-notices $'rexec-v1.2.3-linux-amd64\nrexec-v1.2.3-darwin-arm64\nrexec-v1.2.3-extra\nSHA256SUMS' failure
 run_case complete "$all_assets" success
 run_case mismatch "$all_assets" failure
 run_case unreadable "$all_assets" failure

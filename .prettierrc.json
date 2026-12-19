@@ -1,0 +1,10 @@
+{
+	"printWidth": 88,
+	"useTabs": true,
+	"proseWrap": "never",
+	"objectWrap": "collapse",
+	"overrides": [
+		{ "files": "*.md", "options": { "singleQuote": true } },
+		{ "files": "*.jsonc", "options": { "trailingComma": "none" } }
+	]
+}

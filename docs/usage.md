@@ -42,10 +42,10 @@ mkdir -p ~/.local/bin
 ln -sf "$PWD/bin/rexec" ~/.local/bin/rexec
 ```
 
-Make sure `~/.local/bin` is on `PATH`. Update with `git pull && make build`; `rexec --version` reports the release version. Machines without a clone or a Go toolchain can instead download a versioned binary (linux-amd64, darwin-arm64) and its `SHA256SUMS` file from [GitHub Releases](https://github.com/L3DigitalNet/rexec/releases). On Linux x86-64, run these commands from the directory containing both files.
+Make sure `~/.local/bin` is on `PATH`. Update with `git pull && make build`; `rexec --version` reports the release version. Once the release is available, download the binary for your platform (linux-amd64 or darwin-arm64), `NOTICES.txt` and `SHA256SUMS` from [GitHub Releases](https://github.com/L3DigitalNet/rexec/releases). On Linux x86-64, run these commands from the directory containing all three files.
 
 ```bash
-sha256sum --check --ignore-missing SHA256SUMS &&
+grep "  rexec-v0[.]10[.]2-linux-amd64$" SHA256SUMS | sha256sum --check - &&
   install -D -m 0755 rexec-v0.10.2-linux-amd64 ~/.local/bin/rexec
 ```
 

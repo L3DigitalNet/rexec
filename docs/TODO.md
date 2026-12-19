@@ -1,10 +1,10 @@
 # Project Tasks
 
-## User tasks
+## Maintainer requests
 
-Add maintainer requests here with a link to the related issue.
+Use this section for priorities agreed with maintainers. Link the relevant issue when available.
 
-## Agent tasks
+## Engineering tasks
 
 ### From the 2026-08-26 fleet usage review
 
