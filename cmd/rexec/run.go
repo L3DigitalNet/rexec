@@ -1087,7 +1087,7 @@ if [ -L "$root" ] || [ ! -d "$root" ]; then
   exit 70
 fi
 if ! { command exec 8<"$root"; } 2>/dev/null || ! flock -x 8; then
-  printf 'rexec: cannot lock the scratch root %s\n' "$root" >&2
+  printf 'rexec: cannot lock the scratch root %s. Check the SSH account permissions and run the worker installer with --check.\n' "$root" >&2
   exit 70
 fi
 if [ -L "$parent" ] || { [ -e "$parent" ] && [ ! -d "$parent" ]; }; then

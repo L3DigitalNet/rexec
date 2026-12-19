@@ -44,3 +44,13 @@ func TestEnsureWorkspaceRefusesAWorktreeOutsideItsWorkspace(t *testing.T) {
 		t.Errorf("a command was built for a refused path: %q", f.calls[0].Argv)
 	}
 }
+
+func TestWorkspaceSessionFailureSuggestsCheckingMaxSessions(t *testing.T) {
+	f := &fakeRunner{responses: []response{{code: 255, stderr: "private banner"}}}
+	err := testClient(f).EnsureWorkspace(context.Background(),
+		"/srv/rexec/workspaces/repo", "/srv/rexec/workspaces/repo/worktree")
+	if KindOf(err) != ControlFailure || !strings.Contains(err.Error(), "MaxSessions") ||
+		!strings.Contains(err.Error(), "ssh exited 255") || strings.Contains(err.Error(), "private banner") {
+		t.Errorf("workspace failure = %v, want a classified SSH failure with a safe session-limit hint", err)
+	}
+}

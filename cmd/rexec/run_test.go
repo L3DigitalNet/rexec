@@ -3564,3 +3564,24 @@ func TestRunWrapperRetainsItsLeaseThroughAGuardedOpen(t *testing.T) {
 		}
 	}
 }
+
+func TestWrapperScratchLockFailureReportsRemedyWithoutRunningCommand(t *testing.T) {
+	requireCustodyTooling(t)
+	workspace := t.TempDir()
+	f := stageWrapperFixture(t, workspace)
+	marker := filepath.Join(workspace, "started")
+	stubDir := t.TempDir()
+	// Fail only the scratch lock. Directory permissions alone cannot force a
+	// denial when the test runs as root.
+	shim := "#!/bin/sh\nif [ \"$*\" = \"-x 8\" ]; then exit 1; fi\nexec " + shellQuote(exclusionFlock(t)) + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(stubDir, "flock"), []byte(shim), 0o700); err != nil { // #nosec G306 -- only the test user can execute this shim.
+		t.Fatal(err)
+	}
+	res := runWrapperWithPath(t, stubDir, f.triple, workspace, f.object, "touch", marker)
+	if res.code != 70 || !strings.Contains(res.err, "scratch root") || !strings.Contains(res.err, "--check") {
+		t.Errorf("scratch lock failure = %d %q, want status 70 and installer remedy", res.code, res.err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("expected no command marker, got %v", err)
+	}
+}

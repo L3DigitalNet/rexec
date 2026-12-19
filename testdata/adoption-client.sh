@@ -70,12 +70,19 @@ admin 'mv /opt/rexec/worker/manifest /opt/rexec/worker/saved'
 refused 20 'cannot read /opt/rexec/worker/manifest'
 tail -1 "$history" | jq -e '.reason == "worker_compatibility_mismatch"'
 admin 'mv /opt/rexec/worker/saved /opt/rexec/worker/manifest'
-admin 'mv /usr/local/bin/mise /usr/local/bin/mise.real
-printf "#!/bin/sh\\necho 0.0.1\\n" > /usr/local/bin/mise
-chmod 755 /usr/local/bin/mise'
-refused 20 'mise_version mismatch'
+# Both public clients use the same worker contract. Install a different real
+# mise release in the guest to exercise rejection and rollback of the pair.
+admin 'cd /root/verified
+curl -q -fsSL --proto "=https" --retry 3 --max-time 300 -o mise.other \
+  https://github.com/jdx/mise/releases/download/v2026.8.2/mise-v2026.8.2-linux-x64
+echo "9a6c2a8b6fe77c98f1d210b4b3cbd2a0cf31886ad1baf10698757a3234c678c1  mise.other" | sha256sum --check -
+mv /usr/local/bin/mise /usr/local/bin/mise.real
+install -m 0755 mise.other /usr/local/bin/mise'
+refused 20 'mise_version mismatch.*2026[.]8[.]2'
 tail -1 "$history" | jq -e '.reason == "worker_compatibility_mismatch"'
-admin 'mv /usr/local/bin/mise.real /usr/local/bin/mise'
+admin 'mv /usr/local/bin/mise.real /usr/local/bin/mise
+cd /root/verified
+bash rexec-*-worker-debian13-amd64.sh --check builder'
 client "$previous"
 rexec -- true
 client "$tag"

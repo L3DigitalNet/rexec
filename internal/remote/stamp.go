@@ -3,6 +3,7 @@ package remote
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path"
 	"strings"
 
@@ -46,18 +47,11 @@ const WorkspaceStampName = "last-used"
 // be written is a workspace that cannot be protected. Failing the invocation
 // here is loud and recoverable; a silently unrefreshed stamp is neither.
 //
-// This is NOT a workspace's bootstrap path any more, and its signature and
-// behavior are retained for one caller: the FR-029 Git-context reference, which
-// is not a workspace and carries no exclusion object. A workspace's bootstrap is
-// [Client.StartExclusionHolder], which performs this same mkdir and touch under
-// the arbitration lock and publishes the workspace's exclusion object
-// ([ExclusionObjectName]) inside that same held window. The split is forced
-// rather than stylistic (plan D-001): FR-031 requires the arbitration lock to be
-// held across workspace creation, object creation, the shared acquisition and
-// the revalidation, and a control op's hold dies with its round trip, so a
-// separate call here could not still be holding the root when the holder
-// acquires. Creating a workspace's mirror through this function instead of
-// through a holder creates it outside that arbitration.
+// Run and sync refresh the stamp while [Client.StartExclusionHolder] holds
+// the workspace open. Only the holder can bootstrap a workspace because
+// creation, exclusion-object publication and lock acquisition must share
+// the same arbitration window (FR-031). The Git-context reference reuses
+// this operation directly because it has no exclusion object.
 func (c *Client) EnsureWorkspace(ctx context.Context, workspace, worktree string) error {
 	if strings.TrimSpace(workspace) == "" || strings.TrimSpace(worktree) == "" {
 		return &Error{
@@ -76,5 +70,11 @@ func (c *Client) EnsureWorkspace(ctx context.Context, workspace, worktree string
 	stamp := path.Join(workspace, WorkspaceStampName)
 	cmd := shell.QuoteCommand([]string{"mkdir", "-p", "--", worktree}) +
 		" && " + shell.QuoteCommand([]string{"touch", "--", stamp})
-	return c.runControl(ctx, "workspace", cmd)
+	err := c.runControl(ctx, "workspace", cmd)
+	if KindOf(err) == ControlFailure {
+		// The exclusion holder already occupies one SSH session. A separate
+		// doctor probe can succeed even when sshd refuses this second one.
+		return fmt.Errorf("%w. Check the SSH connection. If standalone SSH works, verify that sshd allows at least three sessions per connection (MaxSessions)", err)
+	}
+	return err
 }
