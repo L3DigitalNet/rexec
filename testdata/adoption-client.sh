@@ -68,11 +68,13 @@ refused() {
 }
 admin 'mv /opt/rexec/worker/manifest /opt/rexec/worker/saved'
 refused 20 'cannot read /opt/rexec/worker/manifest'
+tail -1 "$history" | jq -e '.reason == "worker_compatibility_mismatch"'
 admin 'mv /opt/rexec/worker/saved /opt/rexec/worker/manifest'
 admin 'mv /usr/local/bin/mise /usr/local/bin/mise.real
 printf "#!/bin/sh\\necho 0.0.1\\n" > /usr/local/bin/mise
 chmod 755 /usr/local/bin/mise'
 refused 20 'mise_version mismatch'
+tail -1 "$history" | jq -e '.reason == "worker_compatibility_mismatch"'
 admin 'mv /usr/local/bin/mise.real /usr/local/bin/mise'
 client "$previous"
 rexec -- true
@@ -85,20 +87,34 @@ admin 'chmod 700 /srv/rexec/s'
 admin 'echo "MaxSessions 1" > /etc/ssh/sshd_config.d/00-limit.conf
 systemctl reload ssh
 sshd -T | grep -x "maxsessions 1"'
-refused 22 'sync|transfer|session'
+wait_for_ssh() {
+  for delay in 1 2 3 4 5; do
+    if ssh build-box true; then return; fi
+    sleep "$delay"
+  done
+  return 1
+}
+wait_for_ssh
+rexec doctor
+refused 20 "ssh exited 255"
+tail -1 "$history" | jq -e '.phase == "layout" and .outcome == "worker_unavailable"'
 admin 'rm /etc/ssh/sshd_config.d/00-limit.conf
 systemctl reload ssh'
+wait_for_ssh
 rexec -- true
 
 # Limit only the empty tool volume. Never fill the guest disk to provoke ENOSPC.
 sed -i '/^\[tools\]$/a go = "1.27.5"' .rexec.toml
 receipts() { ssh build-box 'find /srv/rexec/store-v2/receipts -type f -printf "%f %i %T+\n"'; }
-[[ -z $(receipts) ]]
+snapshot=$(receipts)
+[[ -z $snapshot ]]
 # Resolve the UID inside the guest.
 # shellcheck disable=SC2016
 admin 'mount -t tmpfs -o size=64M,mode=0700,uid=$(id -u builder) tmpfs /srv/rexec/store-v2/tools'
 refused 25 'free space|capacity'
-[[ -z $(receipts) ]]
+tail -1 "$history" | jq -e '.reason == "worker_capacity_exhausted"'
+snapshot=$(receipts)
+[[ -z $snapshot ]]
 admin 'umount /srv/rexec/store-v2/tools'
 expect_status 3 rexec setup --check
 rexec setup
@@ -106,6 +122,7 @@ cold=$(receipts)
 [[ -n $cold ]]
 rexec setup --check
 rexec -- go version | grep -F 'go1.27.5 linux/amd64'
+tail -1 "$history" | jq -e '.tools_installed == 0 and .tools_warm == 1'
 [[ $(receipts) == "$cold" ]]
 workspace=$(rexec path)
 [[ $workspace == /srv/rexec/workspaces/* ]]

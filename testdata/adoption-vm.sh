@@ -11,7 +11,7 @@ trap 'echo "VM test failed at line $LINENO" >&2' ERR
 repo=https://github.com/L3DigitalNet/rexec
 tag=v0.12.0
 previous=v0.11.0
-fetch() { curl -q -fsSL --proto '=https' --retry 3 -o "$2" "$1"; }
+fetch() { curl -q -fsSL --proto '=https' --retry 3 --max-time 300 -o "$2" "$1"; }
 export GIT_TERMINAL_PROMPT=0
 git clone --no-checkout --depth 1 --branch "$tag" "$repo.git" source
 [[ $(git -C source rev-parse "$tag") == f83956543d39599b87f2b37f07c56f3f2cc30e2e ]]
@@ -26,6 +26,8 @@ for release in "$previous" "$tag"; do
 done
 echo "03dfa762d5973273fbcd8592ecad1547d7a6790525567b5b52710ea22b3a4001  rexec-$previous-linux-amd64" | sha256sum -c -
 echo "0852ed9f1ca45c2ea2248440cecee7dcb290b83063e3ac7329e109fd9b52fa93  rexec-$tag-linux-amd64" | sha256sum -c -
+fetch "$base/NOTICES.txt" NOTICES.txt
+awk '$2 == "NOTICES.txt" { print }' "$tag.sums" | sha256sum --check -
 installer=rexec-$tag-worker-debian13-amd64.sh
 manifest=rexec-$tag-worker.manifest
 git -C source show "$tag:scripts/install-worker.sh" | cmp - "$installer"
@@ -41,6 +43,8 @@ echo "95353a3ba8480eb3560ccbb6cff82738d9d0fb066cc30fff9ce8d6978468f8cb82d5b935b8
 qemu-img resize "$image" 25G
 for key in host bootstrapper builder; do
   ssh-keygen -q -t ed25519 -N '' -f ".ssh/$key"
+  chmod 600 ".ssh/$key"
+  [[ $(stat -c %a ".ssh/$key") == 600 ]]
 done
 cat > user-data <<EOF
 #cloud-config
@@ -85,11 +89,14 @@ trap 'kill "$guest" 2>/dev/null || true; wait "$guest" || true' EXIT
 for attempt in {1..90}; do
   kill -0 "$guest"
   if ssh install-box true 2>boot-error; then break; fi
-  if (( attempt == 90 )); then cat boot-error; exit 1; fi
+  if (( attempt == 90 )) || grep -Eq "bad permissions|Permission denied|Host key verification failed" boot-error; then
+    cat boot-error >&2
+    exit 1
+  fi
   sleep 3
 done
 ssh install-box 'sudo cloud-init status --wait && cat /etc/debian_version && uname -m'
-ssh build-box 'test "$(id -un)" = builder && ! sudo -n true'
+ssh build-box 'test "$(id -un)" = builder && command -v sudo && ! sudo -n true'
 scp "$installer" "$manifest" "$tag.sums" install-box:
 # Only these locally selected, fixed release filenames belong in the remote argv.
 # shellcheck disable=SC2029
@@ -111,4 +118,5 @@ bash "$1" --plan builder | grep -F 'No changes planned.'
 cmp "$2" /opt/rexec/worker/manifest
 [[ $(baseline) == "$before" ]]
 ADMIN
+ssh build-box 'test ! -w /opt/rexec/worker/manifest && test ! -w /usr/local/bin/mise && command -v mise && mise --version'
 bash ./adoption-client.sh "$previous" "$tag"
