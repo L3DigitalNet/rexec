@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Test the actual publish step with a fake gh; no GitHub credentials or network
-# are used. Requires Bash, awk and sed to execute the extracted workflow step,
+# are used. Requires Bash and awk to execute the extracted workflow step,
 # plus grep and coreutils to assert calls and create isolated fixtures.
 set -euo pipefail
 
@@ -8,9 +8,24 @@ repo_root=$(cd "$(dirname "$0")/.." && pwd)
 test_dir=$(mktemp -d)
 trap 'rm -rf "$test_dir"' EXIT
 mkdir -p "$test_dir/bin" "$test_dir/dist"
-awk '/^        run: \|/ { capture = 1; next } capture { sub(/^          /, ""); print }' \
-  "$repo_root/.github/workflows/release.yml" |
-  sed 's/${{ github.ref_name }}/v-test/g' > "$test_dir/publish.sh"
+extract_step() {
+  awk -v name="$1" '
+    /^      - / {capture = 0; selected = ($0 == "      - name: " name)}
+    selected && /^        run: \|/ {capture = 1; next}
+    capture {sub(/^          /, ""); print}
+  ' "$repo_root/.github/workflows/release.yml"
+}
+extract_step "Validate release tag" > "$test_dir/tag.sh"
+extract_step "Publish GitHub release" > "$test_dir/publish.sh"
+test -s "$test_dir/tag.sh" && test -s "$test_dir/publish.sh" || exit 1
+export GITHUB_REF_NAME=v1.2.3
+bash "$test_dir/tag.sh"
+GITHUB_REF_NAME=v1.2.3-rc.1 bash "$test_dir/tag.sh"
+if GITHUB_REF_NAME='v1.2.3/invalid' bash "$test_dir/tag.sh"; then
+  echo "FAIL invalid release tag" >&2
+  exit 1
+fi
+echo "PASS release tag validation"
 bash -n "$test_dir/publish.sh"
 cat > "$test_dir/bin/gh" <<'FAKE_GH'
 #!/usr/bin/env bash
@@ -23,10 +38,15 @@ case "$1 $2" in
       printf '%s\n' "$RELEASE_ASSETS"
     fi
     ;;
+  'release download')
+    [[ "$RELEASE_CASE" != unreadable ]] || exit 1
+    if [[ "$RELEASE_CASE" == mismatch ]]; then echo stale; else cat dist/SHA256SUMS; fi
+    ;;
   'release create')
     [[ "$RELEASE_CASE" == absent ]] || exit 90
+    [[ " $* " == *' --verify-tag '* ]] || exit 93
     shift 3
-    for expected in dist/rexec-v-test-linux-amd64 dist/rexec-v-test-darwin-arm64 dist/rexec-v-test-extra dist/SHA256SUMS; do
+    for expected in dist/rexec-v1.2.3-linux-amd64 dist/rexec-v1.2.3-darwin-arm64 dist/rexec-v1.2.3-extra dist/SHA256SUMS; do
       found=false
       for arg in "$@"; do [[ "$arg" != "$expected" ]] || found=true; done
       "$found" || exit 91
@@ -36,10 +56,10 @@ case "$1 $2" in
 esac
 FAKE_GH
 chmod +x "$test_dir/bin/gh"
-touch "$test_dir/dist/rexec-v-test-linux-amd64" "$test_dir/dist/rexec-v-test-darwin-arm64" \
-  "$test_dir/dist/rexec-v-test-extra" "$test_dir/dist/SHA256SUMS"
+touch "$test_dir/dist/rexec-v1.2.3-linux-amd64" "$test_dir/dist/rexec-v1.2.3-darwin-arm64" \
+  "$test_dir/dist/rexec-v1.2.3-extra" "$test_dir/dist/SHA256SUMS"
 export PATH="$test_dir/bin:$PATH" GH_CALLS="$test_dir/calls"
-all_assets=$'rexec-v-test-linux-amd64\nrexec-v-test-darwin-arm64\nrexec-v-test-extra\nSHA256SUMS'
+all_assets=$'rexec-v1.2.3-linux-amd64\nrexec-v1.2.3-darwin-arm64\nrexec-v1.2.3-extra\nSHA256SUMS'
 
 run_case() {
   local scenario=$1 assets=$2 expected_exit=$3 actual_exit=0
@@ -58,7 +78,10 @@ run_case() {
       exit 1
     fi
     if [[ "$expected_exit" == failure ]]; then
-      grep -q 'missing required asset' "$test_dir/output"
+      case "$scenario" in
+        mismatch|unreadable) grep -q 'different or unreadable checksums' "$test_dir/output" ;;
+        *) grep -q 'missing required asset' "$test_dir/output" ;;
+      esac
     fi
   else
     grep -q '^release create ' "$GH_CALLS"
@@ -67,8 +90,10 @@ run_case() {
 }
 
 run_case empty '' failure
-run_case missing-binary $'rexec-v-test-linux-amd64\nrexec-v-test-extra\nSHA256SUMS' failure
-run_case missing-checksums $'rexec-v-test-linux-amd64\nrexec-v-test-darwin-arm64\nrexec-v-test-extra' failure
-run_case missing-extra $'rexec-v-test-linux-amd64\nrexec-v-test-darwin-arm64\nSHA256SUMS' failure
+run_case missing-binary $'rexec-v1.2.3-linux-amd64\nrexec-v1.2.3-extra\nSHA256SUMS' failure
+run_case missing-checksums $'rexec-v1.2.3-linux-amd64\nrexec-v1.2.3-darwin-arm64\nrexec-v1.2.3-extra' failure
+run_case missing-extra $'rexec-v1.2.3-linux-amd64\nrexec-v1.2.3-darwin-arm64\nSHA256SUMS' failure
 run_case complete "$all_assets" success
+run_case mismatch "$all_assets" failure
+run_case unreadable "$all_assets" failure
 run_case absent '' success

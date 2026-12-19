@@ -1,6 +1,6 @@
 # Deployed State
 
-This review copy anonymizes historical identifiers, paths, and project names. The commit IDs cited in historical evidence refer to the original private history. Signature references describe the original releases.
+This review copy anonymizes historical identifiers, paths, and project names. The [revision index](../historical-revisions.tsv) maps `rev-NNN` labels to the corresponding public commits. Signature references describe the original releases. The local `v0.10.2` candidate is pending publication. The installed release is `v0.10.1`.
 
 ## Current environments
 

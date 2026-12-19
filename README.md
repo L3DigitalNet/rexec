@@ -13,22 +13,23 @@ Use a worker and project code you trust. Files ignored by Git can still reach th
 Install the CLI by cloning and building, then symlinking the binary onto your `PATH`:
 
 ```bash
-git clone git@github.com:L3DigitalNet/rexec.git
+git clone https://github.com/L3DigitalNet/rexec.git
 cd rexec
 make build
 mkdir -p ~/.local/bin
 ln -sf "$PWD/bin/rexec" ~/.local/bin/rexec
 ```
 
-Make sure `~/.local/bin` is on `PATH`. To update, run `git pull && make build`; the symlink keeps pointing at the freshly built binary. On a machine without a clone or a Go toolchain, download a versioned binary (linux-amd64, darwin-arm64) with a checksum from the [GitHub Releases](https://github.com/L3DigitalNet/rexec/releases) page instead, and install it under the plain `rexec` name:
+Make sure `~/.local/bin` is on `PATH`. To update, run `git pull && make build`; the symlink keeps pointing at the freshly built binary. On a machine without a clone or a Go toolchain, download a versioned binary (linux-amd64, darwin-arm64) and its `SHA256SUMS` file from [GitHub Releases](https://github.com/L3DigitalNet/rexec/releases). On Linux x86-64, run these commands from the directory containing both files.
 
 ```bash
-install -m 0755 rexec-v0.10.1-linux-amd64 ~/.local/bin/rexec
+sha256sum --check --ignore-missing SHA256SUMS &&
+  install -D -m 0755 rexec-v0.10.2-linux-amd64 ~/.local/bin/rexec
 ```
 
 `go install ./cmd/rexec` also remains available as a from-source path.
 
-Write the repository's configuration, from inside the repository:
+Change to the Git repository whose commands you want to run. If it already has a `.rexec.toml`, review its settings and skip initialization. Otherwise, run the following command from its root.
 
 ```bash
 rexec config init
@@ -36,7 +37,7 @@ rexec config init
 
 That creates `<repository-root>/.rexec.toml` with every key, its compiled default, and a one-line explanation, and only `schema` and `host` active. Set `host` to an alias already configured in `~/.ssh/config`; `rexec` does not duplicate hostname, user, or key configuration that belongs there. This one file plus the compiled defaults are the whole of effective configuration: there is no user-level file. Run `rexec config show` to see the effective values with each value's source, and `rexec help config` to read the same reference without writing a file.
 
-Confirm the worker is ready, then converge it to the declared package and tool baseline:
+Start with a worker that meets the [worker requirements](docs/usage.md#prerequisites). `rexec setup` installs project dependencies on an existing worker. It cannot turn a fresh SSH server into a worker.
 
 ```bash
 rexec doctor
@@ -76,6 +77,10 @@ Go work uses the module and toolchain declared in `go.mod`. See the [contributio
 make go-tools
 make go-check
 ```
+
+## Earlier releases
+
+The public release series starts at `v0.10.2`. Earlier issue numbers, CI runs, signatures and deployment records refer to the original private repository. The [revision index](docs/historical-revisions.tsv) maps historical labels such as `rev-310` to the corresponding commits in this repository.
 
 ## License
 
