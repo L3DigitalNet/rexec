@@ -28,8 +28,8 @@ import (
 //  2. It runs only on connect-level failures. An authentication or BatchMode
 //     rejection already proves the packets reached sshd, so a tailnet report
 //     there would be noise pointing at the wrong layer.
-//  3. Every failure of the probe itself degrades to a sentence. Missing
-//     binary, non-zero exit, timeout and malformed JSON all produce text; none
+//  3. Skip diagnosis when Tailscale is absent. Non-zero exits,
+//     timeouts and malformed JSON produce text. No failure
 //     propagates an error, because a diagnostic aid must not be able to break
 //     the diagnostic it decorates.
 
@@ -135,7 +135,10 @@ func tailnetNote(ctx context.Context, host string, failure error) string {
 	if failure == nil || !isConnectLevelFailure(failure.Error()) {
 		return ""
 	}
-	return " — " + tailnetDiagnosis(ctx, host)
+	if note := tailnetDiagnosis(ctx, host); note != "" {
+		return " — " + note
+	}
+	return ""
 }
 
 // isConnectLevelFailure reports whether an ssh failure text means the
@@ -151,11 +154,10 @@ func isConnectLevelFailure(text string) bool {
 }
 
 // tailnetDiagnosis probes the local tailscale client and describes the
-// configured host's peer state in one clause. It never returns an empty
-// string: a probe that cannot answer says so.
+// configured host's peer state when the client is installed.
 func tailnetDiagnosis(ctx context.Context, host string) string {
 	if _, err := lookPath("tailscale"); err != nil {
-		return "tailnet: tailscale not installed"
+		return ""
 	}
 	ctx, cancel := context.WithTimeout(ctx, diagnosisTimeout)
 	defer cancel()

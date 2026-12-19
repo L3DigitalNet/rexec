@@ -62,30 +62,25 @@ install -d -o builder -m 0700 /home/builder/.ssh
 install -o builder -m 0600 /root/.ssh/id_ed25519.pub /home/builder/.ssh/authorized_keys
 echo "127.0.0.1 $(cat /etc/ssh/ssh_host_ed25519_key.pub)" > /root/.ssh/known_hosts
 cat > /root/.ssh/config <<'SSH'
-Host build-box
+Host rexec
   HostName 127.0.0.1
   User builder
   StrictHostKeyChecking yes
   HostKeyAlgorithms ssh-ed25519
 SSH
 /usr/sbin/sshd -o ListenAddress=127.0.0.1 -o PasswordAuthentication=no
-ssh -o BatchMode=yes build-box 'test "$(id -un)" = builder && mise --version'
+ssh -o BatchMode=yes rexec 'test "$(id -un)" = builder && mise --version'
 mkdir /root/sample
 cd /root/sample
 git init -q
-cat > .rexec.toml <<'TOML'
-schema = 1
-[remote]
-host = "build-box"
-[provision.debian]
-packages = []
-[sync]
-exclude = [".env"]
-TOML
+/client config init
 echo private-test-marker > .env
 echo sample > input.txt
-/client doctor
+/client preview > /tmp/preview
+grep -Fx input.txt /tmp/preview
+if grep -Fx .env /tmp/preview; then exit 1; fi
 /client setup --check
+/client doctor
 # Expand the account check on the worker.
 # shellcheck disable=SC2016
 /client --pull output.txt -- sh -ec 'test "$(id -un)" = builder && test ! -e .env && cp input.txt output.txt'

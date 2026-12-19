@@ -113,6 +113,8 @@ func dispatch(ctx context.Context, inv targetInvocation) (int, error) {
 		return 0, nil
 	case "status":
 		return cmdStatus(ctx, inv)
+	case "preview":
+		return cmdPreview(ctx, inv)
 	case "routing":
 		return cmdRouting(ctx, inv)
 	case "history":

@@ -3,7 +3,6 @@
 ## Maintainer requests
 
 - Follow the [worker guide](worker.md) on a clean Debian 13 VM outside the reference environment. The automated test uses a disposable container.
-- Review first-run configuration defaults and transfer visibility against the [adoption assessment](reviews/2026-12-19-rexec-public-adoption.md).
 
 ## Engineering tasks
 

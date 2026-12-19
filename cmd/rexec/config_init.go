@@ -33,11 +33,8 @@ const configFilePerm fs.FileMode = 0o600
 
 // rootConfigTemplate is the annotated schema-1 root configuration.
 //
-// Every commented key shows its compiled default, so the file doubles as the
-// reference `rexec config show` renders at runtime. Only `schema` and
-// `remote.host` are active. `schema` is the one key with no default; the host
-// line restates the compiled default rather than omitting it, because a
-// destination worth grepping for should be visible in the file that names it.
+// A new project requests no Debian packages and excludes common sensitive files.
+// Keep those choices explicit so omitted keys in existing files retain their meaning.
 const rootConfigTemplate = `# rexec repository configuration (.rexec.toml), committed with the repository.
 #
 # This is the only configuration rexec reads. It must be a regular file at the
@@ -148,7 +145,12 @@ host = "rexec"
 
 # exclude: extra rsync exclude patterns, applied after the mandatory .git and .rexec/
 # rules and the built-in defaults. This is the only configured exclusion authority.
-#exclude = [".env", ".env.*", "scratch/"]
+# Review this list before the first sync. .env.* also matches .env.example.
+# Git-ignored files can transfer. Run "rexec preview" to check the paths.
+exclude = [
+  ".env", ".env.*", ".netrc", ".npmrc", ".ssh/", "*.key", "*.pem",
+  "id_rsa", "id_dsa", "id_ecdsa", "id_ecdsa_sk", "id_ed25519", "id_ed25519_sk",
+]
 
 # preserve: exact repository-relative paths withheld from the sender and protected from
 # receiver deletion, so worker-generated state remains when the path is absent locally.
@@ -209,7 +211,8 @@ host = "rexec"
 # Omitted, this is the compiled worker baseline. A declared list REPLACES that baseline
 # rather than extending it, so declaring one package converges exactly that package —
 # which is how a repository deliberately narrows its worker.
-#packages = ["cmake", "ninja-build"]
+# Start without package requests. For example, change [] to ["cmake", "ninja-build"].
+packages = []
 
 # additional_packages: extend whichever list applies above. When packages is omitted,
 # these are added to the compiled baseline; when packages is declared (even empty),
@@ -263,7 +266,7 @@ func cmdConfigInitTarget(inv targetInvocation) (int, error) {
 		return statusClientOrCancelled, err
 	}
 	fmt.Printf("wrote %s\n", target)
-	fmt.Println("edit it, then run: rexec doctor")
+	fmt.Println("review the worker and exclusions, then run: rexec preview")
 	return 0, nil
 }
 

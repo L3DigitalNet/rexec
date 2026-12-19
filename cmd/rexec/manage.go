@@ -1566,7 +1566,7 @@ func doctorVerdict(c *checklist, rec *runRecorder) (int, error) {
 func doctorChecks(ctx context.Context, rc *runContext, c *checklist, rec *runRecorder) {
 	for _, tool := range []string{"git", "rsync", "ssh"} {
 		if p, err := osexec.LookPath(tool); err != nil {
-			c.fail("%s available locally: %v", tool, err)
+			c.fail("%s available locally: %v. Install %s on the client and check PATH", tool, err, tool)
 		} else {
 			c.ok("%s available locally (%s)", tool, p)
 		}
@@ -1582,7 +1582,7 @@ func doctorChecks(ctx context.Context, rc *runContext, c *checklist, rec *runRec
 		// The tailnet suffix is diagnosis only (see doctor_reach.go): it names
 		// the layer to investigate and is empty for non-connect-level
 		// failures, so the check's [fail] verdict and text are unchanged.
-		c.fail("worker %s reachable: %v%s", rc.root.Remote.Host, preflightErr,
+		c.fail("worker %s reachable: %v. Check remote.host, ~/.ssh/config and noninteractive SSH access%s", rc.root.Remote.Host, preflightErr,
 			tailnetNote(ctx, rc.root.Remote.Host, preflightErr))
 		c.skip("remaining worker checks (no usable ssh connection to %s)", rc.root.Remote.Host)
 		return

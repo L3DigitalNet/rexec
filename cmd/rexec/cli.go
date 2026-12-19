@@ -522,7 +522,7 @@ type targetInvocation struct {
 func (inv targetInvocation) isRun() bool { return inv.sub == "" }
 
 // targetSubcommands is the complete target subcommand inventory (IR-001).
-var targetSubcommands = []string{"setup", "doctor", "sync", "path", "clean", "reclaim", "config", "help", "version", "status", "routing", "history"}
+var targetSubcommands = []string{"setup", "doctor", "sync", "preview", "path", "clean", "reclaim", "config", "help", "version", "status", "routing", "history"}
 
 // removedFlags names each v0.1 option the hard cut deletes, with the guidance
 // its rejection must carry. They are matched before flag parsing so the error
@@ -590,7 +590,7 @@ func newTargetSubcommandFlagSet(sub string, o *targetOptions) (*flag.FlagSet, bo
 	case "history":
 		fs.IntVar(&o.historyLast, "last", 20, "number of newest history records to print")
 		fs.BoolVar(&o.historyJSON, "json", false, "emit the records as JSON lines")
-	case "doctor", "path", "help", "version", "status", "routing":
+	case "doctor", "path", "help", "version", "status", "routing", "preview":
 	default:
 		return nil, false
 	}

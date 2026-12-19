@@ -3,6 +3,9 @@ package worker
 import (
 	"context"
 	"io"
+	"strings"
+
+	"github.com/L3DigitalNet/rexec/internal/config"
 )
 
 // ProtocolRunner is the transport capability this package needs, expressed as
@@ -51,7 +54,7 @@ func Probe(ctx context.Context, transport Transport, backends []string) (Compati
 	case statusOK:
 	case statusBaseline:
 		return Compatibility{}, failf(ReasonCompatibilityMismatch, "compatibility", "",
-			"the worker baseline is incomplete or its manifest is unreadable")
+			"%s", baselineRemedy(string(stderr.Bytes())))
 	default:
 		return Compatibility{}, failf(ReasonCompatibilityMalformed, "compatibility", "",
 			"the compatibility probe exited %d", code)
@@ -65,6 +68,29 @@ func Probe(ctx context.Context, transport Transport, backends []string) (Compati
 		return Compatibility{}, err
 	}
 	return compat, nil
+}
+
+const baselineCommands = "flock setsid base64 df mkdir mv rm sed awk uname mise"
+
+// Only diagnostics from the compatibility script may reach the user and
+// run log. SSH banners and arbitrary worker stderr must stay out of both.
+func baselineRemedy(stderr string) string {
+	line := strings.TrimSuffix(stderr, "\n")
+	switch line {
+	case "rexec: unreadable worker baseline manifest":
+		return "cannot read " + BaselineManifestPath + ". Check the worker installation and SSH account read permissions (docs/worker.md)"
+	case "rexec: worker scratch root is missing, a symlink, or not a directory":
+		return "invalid worker scratch root. Check root_scratch in " + BaselineManifestPath + " and restore a real directory, never a symlink"
+	}
+	for command := range strings.FieldsSeq(baselineCommands) {
+		if line == "rexec: worker baseline is missing required command: "+command {
+			if command == "mise" {
+				command += " " + config.MiseVersion
+			}
+			return "worker missing " + command + ". Install it on the worker and check the SSH account's noninteractive PATH (docs/worker.md)"
+		}
+	}
+	return "worker baseline incomplete. Check " + BaselineManifestPath + " and run mise --version as the SSH account (expected " + config.MiseVersion + "). See docs/worker.md"
 }
 
 // limitedBuffer caps what a probe may return.

@@ -23,10 +23,13 @@ func TestRootTemplateParses(t *testing.T) {
 		t.Fatalf("LoadRoot on the written template failed: %v", err)
 	}
 
-	// The two active declarations must survive the round trip, and every
+	// The active declarations must survive the round trip, and every
 	// commented key must leave its compiled default in place.
 	if cfg.Schema != config.SchemaVersion || cfg.Remote.Host != "rexec" {
 		t.Errorf("schema/host = %d/%q, want the template's active declarations", cfg.Schema, cfg.Remote.Host)
+	}
+	if !cfg.Declared("provision.debian.packages") || len(cfg.Debian.Packages) != 0 {
+		t.Errorf("new project must explicitly request no packages, got %v", cfg.Debian.Packages)
 	}
 	defaults := config.RootDefaults()
 	if cfg.Sync.MaxPasses != defaults.Sync.MaxPasses || cfg.Execution.Jobs != defaults.Execution.Jobs {
@@ -160,9 +163,6 @@ func TestRootTemplateParsesWhenUncommented(t *testing.T) {
 	}
 	if !gitFound {
 		t.Error("the uncommented template lacks a complete Git source declaration")
-	}
-	if len(cfg.Debian.Packages) == 0 {
-		t.Error("the template documents no [provision.debian] packages that actually decode")
 	}
 	if !cfg.Declared("provision.debian.additional_packages") || len(cfg.Debian.AdditionalPackages) != 1 || cfg.Debian.AdditionalPackages[0] != "libfoo-dev" {
 		t.Errorf("LoadRoot(uncommented template).Debian.AdditionalPackages = %v, want [libfoo-dev] from a declared key", cfg.Debian.AdditionalPackages)

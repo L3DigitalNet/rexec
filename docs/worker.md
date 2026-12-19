@@ -2,7 +2,7 @@
 
 Use this guide to set up one dedicated x86-64 Debian 13 machine for trusted projects. A physical machine, VM or container can provide the same Linux environment. You need an administrator on the worker for installation and an existing non-root account for SSH. rexec runs ordinary commands as that account. It installs no service.
 
-The [installer](../scripts/install-worker.sh) prepares the worker once. Later, `rexec setup` handles dependencies declared by each project. The v0.11.0 client still uses the v2 worker contract and mise 2026.8.3. If your existing worker already passes `rexec doctor` with v0.10.3, keep it as it is.
+The [installer](../scripts/install-worker.sh) prepares the worker once. Later, `rexec setup` handles dependencies declared by each project. The v0.12.0 client still uses the v2 worker contract and mise 2026.8.3. If your existing worker already passes `rexec doctor` with v0.10.3 or v0.11.0, keep it as it is.
 
 ## Before you start
 
@@ -14,23 +14,23 @@ The [installer](../scripts/install-worker.sh) prepares the worker once. Later, `
 On the client, choose an SSH alias and substitute your own hostname in `~/.ssh/config`.
 
 ```sshconfig
-Host build-box
+Host rexec
     HostName worker.example.org
     User builder
 ```
 
-Verify the server's host key through a trusted channel before accepting it. Confirm that `ssh -o BatchMode=yes build-box true` succeeds without a prompt. The server must allow at least three sessions per SSH connection.
+Verify the server's host key through a trusted channel before accepting it. Confirm that `ssh -o BatchMode=yes rexec true` succeeds without a prompt. The server must allow at least three sessions per SSH connection.
 
 ## Install as the worker administrator
 
 Use an unprivileged account to download and verify the files. For installation, use a root shell in an administrator-only directory on the worker. Root access is required to install Debian packages and protect the manifest and mise executable from changes by the SSH account. Keep the installer and its directory outside that account's control.
 
-Download the installer, manifest and `SHA256SUMS` from the [v0.11.0 release](https://github.com/L3DigitalNet/rexec/releases/tag/v0.11.0) into a new directory. With Bash, run this block there. It checks each file separately and stops on a missing or incorrect checksum.
+Download the installer, manifest and `SHA256SUMS` from the [v0.12.0 release](https://github.com/L3DigitalNet/rexec/releases/tag/v0.12.0) into a new directory. With Bash, run this block there. It checks each file separately and stops on a missing or incorrect checksum.
 
 ```bash
 (
   set -eo pipefail
-  for file in rexec-v0.11.0-worker-debian13-amd64.sh rexec-v0.11.0-worker.manifest; do
+  for file in rexec-v0.12.0-worker-debian13-amd64.sh rexec-v0.12.0-worker.manifest; do
     awk -v file="$file" '$2 == file { print }' SHA256SUMS | sha256sum --check -
   done
 )
@@ -44,10 +44,10 @@ Checksums detect incomplete or changed downloads. To check the installer against
   export GNUPGHOME
   GNUPGHOME=$(mktemp -d)
   gpg --import maintainer.gpg
-  git clone --no-checkout --depth 1 --branch v0.11.0 https://github.com/L3DigitalNet/rexec.git rexec-source
-  git -C rexec-source verify-tag v0.11.0
-  git -C rexec-source show v0.11.0:scripts/install-worker.sh | cmp - rexec-v0.11.0-worker-debian13-amd64.sh
-  bash rexec-v0.11.0-worker-debian13-amd64.sh --manifest | cmp - rexec-v0.11.0-worker.manifest
+  git clone --no-checkout --depth 1 --branch v0.12.0 https://github.com/L3DigitalNet/rexec.git rexec-source
+  git -C rexec-source verify-tag v0.12.0
+  git -C rexec-source show v0.12.0:scripts/install-worker.sh | cmp - rexec-v0.12.0-worker-debian13-amd64.sh
+  bash rexec-v0.12.0-worker-debian13-amd64.sh --manifest | cmp - rexec-v0.12.0-worker.manifest
 )
 ```
 
@@ -56,7 +56,7 @@ Check that the good signature is from the expected key. Transfer the checked cop
 Inspect the script first. Replace `builder` with your SSH account and review the proposed changes before applying them.
 
 ```bash
-installer=./rexec-v0.11.0-worker-debian13-amd64.sh
+installer=./rexec-v0.12.0-worker-debian13-amd64.sh
 bash "$installer" --plan builder
 ```
 
@@ -80,20 +80,13 @@ Install the [client](../README.md#quick-start) and have Git, OpenSSH and rsync o
   sample=$(mktemp -d)
   cd "$sample"
   git init -q
-  cat > .rexec.toml <<'TOML'
-schema = 1
-[remote]
-host = "build-box"
-[provision.debian]
-packages = []
-[sync]
-exclude = [".env"]
-TOML
+  rexec config init
   echo private-test-marker > .env
   echo sample > input.txt
-  ssh -o BatchMode=yes build-box 'command -v mise && mise --version'
-  rexec doctor
+  rexec preview
+  ssh -o BatchMode=yes rexec 'command -v mise && mise --version'
   rexec setup --check
+  rexec doctor
   rexec --pull output.txt -- sh -ec 'test ! -e .env && cp input.txt output.txt'
   cmp input.txt output.txt
   echo "Verified remote execution and retrieval. Sample directory: $sample"
@@ -127,7 +120,10 @@ Use these same inputs if you manage the worker yourself. The [worker specificati
 | --- | --- |
 | Conflicting mise or manifest | Compare with the verified files. Check for a different worker generation before changing anything. The installer refuses to replace either file. |
 | Permission, link or storage error | Inspect each parent with `namei -l`. Check mounts with `findmnt -T /srv` and available space with `df -h /srv`. Avoid recursive ownership changes. |
-| Local checks pass but SSH fails | Compare `ssh -G build-box` with your intended destination. Check the noninteractive PATH, host key, SSH session limit and any account-specific mise installation. |
+| Worker cannot read its manifest | Verify the SSH account can read `/opt/rexec/worker/manifest`. Run the installer check as administrator to inspect baseline drift. |
+| Worker cannot find a command | Run `ssh rexec 'command -v mise && mise --version'` for mise or substitute the missing command in `command -v`. Check the noninteractive PATH. |
+| Invalid scratch root | Check the manifest's `root_scratch` entry. Restore the expected directory and ownership before retrying. The installer rejects symlinks. |
+| Local checks pass but SSH fails | Compare `ssh -G rexec` with your intended destination. Check the noninteractive PATH, host key, SSH session limit and any account-specific mise installation. |
 | Download or package installation failed | Check network access and package sources. Inspect partial changes, rerun the plan and apply again. Packages already installed remain installed. |
 
 ### Upgrade and rollback

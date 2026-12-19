@@ -1,54 +1,52 @@
 # rexec
 
-`rexec` runs a repository's own commands on a spare LAN workstation or server instead of your laptop: it validates the worker, converges the exact tool environment the repository declares, syncs the working tree over `rsync`, runs the command over `ssh` with the worker's full CPU count, streams output back live, and exits with the command's own status.
-
-Execution is remote-only. There is no local fallback: if anything fails before the command starts, the invocation fails with a classified status and the command provably never ran anywhere. To run something locally, run it directly — `rexec` is not in that path.
-
-The result is a heavier dev loop, such as a full test suite or a parallel build, off your local machine without a bespoke remote-execution setup: `rexec` drops into VS Code tasks and coding-agent tool calls as an ordinary shell command.
+Run builds and tests on a Linux worker over SSH. Edit locally, run `rexec -- <command>` and watch the output in your terminal. The command runs only on the worker. Use `--pull` to bring back the files you need.
 
 ## Quick start
 
-Use a worker and project code you trust. Files ignored by Git can still reach the worker. Review the [security policy](SECURITY.md) and [synchronization exclusions](docs/usage.md#synchronization-and-workspace-layout) before your first run.
+### Install the client
 
-Install the CLI by cloning and building, then symlinking the binary onto your `PATH`:
-
-```bash
-git clone https://github.com/L3DigitalNet/rexec.git
-cd rexec
-make build
-mkdir -p ~/.local/bin
-ln -sf "$PWD/bin/rexec" ~/.local/bin/rexec
-```
-
-Make sure `~/.local/bin` is on `PATH`. To update, run `git pull && make build`; the symlink keeps pointing at the freshly built binary. For a prebuilt installation, download the binary for your platform (linux-amd64 or darwin-arm64), `NOTICES.txt` and `SHA256SUMS` from [GitHub Releases](https://github.com/L3DigitalNet/rexec/releases). On Linux x86-64, run these commands from the directory containing all three files.
+On Linux x86-64, install Git, OpenSSH and rsync. Download `rexec-v0.12.0-linux-amd64`, `NOTICES.txt` and `SHA256SUMS` from [v0.12.0](https://github.com/L3DigitalNet/rexec/releases/tag/v0.12.0). In the download directory, verify the binary before installing it.
 
 ```bash
-grep "  rexec-v0[.]11[.]0-linux-amd64$" SHA256SUMS | sha256sum --check - &&
-  install -D -m 0755 rexec-v0.11.0-linux-amd64 ~/.local/bin/rexec
+grep "  rexec-v0[.]12[.]0-linux-amd64$" SHA256SUMS | sha256sum --check - &&
+  install -D -m 0755 rexec-v0.12.0-linux-amd64 ~/.local/bin/rexec
 ```
 
-`go install ./cmd/rexec` also remains available as a from-source path.
+Put `~/.local/bin` on your `PATH` and check `rexec --version`. The release also includes a macOS arm64 build. See [installation](docs/usage.md#installation) to build from source.
 
-Change to the Git repository whose commands you want to run. If it already has a `.rexec.toml`, review its settings and skip initialization. Otherwise, run the following command from its root.
+### Retrieve your first file
+
+Follow the [Debian 13 worker guide](docs/worker.md) or use an existing [compatible worker](docs/usage.md#prerequisites). Configure the SSH alias `rexec` for the dedicated worker account and verify its host key. Confirm that `ssh -o BatchMode=yes rexec true` succeeds without a prompt.
+
+Try a new Git repository with test data. The starter requests no Debian packages, so this example needs no sudo on the worker.
 
 ```bash
-rexec config init
+mkdir rexec-demo &&
+  cd rexec-demo &&
+  git init -q &&
+  rexec config init &&
+  echo private-test-marker > .env &&
+  echo sample > input.txt &&
+  rexec preview
 ```
 
-That creates `<repository-root>/.rexec.toml` with every key, its compiled default, and a one-line explanation, and only `schema` and `host` active. Set `host` to an alias already configured in `~/.ssh/config`; `rexec` does not duplicate hostname, user, or key configuration that belongs there. This one file plus the compiled defaults are the whole of effective configuration: there is no user-level file. Run `rexec config show` to see the effective values with each value's source, and `rexec help config` to read the same reference without writing a file.
-
-For a new Debian 13 x86-64 machine, follow the [worker installation guide](docs/worker.md). For an existing worker, check the [prerequisites](docs/usage.md#prerequisites). `rexec setup` installs project dependencies on an existing worker. It cannot turn a fresh SSH server into a worker.
+Check that the SSH destination is `"rexec"`, Git context is disabled and the list includes `input.txt` and `.rexec.toml`. Stop if you see `.env` or an unexpected path. Preview runs locally.
 
 ```bash
-rexec doctor
-rexec setup
+rexec setup --check &&
+  rexec doctor &&
+  rexec --pull output.txt -- sh -ec 'test ! -e .env && cp input.txt output.txt' &&
+  cmp input.txt output.txt
 ```
 
-Run a command on the worker:
+Expect `converged`, then `ready`. A silent, successful `cmp` confirms the round trip. If setup exits 3, review the proposed changes before running `rexec setup`. For SSH or baseline errors, see [troubleshooting](docs/worker.md#troubleshooting-and-recovery).
 
-```bash
-rexec -- uv run pytest
-```
+### Use your own project
+
+Review the [security policy](SECURITY.md) before running trusted projects on a shared account. Keep untrusted pull requests off the worker. In your project, run `rexec config init` only if `.rexec.toml` is absent. Check the destination, packages, tools and environment with `rexec config show`. Run `rexec preview` before syncing.
+
+Git-ignored files can transfer. The starter excludes common sensitive files, including `.env.*` (also `.env.example`). Review [exclusions](docs/usage.md#synchronization-and-workspace-layout) for other secrets. Git context sends history separately if enabled. An exclusion added later can leave a copy on the worker. Save needed outputs before running `rexec clean` to remove the mirror.
 
 ## Features
 

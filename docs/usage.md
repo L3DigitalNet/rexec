@@ -19,7 +19,7 @@ rexec help [topic]
 
 Every command runs on the worker. There is no local execution path and no fallback: any failure before the command start fails the invocation with a classified status, and the requested command provably never ran anywhere. Once the command may have started, it is never retried, because the worker may already have had side effects. To run something locally, run it directly — `rexec` is not in that path.
 
-This page describes v0.11.0 and the v2 worker contract introduced in v0.7.0. The normative contract is split between `docs/specs/rexec-tool.md` (client) and `docs/specs/rexec-worker-lxc.md` (worker). A client release that changes the worker contract requires a coupled upgrade or rollback; v0.10.0 through v0.11.0 use the same worker baseline.
+This page describes v0.12.0 and the v2 worker contract introduced in v0.7.0. The normative contract is split between `docs/specs/rexec-tool.md` (client) and `docs/specs/rexec-worker-lxc.md` (worker). A client release that changes the worker contract requires a coupled upgrade or rollback; v0.10.0 through v0.12.0 use the same worker baseline.
 
 ## PREREQUISITES
 
@@ -47,8 +47,8 @@ ln -sf "$PWD/bin/rexec" ~/.local/bin/rexec
 Make sure `~/.local/bin` is on `PATH`. Update with `git pull && make build`; `rexec --version` reports the release version. For a prebuilt installation, download the binary for your platform (linux-amd64 or darwin-arm64), `NOTICES.txt` and `SHA256SUMS` from [GitHub Releases](https://github.com/L3DigitalNet/rexec/releases). On Linux x86-64, run these commands from the directory containing all three files.
 
 ```bash
-grep "  rexec-v0[.]11[.]0-linux-amd64$" SHA256SUMS | sha256sum --check - &&
-  install -D -m 0755 rexec-v0.11.0-linux-amd64 ~/.local/bin/rexec
+grep "  rexec-v0[.]12[.]0-linux-amd64$" SHA256SUMS | sha256sum --check - &&
+  install -D -m 0755 rexec-v0.12.0-linux-amd64 ~/.local/bin/rexec
 ```
 
 `go install ./cmd/rexec` also remains available as a from-source path.
@@ -63,7 +63,7 @@ compiled defaults < <repository-root>/.rexec.toml < CLI arguments
 
 It must be a regular file at the discovered Git root; a symbolic link, a directory, or an absent file fails before any SSH process exists. There is no user-level file, no parent-directory lookup, no environment override, and no `.rexecignore`. Unknown keys fail loading, and every v0.1 declaration is rejected by name with the schema-1 key that replaced it.
 
-`rexec config init` writes an annotated starter file with every key, its default, and a one-line explanation. `rexec config show` prints the effective configuration with each value labelled `file` or `default`. `rexec help config` prints the same complete reference without writing anything, so a copied binary carries its own configuration documentation.
+`rexec config init` writes an annotated starter file with an explicit empty Debian package list and exclusions for common sensitive files. `rexec config show` prints the effective configuration with each value labelled `file` or `default`. `rexec help config` prints the same complete reference without writing anything, so a copied binary carries its own configuration documentation.
 
 ### Repository configuration — `.rexec.toml`
 
@@ -391,7 +391,13 @@ Doctor keeps one direct SSH connection per step rather than a multiplexing maste
 
 `[warn]` is advisory capacity guidance and never changes the verdict or the exit status: a run with a `[warn]` line still ends `ready`/exit `0`. It fires on two thresholds against the worker volume — free space below four times the 5 GiB shared-mutation floor (20 GiB), or workspaces holding more than half the volume — and each line names the number that triggered it plus the remedy (`rexec clean --all` per repository, or `rexec reclaim` for workspaces no repository still claims).
 
-A failed reachability check (`ssh` never reaching the worker) appends a `— tailnet: …` clause naming which of six states the local `tailscale status --json` found for the configured host, when `tailscale` is present: the peer offline (`peer offline (last seen N ago)`); the peer advertised online but its last handshake is stale, so the datapath is likely dead (`peer advertised online but … — datapath likely dead`); the peer's handshake dated in the future, so no age is trustworthy (`peer handshake time is in the future (clock skew?) — layer cannot be judged`); the peer reachable via relay or direct path, making the ssh layer itself the suspect (`peer active via relay|direct — ssh layer … is the suspect`); the host not found among tailnet peers (`host is not a tailnet peer`); or the probe itself unavailable, including `tailscale` not installed (`tailscale not installed` / `status unavailable`). Because `remote.host` is an `ssh` destination and may be an alias, the peer is matched against both the configured host and the destination `ssh -G` resolves it to. The probe is local, read-only, and only ever appends to the unchanged `[fail]` line; the `tailscale`/`ssh` subprocess phase is bounded to 5 seconds in total (executable lookup and JSON decoding fall outside that bound) — it cannot turn a failure into a success, and it says nothing for an authentication or `BatchMode` failure, which already proves the tailnet layer works.
+A failed reachability check (`ssh` never reaching the worker) appends a `— tailnet: …` clause naming which of six states the local `tailscale status --json` found for the configured host, when `tailscale` is present: the peer offline (`peer offline (last seen N ago)`); the peer advertised online but its last handshake is stale, so the datapath is likely dead (`peer advertised online but … — datapath likely dead`); the peer's handshake dated in the future, so no age is trustworthy (`peer handshake time is in the future (clock skew?) — layer cannot be judged`); the peer reachable via relay or direct path, making the ssh layer itself the suspect (`peer active via relay|direct — ssh layer … is the suspect`); the host not found among tailnet peers (`host is not a tailnet peer`); or the probe itself unavailable (`status unavailable`). If Tailscale is absent, the check skips this clause. Because `remote.host` is an `ssh` destination and may be an alias, the peer is matched against both the configured host and the destination `ssh -G` resolves it to. The probe is local, read-only, and only ever appends to the unchanged `[fail]` line; the `tailscale`/`ssh` subprocess phase is bounded to 5 seconds in total (executable lookup and JSON decoding fall outside that bound) — it cannot turn a failure into a success, and it says nothing for an authentication or `BatchMode` failure, which already proves the tailnet layer works.
+
+### `rexec preview`
+
+Run `rexec preview` before the first sync and after changing exclusions. It prints the configured SSH alias, the Git context setting and eligible paths relative to the checkout root. Local rsync applies the same sender filters as a push in a dry run against an empty directory. Keep `TMPDIR` outside the checkout. Preview makes no SSH connection and writes no run record.
+
+The list includes unchanged files and can include untracked and Git-ignored files. It shows neither remote deletions nor the Git objects and history sent separately with `git_context = true`. Exclusions cannot redact that history. A new exclusion can leave a previous copy on the worker. Save any needed worker outputs before using `rexec clean` to remove the mirror. The next sync rebuilds it.
 
 ### `rexec sync`
 
@@ -445,7 +451,7 @@ Run `--dry-run` first to review the candidate list, then rerun with `--yes` (or 
 
 ### `rexec config init [--force]` and `rexec config show`
 
-`init` writes the annotated schema-1 `.rexec.toml` at the discovered repository root and prints the path written; the current directory must therefore be inside a Git repository. An existing regular file is never replaced without `--force`, and a symbolic-link target is always refused, including with `--force`. Every key appears with its compiled default and a one-line explanation, so the file doubles as the reference; only `schema` and `[remote] host` are active, and the host line restates the compiled default so the destination stays greppable. There is no user-level file to write.
+`init` creates `.rexec.toml` at the Git root. The starter sets schema 1, SSH alias `rexec`, `[provision.debian] packages = []` and `[sync] exclude` patterns for common sensitive files. Review the patterns before use. For example, `.env.*` also matches `.env.example`. Omit the packages key to opt into the broader compiled Debian baseline. Existing files keep their behavior. Use `--force` only to replace a regular file. Symbolic links are always refused.
 
 `show` prints the effective configuration, one key per line, each labelled with the source it came from — `file` or `default`. Neither action contacts the worker.
 

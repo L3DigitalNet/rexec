@@ -225,8 +225,8 @@ func TestTailnetDiagnosisBinaryAbsent(t *testing.T) {
 	withLookPath(t, func(string) (string, error) {
 		return "", exec.ErrNotFound
 	})
-	if got := tailnetDiagnosis(t.Context(), "rexec"); got != "tailnet: tailscale not installed" {
-		t.Fatalf("tailnetDiagnosis() = %q, want the not-installed clause", got)
+	if got := tailnetNote(t.Context(), "rexec", errors.New("connection timed out")); got != "" {
+		t.Fatalf("tailnetNote() = %q, want no clause without tailscale", got)
 	}
 }
 

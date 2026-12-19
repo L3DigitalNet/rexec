@@ -62,6 +62,42 @@ func mustNotExist(t *testing.T, path string) {
 	}
 }
 
+func TestPreviewMatchesLocalMirror(t *testing.T) {
+	local, home := gitFixture(t)
+	git(t, home, local, "worktree", "add", "--quiet", "-b", "sibling", "nested")
+	files := []string{"keep.txt", "nested/other", "cache", ".env", "node_modules/module"}
+	for _, file := range files {
+		writeFile(t, filepath.Join(local, file), "sample")
+	}
+	cfg := config.RootDefaults()
+	cfg.Remote.Host = ""
+	cfg.Sync.Exclude = []string{".env"}
+	cfg.Sync.Preserve = []string{"cache"}
+	mirror := t.TempDir()
+	s, err := NewRoot(cfg, local, mirror, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(mirror, "worker-only"), "sample")
+	out, err := s.Preview(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExist(t, filepath.Join(mirror, "worker-only"))
+	mustNotExist(t, filepath.Join(mirror, "keep.txt"))
+
+	if _, err := s.Converge(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	mustNotExist(t, filepath.Join(mirror, "worker-only"))
+	for _, file := range files {
+		_, err := os.Stat(filepath.Join(mirror, file))
+		if seen := slices.Contains(strings.Split(out, "\n"), file); seen != (err == nil) || seen != (file == "keep.txt") {
+			t.Errorf("%s: previewed=%t, mirror stat=%v", file, seen, err)
+		}
+	}
+}
+
 func TestIntegrationMirrorsTreeAndHonoursExcludes(t *testing.T) {
 	t.Parallel()
 	requireRsync(t)

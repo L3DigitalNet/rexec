@@ -181,6 +181,8 @@ SUBCOMMANDS
         Run the environment checklist, printing [ok]/[warn]/[fail]/[skip] lines and ending
         in "ready". A [warn] line is advisory and does not change the verdict or the exit
         status. It reports a surviving user-level v0.1 file as present but inactive.
+  preview
+        List paths eligible for sync and the configured SSH destination locally.
   sync [--no-wait]
         Converge the declared tools and synchronize the workspace without running a
         command.
@@ -257,7 +259,7 @@ CONFIGURATION
   being read. Unknown keys fail loading, and a v0.1 key is rejected with the schema-1 key
   that replaced it.
 
-  rexec config init writes an annotated file with every key and its default.
+  rexec config init writes a starter with no package requests and common exclusions.
   rexec config show prints the effective values, each labelled file or default.
   rexec help config prints the same complete reference without writing anything.
 
@@ -330,6 +332,7 @@ TOPICS
 var subcommandHelp = map[string]string{
 	"setup":   helpSetup(),
 	"doctor":  helpDoctor,
+	"preview": helpPreview,
 	"sync":    helpSync,
 	"path":    helpPath,
 	"clean":   helpClean,
@@ -431,6 +434,20 @@ naming which of six states tailscale status found for the configured host: peer 
 peer online but its handshake is stale, a handshake dated in the future, the peer reachable
 so ssh itself is the suspect, the host not a tailnet peer, or the probe unavailable. It is
 local, read-only, and can only add detail to an unchanged [fail] line.
+`
+
+const helpPreview = `usage: rexec preview [-v|-vv]
+
+List the SSH alias, Git context setting and eligible paths relative to the Git
+root. Uses local rsync in dry-run mode against an empty temporary directory.
+No SSH connection, worker changes or run record. Set TMPDIR outside the checkout.
+
+  -v, -vv     Diagnostics on stderr at info and debug level.
+
+Git-ignored files can transfer. Review [sync].exclude before sending anything.
+Git context transfers history separately. Exclusions cannot filter that history.
+The list cannot predict remote changes or deletions. Old excluded copies may
+remain on the worker. Save needed outputs before removing the mirror with rexec clean.
 `
 
 const helpSync = `usage: rexec sync [--no-wait] [-v|-vv]
@@ -591,8 +608,9 @@ Two limitations the exclusion object does not close:
 const helpConfig = `usage: rexec config init [--force]
        rexec config show
 
-init writes the annotated schema-1 configuration file for this repository. Every key is
-present with its default and a one-line explanation, so the file doubles as the reference.
+init writes an annotated schema-1 starter for this repository. It explicitly requests
+no Debian packages and excludes common sensitive files. Review it with rexec preview.
+Omitting packages still selects the compiled Debian baseline.
 show prints the effective configuration instead, one key per line, each labelled with the
 source it came from: file or default.
 

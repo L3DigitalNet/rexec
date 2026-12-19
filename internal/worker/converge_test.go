@@ -1488,3 +1488,24 @@ func TestConvergeLockOpenFailureIsClassified(t *testing.T) {
 		t.Errorf("the converge leaked a shell diagnostic naming the lock path: %q", stderr.String())
 	}
 }
+
+func TestBaselineRemedies(t *testing.T) {
+	for diagnostic, want := range map[string]string{
+		"rexec: unreadable worker baseline manifest":                           BaselineManifestPath,
+		"rexec: worker scratch root is missing, a symlink, or not a directory": "root_scratch",
+		"rexec: worker baseline is missing required command: setsid":           "missing setsid",
+		"rexec: worker baseline is missing required command: mise":             "missing mise " + config.MiseVersion,
+		"rexec: worker baseline is missing required command: untrusted":        "baseline incomplete",
+		"rexec: unreadable worker baseline manifest\nuntrusted":                "baseline incomplete",
+		"": "mise --version",
+	} {
+		transport := SSHTransport{Runner: runnerFunc(func(_ context.Context, _ string, _ []string, _ io.Reader, _ io.Writer, stderr io.Writer) (int, error) {
+			_, _ = io.WriteString(stderr, diagnostic+"\n")
+			return statusBaseline, nil
+		})}
+		_, err := Probe(t.Context(), transport, nil)
+		if ReasonOf(err) != ReasonCompatibilityMismatch || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "untrusted") {
+			t.Errorf("diagnostic %q: got %v, want compatibility mismatch containing %q", diagnostic, err, want)
+		}
+	}
+}
