@@ -2,7 +2,7 @@
 
 ## Current focus
 
-- Use `v0.10.3` for live transfer progress with rsync 3.5.2. See the [adoption assessment](../reviews/2026-12-19-rexec-public-adoption.md) for the remaining worker setup gap.
+- The [worker guide](../worker.md) covers the v0.11.0 installer and a first SSH run. Next, simplify configuration and first-run diagnostics using the [adoption assessment](../reviews/2026-12-19-rexec-public-adoption.md).
 - See the [contribution guide](../../CONTRIBUTING.md) for local checks. The [reference installation](deployed.md) records deployment history separately from public releases.
 - WH-005 covers Git-context round trips and remains the next performance investigation.
 - Preserve existing branches and worktrees when resuming maintenance.

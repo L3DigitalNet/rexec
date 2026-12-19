@@ -126,6 +126,41 @@ func validRecord() map[string]string {
 	}
 }
 
+// The standalone installer ships without Go. Check its static fields against
+// the client constants and add only the live facts the SSH probe would supply.
+func TestInstallerManifest(t *testing.T) {
+	if _, err := osexec.LookPath("bash"); err != nil {
+		t.Skip("the Debian installer requires Bash")
+	}
+	const installer = "../../scripts/install-worker.sh"
+	script, err := os.ReadFile(installer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(script), "\nmise_version="+config.MiseVersion+"\n") {
+		t.Fatalf("installer must pin mise %s", config.MiseVersion)
+	}
+	out, err := osexec.Command("bash", installer, "--manifest").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := validRecord()
+	live := make(map[string]string)
+	for _, key := range []string{"mise_version", "platform", "cpu_online", "cpu_affinity", "cpu_quota", "free_bytes"} {
+		live[key] = fields[key]
+	}
+	c, err := ParseCompatibility(append(out, renderRecord(live)...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Validate(RequiredBackends(goldenTools(t))); err != nil {
+		t.Fatal(err)
+	}
+	if c.Layout != validLayout() {
+		t.Fatalf("unexpected installer layout: %+v", c.Layout)
+	}
+}
+
 func renderRecord(fields map[string]string) []byte {
 	var b strings.Builder
 	for key, value := range fields {

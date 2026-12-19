@@ -8,6 +8,9 @@ GOLANGCI_LINT_VERSION := v2.15.0
 GOLANGCI_LINT_CACHE ?= $(abspath .tools/cache/golangci-lint)
 VERSION ?= $(shell git describe --tags --always --dirty)
 RELEASE_PLATFORMS := linux/amd64 darwin/arm64
+RELEASE_BINARIES = $(foreach platform,$(RELEASE_PLATFORMS),rexec-$(VERSION)-$(subst /,-,$(platform)))
+WORKER_INSTALLER = rexec-$(VERSION)-worker-debian13-amd64.sh
+WORKER_MANIFEST = rexec-$(VERSION)-worker.manifest
 
 .PHONY: go-tools go-format go-format-check go-vet go-lint go-test go-build go-audit go-mod-check go-check go-release-build build
 
@@ -67,7 +70,20 @@ go-release-build:
 			-o "dist/rexec-$(VERSION)-$$goos-$$goarch" ./cmd/rexec || exit 1; \
 	done
 	bash scripts/release-notices.sh $(RELEASE_PLATFORMS) > dist/NOTICES.txt
-	cd dist && sha256sum rexec-$(VERSION)-* NOTICES.txt > SHA256SUMS
+	cp scripts/install-worker.sh dist/$(WORKER_INSTALLER)
+	bash scripts/install-worker.sh --manifest > dist/$(WORKER_MANIFEST)
+	cd dist && sha256sum $(RELEASE_BINARIES) $(WORKER_INSTALLER) $(WORKER_MANIFEST) NOTICES.txt > SHA256SUMS
+
+.PHONY: worker-check
+worker-check: go-release-build
+	cd dist && sha256sum --check SHA256SUMS
+	bash testdata/release-workflow-test.sh
+	docker run --rm --platform linux/amd64 \
+		-v "$(CURDIR)/dist/$(WORKER_INSTALLER):/installer:ro" \
+		-v "$(CURDIR)/dist/$(WORKER_MANIFEST):/expected:ro" \
+		-v "$(CURDIR)/dist/rexec-$(VERSION)-linux-amd64:/client:ro" \
+		-v "$(CURDIR)/testdata/worker-smoke.sh:/smoke:ro" \
+		debian:13-slim@sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747 bash /smoke
 
 # build produces a stable-path binary (bin/rexec) for local installs, e.g.
 # symlinking into ~/.local/bin; use go-release-build for versioned,

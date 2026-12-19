@@ -9,6 +9,7 @@ permissions:
 
 jobs:
   release:
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - name: Validate release tag
@@ -26,8 +27,8 @@ jobs:
         run: make go-tools
       - name: Run Go gate
         run: make go-check
-      - name: Build release binaries
-        run: make go-release-build VERSION="$GITHUB_REF_NAME"
+      - name: Build and test the packaged client and worker installer
+        run: make worker-check VERSION="$GITHUB_REF_NAME"
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

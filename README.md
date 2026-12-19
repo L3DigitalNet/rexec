@@ -23,8 +23,8 @@ ln -sf "$PWD/bin/rexec" ~/.local/bin/rexec
 Make sure `~/.local/bin` is on `PATH`. To update, run `git pull && make build`; the symlink keeps pointing at the freshly built binary. For a prebuilt installation, download the binary for your platform (linux-amd64 or darwin-arm64), `NOTICES.txt` and `SHA256SUMS` from [GitHub Releases](https://github.com/L3DigitalNet/rexec/releases). On Linux x86-64, run these commands from the directory containing all three files.
 
 ```bash
-grep "  rexec-v0[.]10[.]3-linux-amd64$" SHA256SUMS | sha256sum --check - &&
-  install -D -m 0755 rexec-v0.10.3-linux-amd64 ~/.local/bin/rexec
+grep "  rexec-v0[.]11[.]0-linux-amd64$" SHA256SUMS | sha256sum --check - &&
+  install -D -m 0755 rexec-v0.11.0-linux-amd64 ~/.local/bin/rexec
 ```
 
 `go install ./cmd/rexec` also remains available as a from-source path.
@@ -37,7 +37,7 @@ rexec config init
 
 That creates `<repository-root>/.rexec.toml` with every key, its compiled default, and a one-line explanation, and only `schema` and `host` active. Set `host` to an alias already configured in `~/.ssh/config`; `rexec` does not duplicate hostname, user, or key configuration that belongs there. This one file plus the compiled defaults are the whole of effective configuration: there is no user-level file. Run `rexec config show` to see the effective values with each value's source, and `rexec help config` to read the same reference without writing a file.
 
-Start with a worker that meets the [worker requirements](docs/usage.md#prerequisites). `rexec setup` installs project dependencies on an existing worker. It cannot turn a fresh SSH server into a worker.
+For a new Debian 13 x86-64 machine, follow the [worker installation guide](docs/worker.md). For an existing worker, check the [prerequisites](docs/usage.md#prerequisites). `rexec setup` installs project dependencies on an existing worker. It cannot turn a fresh SSH server into a worker.
 
 ```bash
 rexec doctor

@@ -19,9 +19,11 @@ rexec help [topic]
 
 Every command runs on the worker. There is no local execution path and no fallback: any failure before the command start fails the invocation with a classified status, and the requested command provably never ran anywhere. Once the command may have started, it is never retried, because the worker may already have had side effects. To run something locally, run it directly — `rexec` is not in that path.
 
-This page describes v0.10.3 and the v2 worker contract introduced in v0.7.0. The normative contract is split between `docs/specs/rexec-tool.md` (client) and `docs/specs/rexec-worker-lxc.md` (worker). A client release that changes the worker contract requires a coupled upgrade or rollback; v0.10.0 through v0.10.3 use the same worker baseline.
+This page describes v0.11.0 and the v2 worker contract introduced in v0.7.0. The normative contract is split between `docs/specs/rexec-tool.md` (client) and `docs/specs/rexec-worker-lxc.md` (worker). A client release that changes the worker contract requires a coupled upgrade or rollback; v0.10.0 through v0.11.0 use the same worker baseline.
 
 ## PREREQUISITES
+
+For a new Debian 13 x86-64 machine, follow the [worker installation guide](worker.md). The administrator prepares the worker before project setup.
 
 - Run commands from inside a Git working tree. The repository root is the synchronization boundary and the location of the one configuration file; help forms, `--version`, and its `version` subcommand alias work outside a repository.
 - Set `[remote] host` in `.rexec.toml` to a destination in `~/.ssh/config`, such as `build-worker`. `rexec` passes that single alias to OpenSSH as one destination argument and relies on SSH configuration for hostname, user, port, and key selection. For `run` and `sync`, the connection-sharing options `rexec` sets on the command line override any `ControlMaster`, `ControlPath`, or `ControlPersist` in that configuration (see [TRANSPORT](#transport)), and the worker's `sshd` must allow at least three sessions per connection; OpenSSH's default `MaxSessions` of `10` is enough.
@@ -45,8 +47,8 @@ ln -sf "$PWD/bin/rexec" ~/.local/bin/rexec
 Make sure `~/.local/bin` is on `PATH`. Update with `git pull && make build`; `rexec --version` reports the release version. For a prebuilt installation, download the binary for your platform (linux-amd64 or darwin-arm64), `NOTICES.txt` and `SHA256SUMS` from [GitHub Releases](https://github.com/L3DigitalNet/rexec/releases). On Linux x86-64, run these commands from the directory containing all three files.
 
 ```bash
-grep "  rexec-v0[.]10[.]3-linux-amd64$" SHA256SUMS | sha256sum --check - &&
-  install -D -m 0755 rexec-v0.10.3-linux-amd64 ~/.local/bin/rexec
+grep "  rexec-v0[.]11[.]0-linux-amd64$" SHA256SUMS | sha256sum --check - &&
+  install -D -m 0755 rexec-v0.11.0-linux-amd64 ~/.local/bin/rexec
 ```
 
 `go install ./cmd/rexec` also remains available as a from-source path.

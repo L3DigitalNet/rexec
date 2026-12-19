@@ -9,6 +9,10 @@ on:
       - "go.sum"
       - ".golangci.yml"
       - "Makefile"
+      - "scripts/**"
+      - "testdata/worker-smoke.sh"
+      - "testdata/release-workflow-test.sh"
+      - ".github/workflows/release.yml"
       - ".github/workflows/go.yml"
   push:
     branches: ["main"]
@@ -18,6 +22,10 @@ on:
       - "go.sum"
       - ".golangci.yml"
       - "Makefile"
+      - "scripts/**"
+      - "testdata/worker-smoke.sh"
+      - "testdata/release-workflow-test.sh"
+      - ".github/workflows/release.yml"
       - ".github/workflows/go.yml"
 
 permissions:
@@ -25,6 +33,7 @@ permissions:
 
 jobs:
   check:
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -36,3 +45,19 @@ jobs:
         run: make go-tools
       - name: Run Go gate
         run: make go-check
+
+  worker:
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Check installer scripts
+        run: shellcheck scripts/install-worker.sh testdata/worker-smoke.sh testdata/release-workflow-test.sh
+      - name: Exercise a fresh Debian worker over SSH
+        run: make worker-check VERSION=check
