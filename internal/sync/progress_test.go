@@ -255,3 +255,18 @@ func TestProgressParserUnexpectedCRRecords(t *testing.T) {
 		})
 	}
 }
+
+func TestProgressParserRsync35(t *testing.T) {
+	var observed []uint64
+	p := &progressParser{observe: func(n uint64) { observed = append(observed, n) }}
+	input := "\r         32,768B  12%      0B/s    0:00:00  \r        262,144B 100%    262KB/s    0:00:01 (xfr#1, to-chk=0/2)\r>f+++++++++ file\n"
+	for _, b := range []byte(input) {
+		if _, err := p.Write([]byte{b}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.finish()
+	if !slices.Equal(observed, []uint64{32768, 262144}) || p.evidence.String() != ">f+++++++++ file\n" {
+		t.Fatalf("observations = %v, evidence = %q", observed, p.evidence.String())
+	}
+}

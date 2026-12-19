@@ -1,6 +1,6 @@
 # Deployed State
 
-Historical deployment records use anonymized identifiers, paths, and project names. The [revision index](../historical-revisions.tsv) maps `rev-NNN` labels to the corresponding public commits. Signature references describe the original releases. The staged `v0.10.2` candidate awaits publication. The installed release is `v0.10.1`.
+Historical deployment records use anonymized identifiers, paths, and project names. The [revision index](../historical-revisions.tsv) maps `rev-NNN` labels to the corresponding public commits. Signature references describe the original releases. The public `v0.10.2` tag records the initial source snapshot. The installed release is `v0.10.1`.
 
 ## Current environments
 

@@ -20,11 +20,11 @@ mkdir -p ~/.local/bin
 ln -sf "$PWD/bin/rexec" ~/.local/bin/rexec
 ```
 
-Make sure `~/.local/bin` is on `PATH`. To update, run `git pull && make build`; the symlink keeps pointing at the freshly built binary. Once the release is available, download the binary for your platform (linux-amd64 or darwin-arm64), `NOTICES.txt` and `SHA256SUMS` from [GitHub Releases](https://github.com/L3DigitalNet/rexec/releases). On Linux x86-64, run these commands from the directory containing all three files.
+Make sure `~/.local/bin` is on `PATH`. To update, run `git pull && make build`; the symlink keeps pointing at the freshly built binary. For a prebuilt installation, download the binary for your platform (linux-amd64 or darwin-arm64), `NOTICES.txt` and `SHA256SUMS` from [GitHub Releases](https://github.com/L3DigitalNet/rexec/releases). On Linux x86-64, run these commands from the directory containing all three files.
 
 ```bash
-grep "  rexec-v0[.]10[.]2-linux-amd64$" SHA256SUMS | sha256sum --check - &&
-  install -D -m 0755 rexec-v0.10.2-linux-amd64 ~/.local/bin/rexec
+grep "  rexec-v0[.]10[.]3-linux-amd64$" SHA256SUMS | sha256sum --check - &&
+  install -D -m 0755 rexec-v0.10.3-linux-amd64 ~/.local/bin/rexec
 ```
 
 `go install ./cmd/rexec` also remains available as a from-source path.
@@ -80,7 +80,7 @@ make go-check
 
 ## Earlier releases
 
-The public release series starts at `v0.10.2`. Earlier issue numbers, CI runs, signatures and deployment records refer to the original private repository. The [revision index](docs/historical-revisions.tsv) maps historical labels such as `rev-310` to the corresponding commits in this repository.
+The public release series starts at `v0.10.3`. Earlier issue numbers, CI runs, signatures and deployment records refer to the original private repository. The [revision index](docs/historical-revisions.tsv) maps historical labels such as `rev-310` to the corresponding commits in this repository.
 
 ## License
 

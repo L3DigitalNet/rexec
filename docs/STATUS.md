@@ -2,9 +2,9 @@
 
 ## Current snapshot
 
-- The staged `v0.10.2` candidate uses the MIT license and GitHub-hosted workflows. The repository is private, Actions is disabled, and the release awaits publication.
+- rexec is public under the MIT license. Go and documentation checks run on GitHub-hosted runners. The first binary release, `v0.10.3`, supports both the older rsync progress format and the byte suffix introduced in rsync 3.5.2.
 - Maintainers start from the [Markdown handoff](handoff/state.md) in the repository.
-- Released and deployed: `v0.10.1` (signed tag at `rev-310`), published 2026-12-13 with the GitHub #27 fix (closed) and the Go 1.27.5 refresh (GO-2026-7038).
+- The reference installation still runs `v0.10.1` (signed tag at `rev-310`), published 2026-12-13 with the GitHub #27 fix (closed) and the Go 1.27.5 refresh (GO-2026-7038).
   - A lost client no longer holds the worker's cold-install lock: it frees about 1.2 s after a SIGKILLed install and nothing publishes (bug 026).
   - Client-only change: no worker baseline, store generation, configuration schema, or exit-code change; worker is unchanged.
 - `laptop` and the build host both run the published Linux asset, SHA-256 `3b20d6a43c8a86c35cf46f002c7c90bc65e2ea4726934d296c6e2c1d5859ad52`.

@@ -2,7 +2,7 @@
 
 ## Current focus
 
-- The staged repository is private with Actions disabled. Verify hosted CI and signed-out downloads when publishing the first release, `v0.10.2`.
+- Use `v0.10.3` for live transfer progress with rsync 3.5.2. See the [adoption assessment](../reviews/2026-12-19-rexec-public-adoption.md) for the remaining worker setup gap.
 - The deployed release is `v0.10.1`. Its release assets and issue history are in the original private archive.
 - WH-005 covers Git-context round trips and remains the next performance investigation.
 - Preserve local `review-*` branches and worktrees. There are no active incidents in this record.

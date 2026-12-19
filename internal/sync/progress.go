@@ -63,7 +63,8 @@ func (s *Syncer) runProgress(ctx context.Context, c exec.Cmd, phase string) (str
 // immediately rather than letting a filename or diagnostic grow parser memory.
 const progressRecordLimit = 512
 
-var progressRecord = regexp.MustCompile(`^\s*([0-9][0-9,]*)\s+[0-9]+%\s+[0-9.]+[kMGT]?B/s\s+(?:[0-9]+:[0-9]{2}:[0-9]{2}|\?\?:\?\?:\?\?)(\s+\(xfr#[0-9]+, (to|ir)-chk=[0-9]+/[0-9]+\))?\s*$`)
+// Rsync 3.5.2 appends B to the byte count and uses KB/s where older versions use kB/s.
+var progressRecord = regexp.MustCompile(`^\s*([0-9][0-9,]*)B?\s+[0-9]+%\s+[0-9.]+[kKMGTPE]?B/s\s+(?:[0-9]+:[0-9]{2}:[0-9]{2}|\?\?:\?\?:\?\?)(\s+\(xfr#[0-9]+, (to|ir)-chk=[0-9]+/[0-9]+\))?\s*$`)
 
 type progressParser struct {
 	pending     []byte
