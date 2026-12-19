@@ -61,3 +61,23 @@ jobs:
         run: shellcheck scripts/install-worker.sh testdata/worker-smoke.sh testdata/release-workflow-test.sh
       - name: Exercise a fresh Debian worker over SSH
         run: make worker-check VERSION=check
+
+  loopback:
+    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Ensure OpenSSH and rsync are available
+        run: |
+          if [[ ! -x /usr/sbin/sshd || ! -x /usr/bin/rsync ]]; then
+            sudo apt-get update
+            sudo apt-get install -y openssh-server rsync
+          fi
+      - name: Exercise SSH connections, channel loss and teardown
+        run: make loopback-check

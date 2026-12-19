@@ -91,3 +91,9 @@ worker-check: go-release-build
 build:
 	@mkdir -p bin
 	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/rexec ./cmd/rexec
+
+.PHONY: loopback-check
+loopback-check:
+	test -x /usr/sbin/sshd
+	go test -tags=loopback -count=1 -timeout=15m -v ./internal/sshtest
+	go test -tags=loopback -count=1 -timeout=15m -v -run 'Test(MuxLoopback|LoopbackMux)' ./internal/remote ./cmd/rexec
