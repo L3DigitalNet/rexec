@@ -2,7 +2,7 @@
 
 ## Current focus
 
-- Test the [quick start](../../README.md#quick-start) and [worker guide](../worker.md) on a clean Debian 13 VM outside the reference installation. Use the [adoption assessment](../reviews/2026-12-19-rexec-public-adoption.md) for acceptance criteria.
+- The [first installation trial](../installation-trial.md) still needs a person outside the deployment team. Keep that result separate from the [automated checks](../../CONTRIBUTING.md#build-and-test).
 - See the [contribution guide](../../CONTRIBUTING.md) for local checks. The [reference installation](deployed.md) records deployment history separately from public releases.
 - WH-005 covers Git-context round trips and remains the next performance investigation.
 - Preserve existing branches and worktrees when resuming maintenance.

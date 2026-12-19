@@ -119,10 +119,14 @@ Use these same inputs if you manage the worker yourself. The [worker specificati
 | Symptom | Next step |
 | --- | --- |
 | Conflicting mise or manifest | Compare with the verified files. Check for a different worker generation before changing anything. The installer refuses to replace either file. |
+| `mise_version mismatch` | Run `ssh rexec 'command -v mise && mise --version'`. Check the noninteractive PATH and restore the mise release matched to the client before retrying. |
 | Permission, link or storage error | Inspect each parent with `namei -l`. Check mounts with `findmnt -T /srv` and available space with `df -h /srv`. Avoid recursive ownership changes. |
 | Worker cannot read its manifest | Verify the SSH account can read `/opt/rexec/worker/manifest`. Run the installer check as administrator to inspect baseline drift. |
 | Worker cannot find a command | Run `ssh rexec 'command -v mise && mise --version'` for mise or substitute the missing command in `command -v`. Check the noninteractive PATH. |
 | Invalid scratch root | Check the manifest's `root_scratch` entry. Restore the expected directory and ownership before retrying. The installer rejects symlinks. |
+| `cannot lock the scratch root` | Check that the SSH account owns `/srv/rexec/s` with mode `0700` and can traverse its parents. Run the installer with `--check`. This setup failure can return 70 after the wrapper starts. The status alone cannot tell you whether a command ran. |
+| `ssh exited 255` in the layout phase while `rexec doctor` succeeds | Check the effective `MaxSessions` for the worker account, including any SSH server `Match` rules. Allow at least three sessions per connection and retry the sample. |
+| Tool installation reports insufficient space | Check `df -h /srv/rexec/store-v2/tools`. Free at least 5 GiB before retrying a cold install. Review `rexec reclaim --dry-run` before removing workspaces. |
 | Local checks pass but SSH fails | Compare `ssh -G rexec` with your intended destination. Check the noninteractive PATH, host key, SSH session limit and any account-specific mise installation. |
 | Download or package installation failed | Check network access and package sources. Inspect partial changes, rerun the plan and apply again. Packages already installed remain installed. |
 

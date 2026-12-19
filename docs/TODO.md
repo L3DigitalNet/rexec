@@ -2,7 +2,7 @@
 
 ## Maintainer requests
 
-- Follow the [worker guide](worker.md) on a clean Debian 13 VM outside the reference environment. The automated test uses a disposable container.
+- Use the [installation checklist](installation-trial.md) with one person outside the deployment team. Record time to first matching file, every undocumented step and the first failure.
 
 ## Engineering tasks
 

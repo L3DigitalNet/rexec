@@ -19,6 +19,10 @@ On Linux with OpenSSH server installed at `/usr/sbin/sshd`, run `make loopback-c
 
 To exercise the packaged installer, run `make worker-check VERSION=check` on a Linux x86-64 machine with Docker Engine and the Go toolchain above. It builds both release binaries, checks the package contents and runs a disposable Debian 13 container with a loopback SSH server. Allow network access for Go module downloads, the Debian image, Debian packages and GitHub releases. The test never uses your SSH account or keys.
 
+The [Public installation workflow](.github/workflows/adoption.yml) checks the published v0.11.0 and v0.12.0 clients against a disposable Debian 13 VM. Run it from the Actions tab after changing the release pair or image pin. It also runs on pushes to main that change the workflow or its scripts. Only the harness comes from the checkout. The workflow downloads the releases, clones the public tag anonymously and starts QEMU with fresh SSH keys. The scripts assume a disposable runner and deliberately break guest settings. Keep them off personal machines.
+
+Use the [first installation checklist](docs/installation-trial.md) to collect feedback from someone new to rexec.
+
 ## Documentation and handoff
 
 Run `make docs-check` from a Linux checkout with Git, Make, Node.js 24 and npm. The first run downloads pinned versions of Prettier and markdownlint-cli2. It checks tracked Markdown and structured files and verifies the specification identifiers. The Go tests also check that the [CLI reference](docs/usage.md) covers the commands, flags and configuration.
