@@ -868,7 +868,7 @@ func TestLoadRootRoutingTableIsRecordedInDeclarationOrder(t *testing.T) {
 		t.Fatalf("LoadRoot: %v", err)
 	}
 	wantRemote := []config.RoutingRule{
-		{Command: "make go-check", Reason: "40-CPU battery; runs 6 min locally"},
+		{Command: "make go-check", Reason: "run the Go checks on the worker to free local CPU"},
 		{Command: "go test ./...", Reason: "full suite is CPU-bound"},
 	}
 	if len(cfg.Routing.Remote) != len(wantRemote) {

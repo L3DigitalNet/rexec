@@ -657,7 +657,7 @@ configuration says belong on the worker, and which must stay local, each with
 the recorded reason, for example:
 
   remote
-    make go-check    40-CPU battery; runs 6 min locally
+    make go-check    run the Go checks on the worker to free local CPU
   local
     git ...          mutates authoritative Git state
 

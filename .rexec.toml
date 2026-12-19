@@ -1,15 +1,12 @@
 # rexec repository configuration (.rexec.toml), committed with the repository.
-#
-# Schema-1 migration of this repository's full effective v0.1.3 configuration
-# (rexec v0.2.0 cutover, 2026-08-10). Deliberate changes from v0.1.3 are
-# recorded in this repository's release evidence under
-# docs/evidence/rexec-v0.2/.
+# Map the SSH alias below to your own worker in ~/.ssh/config.
+# The alias is local to each contributor. Keep hostnames and keys out of Git.
+# Local development and CI can also run the Make targets directly.
 
 schema = 1
 
 [remote]
 
-# Change this SSH alias to match the prepared worker.
 host = "rexec"
 
 [sync]
@@ -24,15 +21,15 @@ exclude = [
 
 [[routing.remote]]
 command = "make go-check"
-reason = "full Go battery (format, mod, vet, lint, tests, build, audit) on the 40-CPU worker"
+reason = "run the Go checks on the worker to free local CPU"
 
 [[routing.remote]]
 command = "make go-test"
-reason = "CPU-heavy Go test suite; parallelizes across the worker's 40 cores"
+reason = "run the Go test suite in parallel on the worker"
 
 [[routing.local]]
 command = "make build"
-reason = "produces the locally installed bin/rexec symlink target"
+reason = "builds bin/rexec in this checkout"
 
 [[routing.local]]
 command = "git"
@@ -40,55 +37,20 @@ reason = "mutates authoritative Git state; rexec mirrors the working tree one wa
 
 [tools]
 
-# Migrates the v0.1.3 [provision.tools.go] probe ("go version"), which declared no
-# version. The exact version is derived from this repository's own source of truth,
-# the `toolchain go1.27.5` directive in go.mod, and is declared unqualified because
-# go is one of the pinned mise release's core names.
+# Match the toolchain in go.mod.
 go = "1.27.5"
 
 [provision.debian]
 
-# The full effective v0.1.3 Debian package list, in effective order. Under v0.1.3
-# every entry came from the user-level [provision.debian] table; schema 1 has no
-# user layer, so the whole list is restated here to keep `rexec setup` converging
-# exactly what it converged before.
+# Request the build and test dependencies for this repository. A declared
+# list replaces the broader Debian defaults. Go is pinned above.
 packages = [
-  "rsync",
-  "git",
-  "git-lfs",
-  "make",
   "build-essential",
-  "pkg-config",
-  "cmake",
-  "ninja-build",
-  "curl",
   "ca-certificates",
-  "jq",
-  "sqlite3",
-  "unzip",
-  "zip",
-  "xz-utils",
-  "shellcheck",
-  "shfmt",
-  "ripgrep",
-  "python3-dev",
-  "python3-venv",
-  "libffi-dev",
-  "libssl-dev",
-  "zlib1g-dev",
-  "libbz2-dev",
-  "liblzma-dev",
-  "libsqlite3-dev",
-  "libreadline-dev",
-  "libyaml-dev",
-  "libjpeg-dev",
-  "libfreetype-dev",
-  "libpng-dev",
-  "libxml2-dev",
-  "libxslt1-dev",
-  "libpq-dev",
-  "default-libmysqlclient-dev",
-  "libopenblas-dev",
-  "liblapack-dev",
-  "gfortran",
+  "curl",
+  "git",
+  "make",
+  "openssh-client",
+  "rsync",
+  "util-linux",
 ]

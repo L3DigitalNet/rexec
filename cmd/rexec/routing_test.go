@@ -15,7 +15,7 @@ func TestRoutingPrintsBothSectionsWithReasons(t *testing.T) {
 	p.rootConfig(t, "\n"+
 		"[[routing.remote]]\n"+
 		"command = \"make go-check\"\n"+
-		"reason = \"40-CPU battery; runs 6 min locally\"\n"+
+		"reason = \"run the Go checks on the worker to free local CPU\"\n"+
 		"\n"+
 		"[[routing.local]]\n"+
 		"command = \"git ...\"\n"+
@@ -25,7 +25,7 @@ func TestRoutingPrintsBothSectionsWithReasons(t *testing.T) {
 		t.Fatalf("exit status = %d, want 0", code)
 	}
 	stdout, _ := p.output()
-	wantLines := []string{"remote", "make go-check", "40-CPU battery; runs 6 min locally", "local", "git ...", "mutates authoritative Git state"}
+	wantLines := []string{"remote", "make go-check", "run the Go checks on the worker to free local CPU", "local", "git ...", "mutates authoritative Git state"}
 	for _, want := range wantLines {
 		if !strings.Contains(stdout, want) {
 			t.Errorf("routing output = %q, want it to contain %q", stdout, want)

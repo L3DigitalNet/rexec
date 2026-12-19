@@ -1,6 +1,6 @@
 # Contributing to rexec
 
-Use [GitHub Issues](https://github.com/L3DigitalNet/rexec/issues) for bugs and feature requests. Include the rexec version, client and worker operating systems, the expected result, and what happened. Share a small example with synthetic files and a sanitized copy of any relevant configuration or output. Follow the [security policy](SECURITY.md) for suspected vulnerabilities.
+Use the [issue chooser](https://github.com/L3DigitalNet/rexec/issues/new/choose) to report a bug or request a feature. For bugs, include the rexec version, client and worker operating systems, the expected result, and what happened. Share a small example with synthetic files and a sanitized copy of any relevant configuration or output. Follow the [security policy](SECURITY.md) for suspected vulnerabilities.
 
 ## Build and test
 

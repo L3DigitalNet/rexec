@@ -1,0 +1,44 @@
+name: Bug report
+description: Report a reproducible problem with rexec.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report will be public. [Report suspected vulnerabilities privately](https://github.com/L3DigitalNet/rexec/security/advisories/new).
+        Use synthetic data. Remove secrets, private hostnames, usernames and local paths from commands and output.
+  - type: input
+    id: version
+    attributes:
+      label: rexec version
+      description: Run `rexec --version`, or give the commit or release you tried to install.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Client and worker
+      description: List the OS and architecture on each machine. Include rsync versions for transfer problems.
+      placeholder: Linux x86-64 client, Debian 13 x86-64 worker
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the smallest example command and relevant settings from .rexec.toml.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened?
+      description: Include the exit code and a short, redacted error excerpt if available. Avoid uploading whole logs.
+    validations:
+      required: true

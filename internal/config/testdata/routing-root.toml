@@ -5,7 +5,7 @@ schema = 1
 
 [[routing.remote]]
 command = "make go-check"
-reason = "40-CPU battery; runs 6 min locally"
+reason = "run the Go checks on the worker to free local CPU"
 
 [[routing.remote]]
 command = "go test ./..."

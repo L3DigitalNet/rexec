@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest a change to how rexec works.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This request will be public. Use fictional examples and omit credentials, private hosts and personal paths.
+        [Report suspected vulnerabilities privately](https://github.com/L3DigitalNet/rexec/security/advisories/new).
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe the task and where the current behavior gets in your way.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would a successful result look like?
+      description: A small command or configuration example can help illustrate the change.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What workarounds have you tried?

@@ -1,8 +1,10 @@
 # Deployed State
 
-Historical deployment records use anonymized identifiers, paths, and project names. The [revision index](../historical-revisions.tsv) maps `rev-NNN` labels to the corresponding public commits. Signature references describe the original releases. The public `v0.10.2` tag records the initial source snapshot. The installed release is `v0.10.1`.
+Historical deployment records use anonymized identifiers, paths, and project names. The [revision index](../historical-revisions.tsv) maps `rev-NNN` labels to the corresponding public commits. Signature references describe the original releases. The public `v0.10.2` tag records the initial source snapshot. These records describe one installation at publication. See the [project status](../STATUS.md) for public releases.
 
-## Current environments
+## Reference installation at publication
+
+Rollback paths below refer to the original installation. The local rollback copies remain in the private archive checkout. A public clone contains no rollback binaries.
 
 - `laptop`: published `rexec` v0.10.1, installed 2026-12-13 from the Linux release asset (GitHub #27 fix, Go 1.27.5 refresh).
   - `bin/rexec` SHA-256 is `3b20d6a43c8a86c35cf46f002c7c90bc65e2ea4726934d296c6e2c1d5859ad52`; tag `v0.10.1` at `rev-310`; Release run `49126757144`.

@@ -2,7 +2,7 @@
 
 ## Maintainer requests
 
-Use this section for priorities agreed with maintainers. Link the relevant issue when available.
+The [adoption assessment](reviews/2026-12-19-rexec-public-adoption.md) identifies the main remaining obstacle for new users. Document and test how to prepare a compatible worker on a clean Debian VM.
 
 ## Engineering tasks
 
@@ -14,28 +14,13 @@ Recommendations 1-5, 7, 8 (version-alias and history reader), 9-12, plus follow-
 
 - `lock.Holder` carries no hostname/boot_id (documented limitation); consider adding one.
 - `warmPathEntries` (`cmd/rexec/manage.go`) duplicates `worker.Converger.entryFor`; consider exporting one shared helper.
-- Fleet rollout: 29 repos can drop duplicated `[remote] host`/`[provision.debian] packages` lines once every caller runs a client that knows the new keys.
-- Rollout order is binary before config: older binaries reject `[routing]` and `[project].executables` and require an explicit `[remote].host`.
-  - Not done this session; each repo's own change.
-- Migration commit inventory: `docs/evidence/rexec-v0.2/external-checkpoints.md` (all listed repositories are now published).
-- Fix the host root umask 0027 defect breaking CLI unprivileged `pct create`/`start` (recorded in EV-001).
-- Harden operations `worker-baseline.sh` to chmod its parent directories explicitly.
 - Pin `GOEXPERIMENT` (and consider `-buildvcs`) in `go-release-build` for cross-machine artifact reproducibility.
 - Unify the binless-activation PATH rule into `worker.Converger.Activate` (rule currently lives in `cmd/rexec`, documented as a cross-file contract).
-
-### From the v0.5.0 release (2026-08-27, GitHub #12-#15)
-
-- Operator reclaim-cadence item retired 2026-09-01: v0.6.0 (#16 dedup) ends the storage growth this stopgap covered; `reclaim` remains for idle cleanup only.
 
 ### From the 2026-10-21 bug 024 session
 
 - `TestContainmentBoundsARegularFileSwappedForAFifoAfterTheLstat` flaked twice (holder status -1, not 71) under `make go-check`; it passes alone.
   - Suspected cause: the probe `timeout` and the ALRM watchdog share one deadline, so a late ALRM can arrive after `trap - ALRM`.
-
-### External follow-through
-
-- VS Code Project Manager entry repointed to `/home/dev/projects/rexec`.
-  - Needs user verification after closing the editor, in case the extension rewrites the file on exit.
 
 ## Post-review hardening (code review 2026-08-09)
 

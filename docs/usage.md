@@ -2,7 +2,7 @@
 
 ## NAME
 
-`rexec` — run a repository's own commands on the `rexec` worker, in the exact tool environment the repository declares.
+`rexec` — run a repository's own commands on a Linux worker in the exact tool environment the repository declares.
 
 ## SYNOPSIS
 
@@ -69,7 +69,7 @@ It must be a regular file at the discovered Git root; a symbolic link, a directo
 schema = 1
 
 [remote]
-host = "rexec"
+host = "build-worker"
 
 [ssh]
 batch_mode = true
@@ -109,7 +109,7 @@ executables = ["bats", "npm"]
 
 [[routing.remote]]
 command = "make go-check"
-reason = "40-CPU battery; runs 6 min locally"
+reason = "run the Go checks on the worker to free local CPU"
 
 [[routing.local]]
 command = "git commit"

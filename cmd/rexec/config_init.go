@@ -80,7 +80,7 @@ host = "rexec"
 # commands the repository intends for the worker and which must stay local, and why.
 #[[routing.remote]]
 #command = "make go-check"
-#reason = "40-CPU battery; runs 6 min locally"
+#reason = "run the Go checks on the worker to free local CPU"
 #
 #[[routing.local]]
 #command = "git ..."
@@ -204,7 +204,7 @@ host = "rexec"
 # packages: Debian packages that "rexec setup" may install on the worker. They are the
 # only packages any rexec mode will ever install, they are installed with typed
 # non-interactive apt, and no other command touches them. Upgrading mise, the baseline
-# commands or the container itself is an operator procedure, never a rexec one.
+# commands or the worker operating system is an operator procedure, never a rexec one.
 #
 # Omitted, this is the compiled worker baseline. A declared list REPLACES that baseline
 # rather than extending it, so declaring one package converges exactly that package —
